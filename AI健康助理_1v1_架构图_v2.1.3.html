@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>AI 健康数字助理 · 微信客服 1v1 架构图 v2.1.3</title>
+<style>
+  html,body{margin:0;padding:0;background:#fff;font-family:"PingFang SC","Microsoft YaHei","STHeiti",sans-serif;}
+  @page{size:1500px 1090px;margin:0;}
+  .page{width:1500px;margin:0;padding:0;}
+  svg{display:block;width:100%;height:auto;}
+  .lane-title{font-size:20px;font-weight:700;}
+  .card-title{font-size:16px;font-weight:700;fill:#202124;}
+  .card-body{font-size:13px;fill:#3C4043;}
+  .tag{font-size:12px;font-weight:700;}
+  .note{font-size:13px;fill:#5F6368;}
+  .arrow{stroke:#5F6368;stroke-width:2;fill:none;marker-end:url(#arrowhead);}
+  .arrow-red{stroke:#D93025;stroke-width:2.2;fill:none;marker-end:url(#arrowhead-red);}
+  .arrow-green{stroke:#07C160;stroke-width:2;fill:none;marker-end:url(#arrowhead-green);}
+  .arrow-label{font-size:12px;fill:#5F6368;}
+</style>
+</head>
+<body>
+<div class="page">
+<svg viewBox="0 0 1500 1090" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arrowhead" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <polygon points="0 0, 9 4.5, 0 9" fill="#5F6368"/>
+    </marker>
+    <marker id="arrowhead-red" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <polygon points="0 0, 9 4.5, 0 9" fill="#D93025"/>
+    </marker>
+    <marker id="arrowhead-green" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <polygon points="0 0, 9 4.5, 0 9" fill="#07C160"/>
+    </marker>
+  </defs>
+
+  <!-- ===== Header ===== -->
+  <text x="750" y="42" text-anchor="middle" style="font-size:30px;font-weight:800;fill:#1A73E8;">AI 健康数字助理 · 微信客服 1v1 系统架构图</text>
+  <text x="750" y="70" text-anchor="middle" style="font-size:16px;fill:#5F6368;">v2.1.3 · B2B2C 定位 · H5 随手记备用通道（绕开 48h 窗口）· 4 硬红线 + 放开区 · 窗口内推送 / 窗口外转人工 · Harness 护航</text>
+
+  <!-- ===== Lane backgrounds ===== -->
+  <rect x="20"  y="95" width="290" height="870" rx="10" fill="#F8FAFF" stroke="#1A73E8" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="330" y="95" width="290" height="870" rx="10" fill="#F6FFED" stroke="#07C160" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="640" y="95" width="390" height="870" rx="10" fill="#FDF7FF" stroke="#8E24AA" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="1050" y="95" width="430" height="870" rx="10" fill="#F4FBFF" stroke="#0288D1" stroke-width="1.5" stroke-dasharray="7 5"/>
+
+  <text x="165"  y="126" text-anchor="middle" class="lane-title" fill="#1A73E8">【线1】C 端客户 · 微信 App</text>
+  <text x="475"  y="126" text-anchor="middle" class="lane-title" fill="#07C160">【接入层】微信客服 API</text>
+  <text x="835"  y="126" text-anchor="middle" class="lane-title" fill="#8E24AA">【AI 中台】理解 → 闸门 → 生成</text>
+  <text x="1265" y="126" text-anchor="middle" class="lane-title" fill="#0288D1">【线2】营养师 Web 工作台</text>
+
+  <!-- ===== Lane 1: Client ===== -->
+  <g>
+    <rect x="45" y="150" width="240" height="86" rx="10" fill="#E8F0FE" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="165" y="176" text-anchor="middle" class="card-title">① 进入 1v1 会话</text>
+    <text x="165" y="198" text-anchor="middle" class="card-body">扫码 / 公众号 / 企微主页</text>
+    <text x="165" y="218" text-anchor="middle" class="card-body">唤起原生微信客服窗口</text>
+  </g>
+  <g>
+    <rect x="45" y="262" width="240" height="86" rx="10" fill="#E8F0FE" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="165" y="288" text-anchor="middle" class="card-title">② C1 授权与画像激活</text>
+    <text x="165" y="310" text-anchor="middle" class="card-body">《健康数据收集告知书》</text>
+    <text x="165" y="330" text-anchor="middle" class="card-body">H5 授权 + 自填初始画像</text>
+  </g>
+  <g>
+    <rect x="45" y="392" width="240" height="86" rx="10" fill="#E8F0FE" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="165" y="418" text-anchor="middle" class="card-title">③ 日常随手记</text>
+    <text x="165" y="440" text-anchor="middle" class="card-body">文字 / 语音（ASR）/ 拍照</text>
+    <text x="165" y="460" text-anchor="middle" class="card-body">饮食 · 指标 · 体检单</text>
+  </g>
+  <g>
+    <rect x="45" y="560" width="240" height="86" rx="10" fill="#E8F0FE" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="165" y="586" text-anchor="middle" class="card-title">④ 即时回执</text>
+    <text x="165" y="608" text-anchor="middle" class="card-body">10–20 字暖心轻反馈</text>
+    <text x="165" y="628" text-anchor="middle" class="card-body">低置信 / 解析失败 → 对话澄清追问</text>
+  </g>
+  <g>
+    <rect x="45" y="672" width="240" height="86" rx="10" fill="#E8F0FE" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="165" y="698" text-anchor="middle" class="card-title">⑤ 周期交付（窗口内推送）</text>
+    <text x="165" y="720" text-anchor="middle" class="card-body">周小结保活 · 顺带提醒</text>
+    <text x="165" y="740" text-anchor="middle" class="card-body">30 天月报 · H5 方案打卡</text>
+  </g>
+  <g>
+    <rect x="45" y="784" width="240" height="86" rx="10" fill="#E8F0FE" stroke="#1A73E8" stroke-width="2"/>
+    <text x="165" y="810" text-anchor="middle" class="card-title">⑥ H5 随手记（备用通道）</text>
+    <text x="165" y="832" text-anchor="middle" class="card-body">表单直录结构化数据，绕开 48h 窗口</text>
+    <text x="165" y="852" text-anchor="middle" class="card-body">断录期数据不丢 · 复用现有 H5 体系</text>
+  </g>
+
+  <!-- ===== Lane 2: Gateway ===== -->
+  <g>
+    <rect x="355" y="262" width="240" height="80" rx="10" fill="#E6F4EA" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="475" y="288" text-anchor="middle" class="card-title">告知书 / H5 推送</text>
+    <text x="475" y="310" text-anchor="middle" class="card-body">进会话即自动下发</text>
+  </g>
+  <g>
+    <rect x="355" y="392" width="240" height="100" rx="10" fill="#E6F4EA" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="475" y="418" text-anchor="middle" class="card-title">消息回调 + 5s 防抖</text>
+    <text x="475" y="440" text-anchor="middle" class="card-body">Webhook 接收 · Redis 窗口合并</text>
+    <text x="475" y="460" text-anchor="middle" class="card-body">media 下载（语音/图片）</text>
+    <text x="475" y="480" text-anchor="middle" class="card-body">消息 ID 游标增量处理</text>
+  </g>
+  <g>
+    <rect x="355" y="530" width="240" height="100" rx="10" fill="#FFF3E0" stroke="#F9AB00" stroke-width="1.8"/>
+    <text x="475" y="556" text-anchor="middle" class="card-title">48h 会话窗口管理</text>
+    <text x="475" y="578" text-anchor="middle" class="card-body">窗口内：可自由推送</text>
+    <text x="475" y="598" text-anchor="middle" class="card-body">窗口外：禁止自动触达</text>
+    <text x="475" y="618" text-anchor="middle" class="card-body" fill="#B26A00">→ 全部转人工处理</text>
+  </g>
+
+  <!-- ===== Lane 3: AI Middle Platform ===== -->
+  <g>
+    <rect x="665" y="150" width="340" height="168" rx="10" fill="#F3E8FD" stroke="#8E24AA" stroke-width="2"/>
+    <text x="835" y="178" text-anchor="middle" class="card-title" font-size="17">A · 理解层（单次 LLM 调用）</text>
+    <rect x="681" y="190" width="150" height="24" rx="12" fill="#8E24AA"/>
+    <text x="756" y="207" text-anchor="middle" class="tag" fill="#FFFFFF">一次调用替代 3~4 跳</text>
+    <text x="685" y="240" class="card-body">输入：批次消息 + 最近会话摘要 + 客户标签</text>
+    <text x="685" y="262" class="card-body">输出 JSON：意图 · 提取数据 · 风险标记 · 回复草稿</text>
+    <text x="685" y="284" class="card-body">多模态单跳：照片/体检单 → VL 直接吐结构化数据</text>
+    <text x="685" y="306" class="card-body">模型分级：Qwen-Plus 轻理解 / Max·VL 复杂多模态</text>
+  </g>
+  <g>
+    <rect x="665" y="352" width="340" height="176" rx="10" fill="#FCE8E6" stroke="#D93025" stroke-width="2"/>
+    <text x="835" y="378" text-anchor="middle" class="card-title">B · 安全闸门（纯代码，不过 LLM）</text>
+    <text x="685" y="400" class="card-body">危急值阈值判断（血糖 &lt; 3.9 等，规则可配置）</text>
+    <text x="685" y="420" class="card-body">4 条硬红线输出侧拦截：不诊断 · 不用药 · 不承诺 · 不急救</text>
+    <text x="685" y="440" class="card-body">用药冲突闸：在服药物客户 → 保健品建议转人工</text>
+    <text x="685" y="460" class="card-body">档案完备度门：≥阈值（可配）才解锁个性化建议</text>
+    <text x="685" y="480" class="card-body">置信度过滤 · 单位归一化（斤→kg，代码换算）</text>
+    <text x="685" y="500" class="card-body" fill="#D93025" font-weight="700">Schema 损坏 → 强制追问，严禁默认放行</text>
+    <text x="685" y="518" class="card-body" fill="#D93025" font-weight="700">铁律：数值与阈值判定永不交给 AI</text>
+  </g>
+  <g>
+    <rect x="665" y="534" width="340" height="196" rx="10" fill="#F3E8FD" stroke="#8E24AA" stroke-width="2"/>
+    <text x="835" y="562" text-anchor="middle" class="card-title">C · 生成层（按意图分流）</text>
+    <text x="685" y="588" class="card-body">打卡 input → 10–20 字轻反馈</text>
+    <text x="685" y="608" class="card-body">咨询 qa → RAG：BM25 + Milvus + Reranker · 阈值拒答</text>
+    <text x="685" y="628" class="card-body" fill="#137333" font-weight="700">【放开区】饮食 / 运动 / 营养素 / 教育 / 生活方式 / 趋势</text>
+    <text x="685" y="648" class="card-body">趋势归因：并列陈述，禁因果归因（Prompt 措辞工程）</text>
+    <text x="685" y="668" class="card-body">危急 escalate → 硬话术回客户 + 告警营养师</text>
+    <text x="685" y="688" class="card-body">闲聊 chat → 轻聊兜底 · 低置信 / 损坏 → 澄清追问</text>
+    <text x="685" y="710" class="card-body">月报：代码算数字注入模板 + LLM 只写叙述</text>
+  </g>
+  <g>
+    <rect x="665" y="744" width="340" height="88" rx="10" fill="#E6F4EA" stroke="#07C160" stroke-width="1.8"/>
+    <text x="835" y="772" text-anchor="middle" class="card-title">周期任务引擎</text>
+    <text x="835" y="794" text-anchor="middle" class="card-body">每周轻触点小结保活 · 30 天触发月报草稿</text>
+    <text x="835" y="814" text-anchor="middle" class="card-body">仅窗口内执行；窗口外 → 标记转人工</text>
+  </g>
+
+  <!-- ===== Lane 4: Nutritionist Backend ===== -->
+  <g>
+    <rect x="1075" y="150" width="380" height="100" rx="10" fill="#E1F5FE" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="1265" y="178" text-anchor="middle" class="card-title">360 客户档案看板</text>
+    <text x="1265" y="200" text-anchor="middle" class="card-body">实时健康画像 · 干预方案按天打卡追踪</text>
+    <text x="1265" y="220" text-anchor="middle" class="card-body">动态标签：高风险 / 断录 / 待澄清</text>
+    <text x="1265" y="240" text-anchor="middle" class="card-body">手动补录兜底</text>
+  </g>
+  <g>
+    <rect x="1075" y="284" width="380" height="84" rx="10" fill="#FCE8E6" stroke="#D93025" stroke-width="2"/>
+    <text x="1265" y="312" text-anchor="middle" class="card-title">危急告警 · 人工接管</text>
+    <text x="1265" y="334" text-anchor="middle" class="card-body">硬弹窗 + Alert 记录 · 侧边栏一键切真人</text>
+    <text x="1265" y="354" text-anchor="middle" class="card-body">接管后消息经客服窗口直达客户</text>
+  </g>
+  <g>
+    <rect x="1075" y="402" width="380" height="104" rx="10" fill="#E1F5FE" stroke="#BDC1C6" stroke-width="1.5"/>
+    <text x="1265" y="430" text-anchor="middle" class="card-title">月报草稿箱（HITL）</text>
+    <text x="1265" y="452" text-anchor="middle" class="card-body">30 天自动草稿：基线对比 · 缺失率&gt;50% 降级水印</text>
+    <text x="1265" y="472" text-anchor="middle" class="card-body">24 工作小时倒计时 · 营养师预览/修改/确认</text>
+    <text x="1265" y="492" text-anchor="middle" class="card-body">确认后窗口内一键推送；窗口外标记待补推</text>
+  </g>
+  <g>
+    <rect x="1075" y="540" width="380" height="96" rx="10" fill="#FFF3E0" stroke="#F9AB00" stroke-width="1.8"/>
+    <text x="1265" y="568" text-anchor="middle" class="card-title">窗口外兜底（人工通道）</text>
+    <text x="1265" y="590" text-anchor="middle" class="card-body">沉默 &gt; 7 天 → 断录标签进看板</text>
+    <text x="1265" y="610" text-anchor="middle" class="card-body">营养师私信 / 外呼人工介入</text>
+    <text x="1265" y="630" text-anchor="middle" class="card-body">客户回流：补推月报 + 标注断录区间</text>
+  </g>
+  <g>
+    <rect x="1075" y="670" width="380" height="128" rx="10" fill="#E8F0FE" stroke="#1A73E8" stroke-width="1.8"/>
+    <text x="1265" y="698" text-anchor="middle" class="card-title">Agent Harness 评测（迭代护航）</text>
+    <text x="1265" y="720" text-anchor="middle" class="card-body">黄金对话集起步 50~100 条，随运营扩充</text>
+    <text x="1265" y="740" text-anchor="middle" class="card-body">每次改 Prompt / 换模型自动回归断言</text>
+    <text x="1265" y="760" text-anchor="middle" class="card-body">意图准确率 &gt; 95% · 提取召回率 · 红线拦截 100%</text>
+    <text x="1265" y="780" text-anchor="middle" class="card-body" fill="#1A73E8" font-weight="700">断言不达标 → 禁止发布上线</text>
+  </g>
+
+  <!-- ===== Bottom: Persistence ===== -->
+  <rect x="330" y="880" width="1150" height="85" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="2"/>
+  <text x="905" y="908" text-anchor="middle" class="card-title" font-size="16">持久层（中台底层）</text>
+  <text x="905" y="932" text-anchor="middle" class="card-body">PostgreSQL：client_profile · health_record · treatment_plan · monthly_report · alert_log · record_type_config</text>
+  <text x="905" y="952" text-anchor="middle" class="card-body">对象存储：语音 / 图片原文件 ｜ Milvus 向量库：专业 SKU · 话术 · 案例</text>
+
+  <!-- ===== Arrows ===== -->
+  <!-- ① Client -> Gateway -->
+  <path class="arrow" d="M 285 193 L 410 193 L 410 262"/>
+  <text class="arrow-label" x="300" y="186">发起咨询</text>
+
+  <!-- ② Gateway -> Client 授权 -->
+  <path class="arrow-green" d="M 355 302 L 285 302"/>
+  <text class="arrow-label" x="288" y="322">告知书+H5</text>
+
+  <!-- ③ Client -> Gateway 消息 -->
+  <path class="arrow" d="M 285 435 L 355 435"/>
+  <text class="arrow-label" x="292" y="428">随手记</text>
+
+  <!-- ④ Gateway -> AI 理解层 -->
+  <path class="arrow" d="M 595 442 L 630 442 L 630 280 L 665 280"/>
+  <text class="arrow-label" x="600" y="300">合并批次</text>
+
+  <!-- AI internal -->
+  <path class="arrow" d="M 835 318 L 835 352"/>
+  <text class="arrow-label" x="845" y="340">提取 JSON 交付闸门</text>
+  <path class="arrow" d="M 835 528 L 835 534"/>
+
+  <!-- ⑤ AI 生成层 -> Client 即时回执 -->
+  <path class="arrow-green" d="M 665 600 L 630 600 L 630 660 L 310 660 L 310 630 L 285 630"/>
+  <text class="arrow-label" x="420" y="652">窗口内回执</text>
+
+  <!-- ⑥ Gateway 窗口外 -> Backend 人工兜底 -->
+  <path class="arrow" d="M 475 630 L 475 730 L 1040 730 L 1040 588 L 1075 588" stroke-dasharray="6 4"/>
+  <text class="arrow-label" x="640" y="722">窗口外 → 全部转人工</text>
+
+  <!-- ⑦ AI 安全闸门 -> Backend 危急接管 -->
+  <path class="arrow-red" d="M 1005 400 L 1040 400 L 1040 326 L 1075 326"/>
+  <text class="arrow-label" x="1010" y="368" fill="#D93025">危急告警</text>
+
+  <!-- ⑧ AI -> 360 档案同步 -->
+  <path class="arrow" d="M 1005 234 L 1075 234" stroke-dasharray="6 4"/>
+  <text class="arrow-label" x="1008" y="224">数据同步</text>
+
+  <!-- ⑨ 周期任务引擎 -> 月报草稿箱 -->
+  <path class="arrow" d="M 1005 788 L 1022 788 L 1022 530 L 1100 530 L 1100 506"/>
+  <text class="arrow-label" x="1026" y="660">30天触发</text>
+
+  <!-- ⑩ 月报/周小结确认后推送客户 -->
+  <path class="arrow-green" d="M 1265 506 L 1265 522 L 1470 522 L 1470 858 L 200 858 L 200 758"/>
+  <text class="arrow-label" x="560" y="846">确认后窗口内推送：月报 / 周小结 / 方案打卡</text>
+
+  <!-- Harness 评测 -> AI 中台 回归断言 -->
+  <path class="arrow" d="M 1075 734 L 1005 700" stroke-dasharray="6 4"/>
+  <text class="arrow-label" x="1006" y="722">回归断言</text>
+
+  <!-- 学习闭环：badcase 会话记录 ⇄ Harness 人审标注入库 -->
+  <path class="arrow" d="M 1265 798 L 1265 880" stroke-dasharray="6 4" marker-start="url(#arrowhead)"/>
+  <text class="arrow-label" x="1280" y="842">badcase 回流标注 · 人审后入库</text>
+
+  <!-- ⑤ 周小结卡片 -> ⑥ H5 随手记入口 -->
+  <path class="arrow" d="M 165 758 L 165 784"/>
+  <text class="arrow-label" x="175" y="776">卡片带"点我记录"入口</text>
+
+  <!-- ⑥ H5 随手记 -> 持久层（结构化直录，代码校验） -->
+  <path class="arrow" d="M 165 870 L 165 922 L 330 922"/>
+  <text class="arrow-label" x="175" y="912">表单直录：代码校验 + 危急值检测后入库（零 LLM 成本）</text>
+
+  <!-- AI <-> DB -->
+  <path class="arrow" d="M 835 832 L 835 880"/>
+  <text class="arrow-label" x="850" y="870">读写持久化</text>
+
+  <!-- ===== Legend ===== -->
+  <rect x="20" y="976" width="1460" height="54" rx="8" fill="#FAFAFA" stroke="#DADCE0" stroke-width="1"/>
+  <text x="36" y="998" style="font-size:14px;font-weight:700;fill:#202124;">图例</text>
+
+  <!-- color chips row -->
+  <rect x="90" y="986" width="16" height="16" rx="3" fill="#E8F0FE" stroke="#1A73E8"/>
+  <text x="112" y="999" class="arrow-label" fill="#202124">C 端客户</text>
+  <rect x="180" y="986" width="16" height="16" rx="3" fill="#E6F4EA" stroke="#07C160"/>
+  <text x="202" y="999" class="arrow-label" fill="#202124">接入层</text>
+  <rect x="262" y="986" width="16" height="16" rx="3" fill="#F3E8FD" stroke="#8E24AA"/>
+  <text x="284" y="999" class="arrow-label" fill="#202124">AI 中台（LLM）</text>
+  <rect x="404" y="986" width="16" height="16" rx="3" fill="#FCE8E6" stroke="#D93025"/>
+  <text x="426" y="999" class="arrow-label" fill="#202124">安全红线 / 危急</text>
+  <rect x="546" y="986" width="16" height="16" rx="3" fill="#FFF3E0" stroke="#F9AB00"/>
+  <text x="568" y="999" class="arrow-label" fill="#202124">通道限制与兜底</text>
+  <rect x="690" y="986" width="16" height="16" rx="3" fill="#E1F5FE" stroke="#0288D1"/>
+  <text x="712" y="999" class="arrow-label" fill="#202124">营养师后台（人工）</text>
+  <rect x="846" y="986" width="16" height="16" rx="3" fill="#FEF7E0" stroke="#F9AB00"/>
+  <text x="868" y="999" class="arrow-label" fill="#202124">持久层</text>
+  <text x="950" y="999" class="arrow-label" fill="#D93025">红字＝不可违反的硬约束</text>
+
+  <!-- line styles row -->
+  <line x1="90" y1="1018" x2="126" y2="1018" class="arrow"/>
+  <text x="134" y="1022" class="arrow-label" fill="#202124">正常消息流（①~⑩ 为时序）</text>
+  <line x1="300" y1="1018" x2="336" y2="1018" class="arrow-green"/>
+  <text x="344" y="1022" class="arrow-label" fill="#202124">窗口内自动推送</text>
+  <line x1="472" y1="1018" x2="508" y2="1018" class="arrow-red"/>
+  <text x="516" y="1022" class="arrow-label" fill="#202124">危急告警专线</text>
+  <line x1="636" y1="1018" x2="672" y2="1018" stroke="#5F6368" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrowhead)"/>
+  <text x="680" y="1022" class="arrow-label" fill="#202124">异步 / 兜底 / 回流</text>
+  <line x1="820" y1="1018" x2="856" y2="1018" stroke="#5F6368" stroke-width="2" stroke-dasharray="6 4" marker-start="url(#arrowhead)" marker-end="url(#arrowhead)"/>
+  <text x="864" y="1022" class="arrow-label" fill="#202124">学习闭环（离线人审）</text>
+  <text x="1030" y="1022" class="arrow-label" fill="#202124">A / B / C＝AI 中台三段处理顺序</text>
+
+  <!-- Footer notes -->
+  <text x="30" y="1040" class="note">v2.1.3 增量：新增 ⑥ H5 随手记备用通道（表单直录结构化数据，绕开 48h 窗口，断录期数据不丢，复用现有 H5 体系，小程序二期再立项）；商业定位写死 B2B2C（机构采购 · 机构自带营养师）；审核减负=月报差异摘要 ≤3min + 告警分级 + SLO 进合同（ADR-002）。</text>
+  <text x="30" y="1064" class="note">合规：C1 告知书授权前置激活（含"营养建议不构成医疗诊断或处方意见"免责条款）· 4 硬红线输出侧拦截 · 月报 HITL 24 工作小时倒计时 ｜ 动态配置：拒答阈值 / 档案完备度阈值由 record_type_config 承载 ｜ 学习闭环：离线人审入库。</text>
+</svg>
+</div>
+</body>
+</html>

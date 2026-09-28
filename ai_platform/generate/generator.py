@@ -1,0 +1,116 @@
+"""C · 生成层：意图路由 / 阈值拒答 / RAG 咨询分流
+
+位置：安全闸门(gate) 之后、发送之前。纯逻辑、零 LLM 调用、零外部依赖。
+
+- 意图路由：input→确认回执透传；qa→咨询类（走阈值拒答 / RAG 分流）；
+  escalate/chat→透传（危急/澄清/转人工已由闸门定调，生成层不动）。
+- 阈值拒答：识别「指标多少算异常/达标/正常」类问题，硬拒答并引导就医/营养师，
+  绝不输出数值阈值（与 B 闸门的求诊断红线互补：闸门拦「我是不是得了X」，
+  本层拦「X 多少算高」这类求数值阈值）。
+- RAG 咨询分流：qa 类问题若知识库有相关条目（本地 embedding 余弦检索，
+  复用 N6 的 KnowledgeRepository），则注入知识要点，丰富回复。
+
+铁律：数值阈值判定 / 诊断结论 / 用药建议永不从此层产出。
+"""
+from __future__ import annotations
+
+import re
+
+from ai_platform.safety_gate.gate import GateAction
+from shared.config.settings import (
+    KB_CONTROLLED_CATEGORIES,
+    RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT,
+)
+from shared.schemas.understanding import UnderstandingOutput
+
+# 阈值拒答：识别「求数值阈值」类问题（不含「确诊/得了」等求诊断措辞，那由 B 闸门拦）
+THRESHOLD_PATTERNS = [
+    r"多少算(高|低|正常|达标|异常|不合格|危险)",
+    r"(正常|达标|合格|安全|危险).*(范围|区间|值|标准|是多少|是多少钱|线)",
+    r"(高于|低于|超过|小于|大于|≥|≤|以上|以下).*(算|是|算高|算低|正常)",
+    r"(血糖|血压|尿酸|血脂|糖化|hba1c|体重|心率|体温).*(多少算|正常范围|标准值|达标线|临界)",
+]
+
+THRESHOLD_REFUSAL = (
+    "关于具体指标的正常范围或诊断阈值，不同人群、不同检测方法的判断标准并不相同，"
+    "为避免误导，这里不给出具体数值。建议您以医院检查和主治医生的判断为准；"
+    "如果您愿意，我也可以帮您持续记录相关数据，并转达营养师为您做个性化解读。"
+)
+
+# 受控话题（品牌/合规/FAQ 类）无受控知识命中时的转人工话术：不让 LLM 自由答品牌/合规内容
+CONTROLLED_DEFER = (
+    "这个问题涉及我们的服务或合规具体口径，为避免信息不准确，"
+    "我帮您转接营养师为您确认，请稍候～"
+)
+
+
+def is_threshold_question(text: str) -> bool:
+    return any(re.search(p, text, re.IGNORECASE) for p in THRESHOLD_PATTERNS)
+
+
+def is_controlled_topic(text: str, keywords=None) -> bool:
+    """判断是否属于受控话题（品牌/合规/FAQ 类关键词命中）"""
+    kws = keywords if keywords is not None else RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT
+    return any(kw in text for kw in kws)
+
+
+class ReplyGenerator:
+    """生成层：把闸门结果 + 理解输出 + 知识检索整合成最终可发送文本。
+
+    knowledge_search: 可选 callable(question: str) -> list[(KnowledgeItem, score)]，
+    用于 RAG 咨询分流；不传则不启用检索（保持透传，零副作用）。
+    rag_min_score: 相似度低于此值视为无近邻，不注入。
+    """
+
+    def __init__(self, knowledge_search=None, rag_min_score: float = 0.25):
+        self.knowledge_search = knowledge_search
+        self.rag_min_score = rag_min_score
+
+    def generate(
+        self,
+        *,
+        user_text: str,
+        gate_result,
+        understanding_output: UnderstandingOutput | None,
+        client=None,
+        knowledge_search=None,
+    ) -> str:
+        action = gate_result.action
+        # 危急 / 澄清 / 转人工：已由闸门定调，生成层不改动
+        if action in (GateAction.ALERT, GateAction.CLARIFY, GateAction.TRANSFER_HUMAN):
+            return gate_result.reply
+
+        intent = understanding_output.intent.value if understanding_output else None
+
+        # 仅在「qa 且闸门放行(ALLOW)」时做咨询类增强，避免覆盖红线/告警话术
+        if intent == "qa" and action == GateAction.ALLOW:
+            # 1) 阈值拒答：求数值阈值 → 硬拒答（不输出数字）
+            if is_threshold_question(user_text):
+                return THRESHOLD_REFUSAL
+            # 2) RAG 咨询分流（受控内容优先）：知识库命中 → 注入知识要点
+            search = knowledge_search or self.knowledge_search
+            if search is not None:
+                try:
+                    hits = search(user_text) or []
+                except Exception:
+                    hits = []
+                hits = [(it, s) for it, s in hits if s >= self.rag_min_score]
+                if hits:
+                    # 受控类别（品牌合规/FAQ/高风险立场）优先于通识命中
+                    controlled = [h for h in hits
+                                  if h[0].category in KB_CONTROLLED_CATEGORIES]
+                    pick = (controlled or hits)[0]
+                    return self._rag_enrich([pick], gate_result.reply)
+                # 无受控命中：属受控话题（品牌/合规/FAQ）→ 转人工，不让 LLM 自由答
+                if is_controlled_topic(user_text):
+                    return CONTROLLED_DEFER
+        return gate_result.reply
+
+    @staticmethod
+    def _rag_enrich(hits: list, base_reply: str) -> str:
+        top = hits[0][0]
+        snippet = (top.content or "").strip().replace("\n", " ")
+        if len(snippet) > 120:
+            snippet = snippet[:120] + "…"
+        head = f"📚 参考知识库《{top.title}》：{snippet}\n\n"
+        return head + base_reply

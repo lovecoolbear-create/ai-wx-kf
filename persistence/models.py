@@ -1,0 +1,316 @@
+"""持久层表模型（SQLAlchemy ORM）
+
+对应 persistence/README.md 表清单，P2 阶段先落核心表：
+client_profile / health_record / message_log / alert_log /
+treatment_plan（营养素补充方案）/ monthly_report_draft 等。
+record_type_config 后续阶段补。
+
+JSON 列在 SQLite 与 PostgreSQL 均原生支持，切换零改动。
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from typing import Optional
+
+from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class ClientProfile(Base):
+    """客户档案：健康画像 + 在服药物 + 完备度（档案完备度门的数据源）"""
+
+    __tablename__ = "client_profile"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_userid: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), index=True)
+    nickname: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    age: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    gender: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    tags: Mapped[list] = mapped_column(JSON, default=list)          # 慢病标签 ["糖尿病","高血压"]
+    tags_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)  # 慢病情况已确认（含确认无慢病，S9）
+    meds: Mapped[list] = mapped_column(JSON, default=list)          # 在服药物 ["二甲双胍"]
+    meds_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)  # 用药情况已确认（含确认无用药）
+    profile_completeness: Mapped[float] = mapped_column(Float, default=0.0)
+    consented_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 授权时间（None=未授权，S8 授权门）
+    consent_version: Mapped[str | None] = mapped_column(String(20), nullable=True)  # 授权文本版本留痕
+    # 小知识推送开关（字段名沿用 accept_outreach）：开=允许推小知识（当前不自动直发）；
+    # 关=不推小知识。方案打卡催办与此开关无关。
+    accept_outreach: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    records: Mapped[list["HealthRecord"]] = relationship(back_populates="client")
+
+    def recompute_completeness(self) -> float:
+        """完备度 = 年龄/性别/慢病确认/用药确认 四项覆盖率（阈值 0.8 见 record_type_config）
+        慢病与用药看「确认」而非「非空」——确认无慢病/无用药也算完备。"""
+        filled = [
+            self.age is not None,
+            self.gender is not None,
+            bool(self.tags_confirmed),
+            bool(self.meds_confirmed),
+        ]
+        self.profile_completeness = sum(filled) / len(filled)
+        return self.profile_completeness
+
+
+class HealthRecord(Base):
+    """打卡记录：一次客户 input 意图的完整落库（原始文 + 结构化提取 + 归一化结果）"""
+
+    __tablename__ = "health_record"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    msgid: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)  # 企微消息ID去重
+    raw_text: Mapped[str] = mapped_column(Text)
+    metrics: Mapped[list] = mapped_column(JSON, default=list)   # 归一化后 [{type,value,unit,raw_value,raw_unit,context,measured_at}]
+    diet: Mapped[list] = mapped_column(JSON, default=list)      # [{item,amount_text,meal}]
+    symptoms: Mapped[list] = mapped_column(JSON, default=list)
+    # 方案依从：yes=按时吃了 / no=没吃或漏吃 / unknown=提到了但说不清；无则 null
+    adherence: Mapped[str | None] = mapped_column(String(12), nullable=True, index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+    # S15 纠错留痕：被修改/撤销时存原始指标快照与编辑时间（不硬删，可审计）
+    original_metrics: Mapped[list] = mapped_column(JSON, default=list)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 体检报告 AI 解读文字（仅参考，不替代医生诊断）
+    # 状态：pending=待顾问复核 | confirmed=顾问已确认落档 | rejected=顾问不采纳
+    # 铁律：未 confirmed 的建议不算正式档案解读。
+    ai_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_comment_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 数据来源：auto=AI 自动提取落库 | manual=营养师工作台手动补录（N4）
+    source: Mapped[str] = mapped_column(String(12), default="auto")
+
+    client: Mapped[ClientProfile] = relationship(back_populates="records")
+
+
+class TreatmentPlan(Base):
+    """营养素补充方案：顾问为客户写下吃什么、何时吃、催办话术
+
+    每人至多一份 active 方案（新方案覆盖旧 active → ended）。
+    items: [{name, dose, timing, note, product_id?}]，可来自产品库勾选。
+    starts_on / ends_on：方案监督窗口（北京日历日）。未到开始日或已过结束日不催「方案未吃」。
+    缺省 starts_on=保存次日；ends_on 空=不限期（直到暂停）。
+    """
+
+    __tablename__ = "treatment_plan"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    title: Mapped[str] = mapped_column(String(64), default="营养素补充方案")
+    items: Mapped[list] = mapped_column(JSON, default=list)
+    reminder_script: Mapped[str] = mapped_column(
+        Text, default="今天补充剂按时吃了吗？吃完回我一声就好～")
+    notes: Mapped[str] = mapped_column(Text, default="")  # 顾问内部备注，不对客户直出
+    starts_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    ends_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(String(12), default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class ProductCatalog(Base):
+    """产品库：顾问预先录入的营养素/补充剂，配方案时勾选即可
+
+    默认剂量与时段可在配方案时按客户改写；停用(status=off)后不再出现在勾选列表。
+    """
+
+    __tablename__ = "product_catalog"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    default_dose: Mapped[str] = mapped_column(String(40), default="")
+    default_timing: Mapped[str] = mapped_column(String(40), default="")
+    note: Mapped[str] = mapped_column(String(120), default="")
+    status: Mapped[str] = mapped_column(String(8), default="on", index=True)  # on/off
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class MessageLog(Base):
+    """消息审计日志：双向全量（Harness 复盘 / 合规留痕）"""
+
+    __tablename__ = "message_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), index=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    direction: Mapped[str] = mapped_column(String(4))           # in=客户来 out=系统回
+    msgtype: Mapped[str] = mapped_column(String(16), default="text")
+    content: Mapped[str] = mapped_column(Text)
+    gate_action: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    model: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class ProfileDraft(Base):
+    """S17 体检报告预填草稿：AI 提取结果暂存，客户 H5 逐项确认后才转档案
+
+    铁律：档案写入永远要人确认。草稿≠档案，H5 保存后才落 client_profile，
+    同时草稿中的指标数值作为一条 lab_report 打卡落 health_record。
+    """
+    __tablename__ = "profile_draft"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_userid: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)  # ReportExtraction.model_dump()
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class AlertLog(Base):
+    """危急告警记录（CRITICAL_* / 转人工），工作台告警队列的数据源"""
+
+    __tablename__ = "alert_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64))
+    flag: Mapped[str] = mapped_column(String(40), index=True)   # CRITICAL_HYPOGLYCEMIA 等
+    detail: Mapped[str] = mapped_column(Text, default="")       # 触发原因/数值
+    raw_text: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(12), default="open", index=True)  # open/acked/closed
+    times: Mapped[int] = mapped_column(Integer, default=1)  # 同人同类 open 告警去重计数
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class HandoffState(Base):
+    """N3 会话接管态：营养师是否在工作台接管某客户的对话（人工态下 AI 不抢话）
+
+    注意：这是「本地接管标记」，企微侧会话仍保持 state=1（API 接待），
+    以便营养师经工作台 send_text 直接发消息给客户（state=3 下 API 发消息受限）。
+    state: "ai"（默认，AI 自动接待）/ "human"（营养师接管，AI 静默）。
+    """
+
+    __tablename__ = "handoff_state"
+
+    external_userid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    state: Mapped[str] = mapped_column(String(8), default="ai", index=True)
+    taken_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    taken_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class MonthlyReportDraft(Base):
+    """N5 月报草稿（HITL 闸门）：营养师生成/确认/驳回前的中间态
+
+    状态机：draft（待审）→ approved（确认，待每日一屏发送）→ sent
+                                → rejected（驳回，留原因）
+    content 存结构化月报（统计 + 摘要文本），确认时允许营养师编辑 summary 文本。
+    """
+
+    __tablename__ = "monthly_report_draft"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    period: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
+    status: Mapped[str] = mapped_column(String(12), default="draft", index=True)
+    content: Mapped[dict] = mapped_column(JSON, default=dict)   # 结构化月报
+    reviewer: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class WeeklyReportDraft(Base):
+    """周报短草稿（HITL）：只给本周有打卡的客户生成三五行，顾问确认后发出
+
+    period: 该周周一日期 YYYY-MM-DD（北京时间）。
+    """
+
+    __tablename__ = "weekly_report_draft"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    period: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM-DD（周一）
+    status: Mapped[str] = mapped_column(String(12), default="draft", index=True)
+    summary: Mapped[str] = mapped_column(Text, default="")  # 可编辑短文
+    content: Mapped[dict] = mapped_column(JSON, default=dict)  # 统计附属
+    reviewer: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AdviceDraft(Base):
+    """顾问话术草稿：健康问答等不对客户直发的内容，后台备查，需要时再调
+
+    kind: qa | followup
+    status: pending | used | discarded
+    铁律：不进「必须处理」待办；顾问在微信里照常回，需要时再打开。
+    """
+
+    __tablename__ = "advice_draft"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    kind: Mapped[str] = mapped_column(String(16), default="qa", index=True)
+    user_text: Mapped[str] = mapped_column(Text, default="")
+    draft_text: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class KnowledgeItem(Base):
+    """N6 知识库条目：营养师录入的知识，自动 embedding 入库（本地确定性向量）
+
+    语义检索（M1 RAG）复用 embedding 字段做相似度匹配；本场景只做 CRUD + 入库。
+    tags 建议含方案产品名，供方案知识推送匹配。
+    """
+
+    __tablename__ = "knowledge_item"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(128))
+    content: Mapped[Text] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(String(24), default="general", index=True)
+    tags: Mapped[str] = mapped_column(String(128), default="")  # 逗号分隔标签
+    embedding: Mapped[list | None] = mapped_column(JSON, nullable=True)  # 本地向量
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class KnowledgePushLog(Base):
+    """方案知识推送去重：同一客户同一知识条目不重复发送"""
+
+    __tablename__ = "knowledge_push_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    knowledge_id: Mapped[int] = mapped_column(ForeignKey("knowledge_item.id"), index=True)
+    product_name: Mapped[str] = mapped_column(String(64), default="")
+    sent_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class QualityReview(Base):
+    """N9 回复质量标记：营养师对 AI 回复点「答得不好」→ 进人审队列 → 回流黄金集
+
+    status: draft（待复核，已回流黄金集）/ resolved（已处理）。
+    关联 message_log 中那条 AI 出站回复；回流条目写 harness/golden_set。
+    """
+
+    __tablename__ = "quality_review"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    message_log_id: Mapped[int] = mapped_column(ForeignKey("message_log.id"), index=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(12), default="draft", index=True)
+    reviewer: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    golden_exported: Mapped[bool] = mapped_column(Boolean, default=False)  # 是否已回流黄金集
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

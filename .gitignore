@@ -1,0 +1,22 @@
+# 凭据与本地环境
+.env
+.env.*
+!.env.example
+.kf_cursor.json
+venv/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+persistence/dev.db
+
+# 本地启动日志/PID
+.dev_run/
+
+# 本地开发数据库
+data/
+*.db

@@ -1,0 +1,1190 @@
+"""仓储层：业务代码只经过这里访问数据库（禁止跨层直接写 SQL）"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Optional
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from .models import (
+    AdviceDraft, AlertLog, ClientProfile, HealthRecord, KnowledgeItem,
+    KnowledgePushLog, MessageLog, MonthlyReportDraft, ProductCatalog,
+    ProfileDraft, QualityReview, TreatmentPlan, WeeklyReportDraft)
+
+
+class ClientRepository:
+    def __init__(self, session: Session):
+        self.s = session
+
+    def get_or_create(self, external_userid: str, open_kfid: str) -> ClientProfile:
+        client = self.s.scalar(
+            select(ClientProfile).where(ClientProfile.external_userid == external_userid))
+        if client is None:
+            client = ClientProfile(external_userid=external_userid, open_kfid=open_kfid)
+            client.recompute_completeness()
+            self.s.add(client)
+            self.s.commit()
+        return client
+
+    def set_nickname(self, external_userid: str, nickname: str) -> bool:
+        """写入微信昵称（工作台展示用）；空串忽略。"""
+        nick = (nickname or "").strip()
+        if not nick:
+            return False
+        client = self.s.scalar(
+            select(ClientProfile).where(
+                ClientProfile.external_userid == external_userid))
+        if client is None:
+            return False
+        if client.nickname == nick[:64]:
+            return False
+        client.nickname = nick[:64]
+        self.s.commit()
+        return True
+
+    def apply_wecom_nicknames(self, customer_list: list[dict]) -> int:
+        """把 batchget 返回的 customer_list 写入 nickname，返回更新条数。"""
+        n = 0
+        for info in customer_list or []:
+            uid = (info.get("external_userid") or "").strip()
+            nick = (info.get("nickname") or "").strip()
+            if uid and nick and self.set_nickname(uid, nick):
+                n += 1
+        return n
+
+    def set_consent(self, external_userid: str, open_kfid: str,
+                    version: str) -> ClientProfile:
+        """记录客户授权（S8）：授权时间 + 文本版本，作为合规凭证"""
+        from datetime import datetime, timezone
+        client = self.get_or_create(external_userid, open_kfid)
+        client.consented_at = datetime.now(timezone.utc)
+        client.consent_version = version
+        self.s.commit()
+        return client
+
+    def list_all(self, limit: int = 200) -> list[ClientProfile]:
+        """N2 客户列表：全部在册客户（按 id 升序，脱敏在前端）"""
+        return list(self.s.scalars(
+            select(ClientProfile)
+            .order_by(ClientProfile.id.asc())
+            .limit(limit)))
+
+    def update_profile(self, external_userid: str, open_kfid: str,
+                       age: Optional[int] = None, gender: Optional[str] = None,
+                       tags: Optional[list] = None, tags_confirmed: bool = False,
+                       meds: Optional[list] = None,
+                       meds_confirmed: bool = False) -> ClientProfile:
+        """客户自填画像（S9 H5 提交）。已确认项不降级（确认后不再变回未确认）。"""
+        client = self.get_or_create(external_userid, open_kfid)
+        if age is not None:
+            client.age = age
+        if gender:
+            client.gender = gender
+        if tags is not None:
+            client.tags = tags
+        client.tags_confirmed = client.tags_confirmed or tags_confirmed
+        if meds is not None:
+            client.meds = meds
+        client.meds_confirmed = client.meds_confirmed or meds_confirmed
+        client.recompute_completeness()
+        self.s.commit()
+        return client
+
+    def set_accept_outreach(self, client_id: int, accept: bool) -> bool:
+        """360：小知识推送开关（不影响方案打卡催办）"""
+        client = self.s.get(ClientProfile, client_id)
+        if client is None:
+            return False
+        client.accept_outreach = bool(accept)
+        self.s.commit()
+        return True
+
+    @staticmethod
+    def accepts_outreach(client: Optional[ClientProfile]) -> bool:
+        """是否允许小知识推送；缺省 True（兼容旧行 / None）"""
+        if client is None:
+            return True
+        v = getattr(client, "accept_outreach", True)
+        return v is not False
+
+
+class RecordRepository:
+    def __init__(self, session: Session):
+        self.s = session
+
+    def find_by_msgid(self, msgid: str) -> Optional[HealthRecord]:
+        if not msgid:
+            return None
+        return self.s.scalar(
+            select(HealthRecord).where(HealthRecord.msgid == msgid))
+
+    def set_ai_comment(self, record: HealthRecord, text: str) -> None:
+        """顾问复核通过后，把体检建议写入已有打卡记录。"""
+        record.ai_comment = text
+        self.s.commit()
+
+    def already_saved(self, msgid: str) -> bool:
+        if not msgid:
+            return False
+        return self.s.scalar(
+            select(HealthRecord.id).where(HealthRecord.msgid == msgid)) is not None
+
+    def list_since(self, client_id: int, since) -> list[HealthRecord]:
+        """S14 对话式自查：时间窗内打卡记录（升序）。
+        SQLite 存的是 naive UTC，比较前剥掉时区避免字符串比较失真。"""
+        if getattr(since, "tzinfo", None) is not None:
+            since = since.replace(tzinfo=None)
+        return list(self.s.scalars(
+            select(HealthRecord)
+            .where(HealthRecord.client_id == client_id,
+                   HealthRecord.created_at >= since)
+            .order_by(HealthRecord.created_at.asc())))
+
+    def list_for_client(self, client_id: int, limit: int = 100) -> list[HealthRecord]:
+        """N2 360 档案：某客户全部打卡记录（时间倒序，最新在前）"""
+        return list(self.s.scalars(
+            select(HealthRecord)
+            .where(HealthRecord.client_id == client_id)
+            .order_by(HealthRecord.created_at.desc())
+            .limit(limit)))
+
+    def count_for_client(self, client_id: int) -> int:
+        """N2 客户列表：打卡总数"""
+        return self.s.scalar(
+            select(func.count()).select_from(HealthRecord)
+            .where(HealthRecord.client_id == client_id)) or 0
+
+    def checked_in_today(self, client_id: int) -> bool:
+        """N7 断录检测：客户当日（北京时间）是否有打卡记录"""
+        start = _beijing_today_start()
+        n = self.s.scalar(
+            select(func.count()).select_from(HealthRecord).where(
+                HealthRecord.client_id == client_id,
+                HealthRecord.created_at >= start))
+        return bool(n)
+
+    def today_count(self, client_id: int) -> int:
+        """N7 断录：当日打卡次数"""
+        start = _beijing_today_start()
+        return self.s.scalar(
+            select(func.count()).select_from(HealthRecord).where(
+                HealthRecord.client_id == client_id,
+                HealthRecord.created_at >= start)) or 0
+
+    def latest(self, client_id: int, since_days: int = 1) -> Optional[HealthRecord]:
+        """S15 纠错：客户最近一条打卡记录（用于改/删最近一条）。
+        since_days 内无记录返回 None；已撤销（metrics 清空）的记录不再作为目标。"""
+        from datetime import datetime, timedelta
+        since = datetime.utcnow() - timedelta(days=since_days)
+        return self.s.scalar(
+            select(HealthRecord)
+            .where(HealthRecord.client_id == client_id,
+                   HealthRecord.created_at >= since)
+            .order_by(HealthRecord.created_at.desc())
+            .limit(1))
+
+    def correct_metric(self, record: HealthRecord, metric: dict,
+                       new_value: float) -> None:
+        """S15 纠错（改）：首次编辑存原始快照，再替换目标指标数值，留痕可审计"""
+        import copy
+        from sqlalchemy.orm.attributes import flag_modified
+        from datetime import datetime
+        if not (record.original_metrics or record.edited_at):
+            record.original_metrics = copy.deepcopy(record.metrics or [])
+        for m in (record.metrics or []):
+            if m is metric:  # 按对象身份匹配，避免快照浅拷贝串味
+                m["value"] = new_value
+                break
+        record.edited_at = datetime.utcnow()
+        flag_modified(record, "metrics")
+        flag_modified(record, "original_metrics")
+        self.s.commit()
+
+    def soft_delete_record(self, record: HealthRecord) -> None:
+        """S15 纠错（删/撤销）：不清硬删，存快照并清空当前指标，可审计"""
+        import copy
+        from sqlalchemy.orm.attributes import flag_modified
+        from datetime import datetime
+        record.original_metrics = copy.deepcopy(record.metrics or [])
+        record.metrics = []
+        prefix = "[已撤销] "
+        if not record.raw_text.startswith(prefix):
+            record.raw_text = prefix + record.raw_text
+        record.edited_at = datetime.utcnow()
+        flag_modified(record, "metrics")
+        flag_modified(record, "original_metrics")
+        self.s.commit()
+
+    def update_metric_value(self, record_id: int, metric_type: str,
+                            new_value: float) -> None:
+        """重复打卡「覆盖」：替换记录中指定指标的值（JSON 列需显式标脏）"""
+        from sqlalchemy.orm.attributes import flag_modified
+        rec = self.s.get(HealthRecord, record_id)
+        if rec is None:
+            return
+        for m in (rec.metrics or []):
+            if m.get("type") == metric_type:
+                m["value"] = new_value
+        flag_modified(rec, "metrics")
+        self.s.commit()
+
+    def adhered_today(self, client_id: int) -> bool:
+        """当日是否有 adherence=yes 的记录（按方案「按时吃了」）"""
+        start = _beijing_today_start()
+        n = self.s.scalar(
+            select(func.count()).select_from(HealthRecord).where(
+                HealthRecord.client_id == client_id,
+                HealthRecord.created_at >= start,
+                HealthRecord.adherence == "yes"))
+        return bool(n)
+
+    def today_adherence(self, client_id: int) -> Optional[str]:
+        """当日最新一条带依从标记的记录状态；无则 None"""
+        start = _beijing_today_start()
+        rec = self.s.scalar(
+            select(HealthRecord)
+            .where(HealthRecord.client_id == client_id,
+                   HealthRecord.created_at >= start,
+                   HealthRecord.adherence.isnot(None))
+            .order_by(HealthRecord.created_at.desc())
+            .limit(1))
+        return rec.adherence if rec else None
+
+    def save_input(self, client_id: int, raw_text: str, extracted,
+                   normalized_metrics: Optional[list], confidence: float,
+                   msgid: Optional[str] = None,
+                   ai_comment: Optional[str] = None,
+                   ai_comment_status: Optional[str] = None,
+                   source: str = "auto") -> HealthRecord:
+        """落库一条 input 打卡：结构化提取 + 代码侧归一化结果
+
+        normalized_metrics 为 None 时（如 S17 体检报告确认落库，未经闸门归一化）
+        回退用提取原值，保证记录可查询。
+        source: auto=AI 自动提取 | manual=工作台手动补录（N4）。
+        ai_comment 有内容时默认 status=pending（须顾问复核后才算正式落档）。
+        """
+        if normalized_metrics is not None:
+            metrics = [vars(m) for m in normalized_metrics]
+        else:
+            metrics = [m.model_dump() for m in extracted.metrics]
+        comment = (ai_comment or "").strip() or None
+        status = ai_comment_status
+        if comment and not status:
+            status = "pending"
+        if not comment:
+            status = None
+        adh = getattr(extracted, "adherence", None)
+        if adh is not None and hasattr(adh, "value"):
+            adh = adh.value
+        rec = HealthRecord(
+            client_id=client_id,
+            msgid=msgid or None,
+            raw_text=raw_text,
+            metrics=metrics,
+            diet=[d.model_dump() for d in extracted.diet],
+            symptoms=list(extracted.symptoms),
+            adherence=adh,
+            confidence=confidence,
+            ai_comment=comment,
+            ai_comment_status=status,
+            source=source,
+        )
+        self.s.add(rec)
+        self.s.commit()
+        return rec
+
+    def list_pending_ai_comments(self, limit: int = 50) -> list[HealthRecord]:
+        """待顾问复核的体检报告 AI 建议（有正文且未 confirmed/rejected）"""
+        from sqlalchemy import or_
+        rows = self.s.scalars(
+            select(HealthRecord)
+            .where(HealthRecord.ai_comment.isnot(None),
+                   HealthRecord.ai_comment != "",
+                   or_(HealthRecord.ai_comment_status.is_(None),
+                       HealthRecord.ai_comment_status == "pending"))
+            .order_by(HealthRecord.created_at.desc())
+            .limit(limit)).all()
+        return list(rows)
+
+    def count_pending_ai_comments(self) -> int:
+        return len(self.list_pending_ai_comments(limit=500))
+
+    def confirm_ai_comment(self, record_id: int,
+                           text: Optional[str] = None) -> Optional[HealthRecord]:
+        """顾问确认：可改写正文后标 confirmed"""
+        rec = self.s.get(HealthRecord, record_id)
+        if rec is None:
+            return None
+        body = (text if text is not None else rec.ai_comment) or ""
+        body = body.strip()
+        if not body:
+            return None
+        rec.ai_comment = body
+        rec.ai_comment_status = "confirmed"
+        self.s.commit()
+        return rec
+
+    def reject_ai_comment(self, record_id: int) -> Optional[HealthRecord]:
+        """顾问不采纳：保留原文痕迹，状态 rejected，不算正式解读"""
+        rec = self.s.get(HealthRecord, record_id)
+        if rec is None:
+            return None
+        rec.ai_comment_status = "rejected"
+        self.s.commit()
+        return rec
+
+    def manual_record(self, client_id: int, raw_text: str, metrics: list,
+                      confidence: float = 0.6,
+                      msgid: Optional[str] = None) -> HealthRecord:
+        """N4 手动补录：营养师在工作台选定一条客户消息后手工标提取结果
+
+        等价落库一条打卡，但 source=manual 以区分 AI 自动提取，便于审计与追溯。
+        metrics 为已构造好的归一化指标 dict 列表（结构同 NormalizedMetric.vars()）。
+        """
+        rec = HealthRecord(
+            client_id=client_id,
+            msgid=msgid or None,
+            raw_text=raw_text,
+            metrics=metrics,
+            diet=[],
+            symptoms=[],
+            confidence=confidence,
+            source="manual",
+        )
+        self.s.add(rec)
+        self.s.commit()
+        return rec
+
+
+class MessageLogRepository:
+    def __init__(self, session: Session):
+        self.s = session
+
+    def log(self, open_kfid: str, external_userid: str, direction: str,
+            content: str, msgtype: str = "text",
+            gate_action: Optional[str] = None,
+            confidence: Optional[float] = None,
+            model: Optional[str] = None) -> None:
+        self.s.add(MessageLog(
+            open_kfid=open_kfid, external_userid=external_userid,
+            direction=direction, msgtype=msgtype, content=content,
+            gate_action=gate_action, confidence=confidence, model=model))
+        self.s.commit()
+
+    def recent_dialog(self, external_userid: str, minutes: int = 30,
+                      limit: int = 8) -> list[MessageLog]:
+        """近期对话（升序）：会话上下文数据源，喂给理解层 session_summary"""
+        from datetime import datetime, timedelta
+        since = datetime.utcnow() - timedelta(minutes=minutes)
+        rows = self.s.scalars(
+            select(MessageLog)
+            .where(MessageLog.external_userid == external_userid,
+                   MessageLog.created_at >= since)
+            .order_by(MessageLog.created_at.desc())
+            .limit(limit)).all()
+        return list(reversed(rows))
+
+    def recent_conversations(self, limit: int = 30) -> list[dict]:
+        """N3 活跃会话列表：每个 external_userid 最近一条消息（按最后互动时间倒序）。
+
+        返回 [{external_userid, open_kfid, last_at, last_in, last_preview}]
+        last_in=最后一条是否客户来（用于判断等待客服/营养师回复）。
+        """
+        from sqlalchemy import func
+        # 每个客户的最后消息时间
+        sub = (
+            select(MessageLog.external_userid,
+                   func.max(MessageLog.created_at).label("last_at"))
+            .group_by(MessageLog.external_userid)
+            .subquery())
+        rows = self.s.execute(
+            select(MessageLog)
+            .join(sub, (MessageLog.external_userid == sub.c.external_userid)
+                  & (MessageLog.created_at == sub.c.last_at))
+            .order_by(sub.c.last_at.desc())
+            .limit(limit)).scalars().all()
+        out = []
+        for r in rows:
+            preview = r.content
+            if r.direction == "in":
+                preview = "客户：" + preview
+            else:
+                preview = "助理：" + preview
+            out.append({
+                "external_userid": r.external_userid,
+                "open_kfid": r.open_kfid,
+                "last_at": r.created_at,
+                "last_in": r.direction == "in",
+                "last_preview": (preview[:60] + "…") if len(preview) > 60 else preview,
+            })
+        return out
+
+    def list_for_client(self, external_userid: str, direction: Optional[str] = None,
+                        limit: int = 50) -> list[MessageLog]:
+        """N4 手动补录数据源：某客户的消息记录（倒序，最新在前）。
+        direction='in' 仅取客户来消息（补录入口只针对客户侧原始消息）。"""
+        q = (select(MessageLog)
+             .where(MessageLog.external_userid == external_userid))
+        if direction:
+            q = q.where(MessageLog.direction == direction)
+        q = q.order_by(MessageLog.created_at.desc()).limit(limit)
+        return list(self.s.scalars(q))
+
+    def last_inbound_at(self, external_userid: str) -> Optional[datetime]:
+        """N8 主动随访：客户最后一条来消息时间（用于 48h 窗口判定）"""
+        return self.s.scalar(
+            select(func.max(MessageLog.created_at)).where(
+                MessageLog.external_userid == external_userid,
+                MessageLog.direction == "in"))
+
+
+class DraftRepository:
+    """S17 体检报告预填草稿（每人至多一份，新报告覆盖旧草稿）"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def save_draft(self, external_userid: str, open_kfid: str,
+                   payload: dict) -> ProfileDraft:
+        draft = self.s.scalar(
+            select(ProfileDraft).where(ProfileDraft.external_userid == external_userid))
+        if draft is None:
+            draft = ProfileDraft(external_userid=external_userid,
+                                 open_kfid=open_kfid, payload=payload)
+            self.s.add(draft)
+        else:
+            draft.open_kfid = open_kfid
+            draft.payload = payload
+            draft.created_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return draft
+
+    def get_draft(self, external_userid: str) -> Optional[ProfileDraft]:
+        return self.s.scalar(
+            select(ProfileDraft).where(ProfileDraft.external_userid == external_userid))
+
+    def clear_draft(self, external_userid: str) -> None:
+        draft = self.get_draft(external_userid)
+        if draft is not None:
+            self.s.delete(draft)
+            self.s.commit()
+
+
+class AlertRepository:
+    def __init__(self, session: Session):
+        self.s = session
+
+    def raise_alerts(self, open_kfid: str, external_userid: str,
+                     flags: list[str], reasons: list[str], raw_text: str) -> None:
+        """同类 open 告警去重：刷新原条（次数+1、内容/时间更新），不刷屏工作台"""
+        from datetime import datetime
+        for flag in flags:
+            existing = self.s.scalar(
+                select(AlertLog).where(
+                    AlertLog.external_userid == external_userid,
+                    AlertLog.flag == flag,
+                    AlertLog.status == "open"))
+            if existing is not None:
+                existing.times = (existing.times or 1) + 1
+                existing.detail = "; ".join(reasons)
+                existing.raw_text = raw_text[:500]
+                existing.created_at = datetime.utcnow()  # 置顶提醒：最新触发
+            else:
+                self.s.add(AlertLog(
+                    open_kfid=open_kfid, external_userid=external_userid,
+                    flag=flag, detail="; ".join(reasons), raw_text=raw_text[:500]))
+        self.s.commit()
+
+    def list_alerts(self, status: Optional[str] = None,
+                    limit: int = 100) -> list[AlertLog]:
+        """告警队列（工作台数据源），按时间倒序"""
+        q = select(AlertLog).order_by(AlertLog.id.desc()).limit(limit)
+        if status:
+            q = q.where(AlertLog.status == status)
+        return list(self.s.scalars(q))
+
+    def count_by_status(self) -> dict[str, int]:
+        from sqlalchemy import func
+        rows = self.s.execute(
+            select(AlertLog.status, func.count()).group_by(AlertLog.status)).all()
+        return {r[0]: r[1] for r in rows}
+
+    def set_status(self, alert_id: int, status: str) -> bool:
+        alert = self.s.get(AlertLog, alert_id)
+        if alert is None:
+            return False
+        alert.status = status
+        self.s.commit()
+        return True
+
+    def list_for_client(self, external_userid: str, limit: int = 50) -> list[AlertLog]:
+        """N2 360 档案：某客户全部告警历史（时间倒序）"""
+        return list(self.s.scalars(
+            select(AlertLog)
+            .where(AlertLog.external_userid == external_userid)
+            .order_by(AlertLog.id.desc())
+            .limit(limit)))
+
+    def count_open_for_client(self, external_userid: str) -> int:
+        """N2 客户列表：未处理告警数（红点提示）"""
+        from sqlalchemy import func
+        return self.s.scalar(
+            select(func.count()).select_from(AlertLog).where(
+                AlertLog.external_userid == external_userid,
+                AlertLog.status == "open")) or 0
+
+
+class HandoffRepository:
+    """N3 会话接管态：本地标记某客户是否由营养师在工作台接管（AI 静默）"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def get(self, external_userid: str) -> Optional["HandoffState"]:
+        from .models import HandoffState
+        return self.s.get(HandoffState, external_userid)
+
+    def is_human(self, external_userid: str) -> bool:
+        from .models import HandoffState
+        row = self.s.get(HandoffState, external_userid)
+        return row is not None and row.state == "human"
+
+    def take(self, external_userid: str, open_kfid: str,
+             by: str = "nutritionist") -> None:
+        """接管：标记 human（不调企微 state=3，保持 state=1 以便 API 发消息）"""
+        from datetime import datetime, timezone
+        from .models import HandoffState
+        row = self.s.get(HandoffState, external_userid)
+        if row is None:
+            row = HandoffState(external_userid=external_userid, open_kfid=open_kfid)
+            self.s.add(row)
+        row.open_kfid = open_kfid
+        row.state = "human"
+        row.taken_at = datetime.now(timezone.utc)
+        row.released_at = None
+        row.taken_by = by
+        self.s.commit()
+
+    def release(self, external_userid: str) -> None:
+        """释放回 AI 接待"""
+        from datetime import datetime, timezone
+        from .models import HandoffState
+        row = self.s.get(HandoffState, external_userid)
+        if row is None:
+            return
+        row.state = "ai"
+        row.released_at = datetime.now(timezone.utc)
+        self.s.commit()
+
+    def list_human(self) -> list["HandoffState"]:
+        from .models import HandoffState
+        return list(self.s.scalars(
+            select(HandoffState).where(HandoffState.state == "human")
+            .order_by(HandoffState.taken_at.desc())))
+
+
+class MonthlyReportRepository:
+    """N5 月报草稿（HITL 闸门）：生成 / 列表 / 确认 / 驳回"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def generate(self, client_id: int, period: str,
+                 reviewer: Optional[str] = None) -> MonthlyReportDraft:
+        """聚合生成并落库一条月报草稿（status=draft）"""
+        from .models import ClientProfile
+        from shared.utils.monthly_report import build_draft
+        client = self.s.get(ClientProfile, client_id)
+        if client is None:
+            raise ValueError("客户不存在")
+        return build_draft(self.s, client, period, reviewer=reviewer)
+
+    def list_all(self, status: Optional[str] = None) -> list[MonthlyReportDraft]:
+        q = select(MonthlyReportDraft).order_by(
+            MonthlyReportDraft.created_at.desc())
+        if status:
+            q = q.where(MonthlyReportDraft.status == status)
+        return list(self.s.scalars(q))
+
+    def get(self, draft_id: int) -> Optional[MonthlyReportDraft]:
+        return self.s.get(MonthlyReportDraft, draft_id)
+
+    def exists_for(self, client_id: int, period: str) -> bool:
+        """S18 月报自动触发幂等判定：该客户该周期是否已有草稿"""
+        from sqlalchemy import func
+        return self.s.scalar(
+            select(func.count()).select_from(MonthlyReportDraft).where(
+                MonthlyReportDraft.client_id == client_id,
+                MonthlyReportDraft.period == period)) > 0
+
+    def count_pending(self) -> int:
+        from sqlalchemy import func
+        return self.s.scalar(
+            select(func.count()).select_from(MonthlyReportDraft).where(
+                MonthlyReportDraft.status == "draft")) or 0
+
+    def approve(self, draft_id: int, reviewer: str,
+                edited_content: Optional[dict] = None) -> bool:
+        d = self.s.get(MonthlyReportDraft, draft_id)
+        if d is None:
+            return False
+        d.status = "approved"
+        d.reviewer = reviewer
+        d.reviewed_at = _now()
+        if edited_content is not None:
+            d.content = edited_content
+        self.s.commit()
+        return True
+
+    def reject(self, draft_id: int, reviewer: str, reason: str) -> bool:
+        d = self.s.get(MonthlyReportDraft, draft_id)
+        if d is None:
+            return False
+        d.status = "rejected"
+        d.reviewer = reviewer
+        d.reject_reason = reason
+        d.reviewed_at = _now()
+        self.s.commit()
+        return True
+
+    def mark_sent(self, draft_id: int) -> bool:
+        d = self.s.get(MonthlyReportDraft, draft_id)
+        if d is None or d.status != "approved":
+            return False
+        d.status = "sent"
+        d.reviewed_at = d.reviewed_at or _now()
+        self.s.commit()
+        return True
+
+    def list_approved(self) -> list[MonthlyReportDraft]:
+        return list(self.s.scalars(
+            select(MonthlyReportDraft).where(MonthlyReportDraft.status == "approved")
+            .order_by(MonthlyReportDraft.id.desc())))
+
+
+class WeeklyReportRepository:
+    """周报短草稿：有打卡才生成；列表 / 确认 / 驳回"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def generate(self, client_id: int, period: str,
+                 reviewer: Optional[str] = None) -> Optional[WeeklyReportDraft]:
+        from shared.utils.weekly_report import create_weekly_draft
+        client = self.s.get(ClientProfile, client_id)
+        if client is None:
+            raise ValueError("客户不存在")
+        return create_weekly_draft(self.s, client, period, reviewer=reviewer)
+
+    def list_all(self, status: Optional[str] = None) -> list[WeeklyReportDraft]:
+        q = select(WeeklyReportDraft).order_by(WeeklyReportDraft.created_at.desc())
+        if status:
+            q = q.where(WeeklyReportDraft.status == status)
+        return list(self.s.scalars(q))
+
+    def get(self, draft_id: int) -> Optional[WeeklyReportDraft]:
+        return self.s.get(WeeklyReportDraft, draft_id)
+
+    def exists_for(self, client_id: int, period: str) -> bool:
+        return self.s.scalar(
+            select(func.count()).select_from(WeeklyReportDraft).where(
+                WeeklyReportDraft.client_id == client_id,
+                WeeklyReportDraft.period == period)) > 0
+
+    def count_pending(self) -> int:
+        return self.s.scalar(
+            select(func.count()).select_from(WeeklyReportDraft).where(
+                WeeklyReportDraft.status == "draft")) or 0
+
+    def approve(self, draft_id: int, reviewer: str,
+                edited_summary: Optional[str] = None) -> bool:
+        d = self.s.get(WeeklyReportDraft, draft_id)
+        if d is None:
+            return False
+        d.status = "approved"
+        d.reviewer = reviewer
+        d.reviewed_at = _now()
+        if edited_summary is not None:
+            d.summary = edited_summary
+        self.s.commit()
+        return True
+
+    def reject(self, draft_id: int, reviewer: str, reason: str) -> bool:
+        d = self.s.get(WeeklyReportDraft, draft_id)
+        if d is None:
+            return False
+        d.status = "rejected"
+        d.reviewer = reviewer
+        d.reject_reason = reason
+        d.reviewed_at = _now()
+        self.s.commit()
+        return True
+
+    def mark_sent(self, draft_id: int) -> bool:
+        d = self.s.get(WeeklyReportDraft, draft_id)
+        if d is None or d.status != "approved":
+            return False
+        d.status = "sent"
+        d.reviewed_at = d.reviewed_at or _now()
+        self.s.commit()
+        return True
+
+    def list_approved(self) -> list[WeeklyReportDraft]:
+        return list(self.s.scalars(
+            select(WeeklyReportDraft).where(WeeklyReportDraft.status == "approved")
+            .order_by(WeeklyReportDraft.id.desc())))
+
+
+class AdviceDraftRepository:
+    """顾问话术草稿：健康问答备查，不进必须处理待办"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def save(self, *, client_id: int, external_userid: str, open_kfid: str,
+             kind: str, user_text: str, draft_text: str) -> AdviceDraft:
+        row = AdviceDraft(
+            client_id=client_id, external_userid=external_userid,
+            open_kfid=open_kfid or "", kind=kind or "qa",
+            user_text=user_text or "", draft_text=draft_text or "")
+        self.s.add(row)
+        self.s.commit()
+        return row
+
+    def list_pending(self, limit: int = 100) -> list[AdviceDraft]:
+        return list(self.s.scalars(
+            select(AdviceDraft).where(AdviceDraft.status == "pending")
+            .order_by(AdviceDraft.id.desc()).limit(limit)))
+
+    def list_for_client(self, external_userid: str,
+                        limit: int = 50) -> list[AdviceDraft]:
+        return list(self.s.scalars(
+            select(AdviceDraft).where(
+                AdviceDraft.external_userid == external_userid)
+            .order_by(AdviceDraft.id.desc()).limit(limit)))
+
+    def get(self, draft_id: int) -> Optional[AdviceDraft]:
+        return self.s.get(AdviceDraft, draft_id)
+
+    def mark_used(self, draft_id: int) -> bool:
+        d = self.s.get(AdviceDraft, draft_id)
+        if d is None:
+            return False
+        d.status = "used"
+        d.used_at = _now()
+        self.s.commit()
+        return True
+
+    def discard(self, draft_id: int) -> bool:
+        d = self.s.get(AdviceDraft, draft_id)
+        if d is None:
+            return False
+        d.status = "discarded"
+        self.s.commit()
+        return True
+
+
+def _now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+class KnowledgeRepository:
+    """N6 知识库：条目 CRUD + 自动 embedding 入库 + 本地语义检索
+
+    分类体系（受控内容优先）：brand_compliance / faq / high_risk_stance 为受控核心，
+    general 仅兼容。embedding 用本地确定性向量（shared/utils/embed.py），入库即算，
+    不依赖外部服务；语义检索（M1 RAG）复用 search()，受控类别自动加权优先。
+    """
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def add(self, title: str, content: str,
+            category: str = "general", tags: str = "") -> KnowledgeItem:
+        item = KnowledgeItem(
+            title=title, content=content, category=category, tags=tags or "",
+            embedding=self._embed(title, content))
+        self.s.add(item)
+        self.s.commit()
+        return item
+
+    def edit(self, item_id: int, title: str, content: str,
+             category: str = "general", tags: str = "") -> bool:
+        item = self.s.get(KnowledgeItem, item_id)
+        if item is None:
+            return False
+        item.title = title
+        item.content = content
+        item.category = category
+        item.tags = tags or ""
+        item.embedding = self._embed(title, content)
+        self.s.commit()
+        return True
+
+    def delete(self, item_id: int) -> bool:
+        item = self.s.get(KnowledgeItem, item_id)
+        if item is None:
+            return False
+        self.s.delete(item)
+        self.s.commit()
+        return True
+
+    def get(self, item_id: int) -> Optional[KnowledgeItem]:
+        return self.s.get(KnowledgeItem, item_id)
+
+    def list_all(self) -> list[KnowledgeItem]:
+        return list(self.s.scalars(
+            select(KnowledgeItem).order_by(KnowledgeItem.created_at.desc())))
+
+    def search(self, query: str, top_k: int = 5,
+                boost_controlled: bool = True) -> list[tuple[KnowledgeItem, float]]:
+        """本地余弦相似度检索（M1 RAG 复用口径）；库外无近邻由调用方判阈值。
+
+        boost_controlled=True 时对受控类别（品牌合规/FAQ/高风险立场）做小幅加分，
+        使受控内容优先于通识命中（受控内容优先设计）。
+        """
+        from shared.config.settings import KB_CONTROLLED_CATEGORIES
+        from shared.utils.embed import cosine, embed
+        qv = embed(query)
+        scored = []
+        for it in self.list_all():
+            if not it.embedding:
+                continue
+            s = cosine(qv, it.embedding)
+            if boost_controlled and getattr(it, "category", "general") in KB_CONTROLLED_CATEGORIES:
+                s = min(1.0, s + 0.15)
+            scored.append((it, s))
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return scored[:top_k]
+
+    @staticmethod
+    def _embed(title: str, content: str):
+        from shared.utils.embed import embed
+        return embed(f"{title}\n{content}")
+
+    def match_for_product(self, product_name: str,
+                          exclude_ids: Optional[set] = None
+                          ) -> Optional[KnowledgeItem]:
+        """方案知识推送：优先 tags 含产品名，否则语义检索。"""
+        name = (product_name or "").strip()
+        if not name:
+            return None
+        exclude_ids = exclude_ids or set()
+        name_l = name.lower()
+        tag_hits = []
+        for it in self.list_all():
+            if it.id in exclude_ids:
+                continue
+            tags = (it.tags or "").lower()
+            parts = [p.strip() for p in tags.replace("，", ",").split(",") if p.strip()]
+            if name_l in parts or name_l in tags:
+                tag_hits.append(it)
+        if tag_hits:
+            return tag_hits[0]
+        for it, score in self.search(name, top_k=5, boost_controlled=True):
+            if it.id in exclude_ids:
+                continue
+            if score < 0.15:
+                continue
+            return it
+        return None
+
+
+class KnowledgePushRepository:
+    """方案知识推送去重日志"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def already_sent(self, client_id: int, knowledge_id: int) -> bool:
+        return self.s.scalar(
+            select(KnowledgePushLog).where(
+                KnowledgePushLog.client_id == client_id,
+                KnowledgePushLog.knowledge_id == knowledge_id
+            ).limit(1)) is not None
+
+    def sent_knowledge_ids(self, client_id: int) -> set[int]:
+        rows = self.s.scalars(
+            select(KnowledgePushLog.knowledge_id).where(
+                KnowledgePushLog.client_id == client_id))
+        return set(rows)
+
+    def log_sent(self, client_id: int, knowledge_id: int,
+                 product_name: str = "") -> KnowledgePushLog:
+        row = KnowledgePushLog(
+            client_id=client_id, knowledge_id=knowledge_id,
+            product_name=(product_name or "")[:64])
+        self.s.add(row)
+        self.s.commit()
+        return row
+
+
+class QualityReviewRepository:
+    """N9 回复质量标记：标记 AI 回复 → 进人审队列 → 回流黄金集
+
+    flag() 落 quality_review(status=draft) 并立即回流黄金集 JSONL；
+    resolve() 标记已处理。
+    """
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def flag(self, message_log_id: int, reason: str,
+             reviewer: str = "wb") -> Optional[QualityReview]:
+        from .models import MessageLog
+        msg = self.s.get(MessageLog, message_log_id)
+        if msg is None or msg.direction != "out":
+            return None
+        # 同一条回复重复标记不重复回流
+        existing = self.s.scalar(
+            select(QualityReview).where(
+                QualityReview.message_log_id == message_log_id))
+        if existing is not None:
+            return existing
+        qr = QualityReview(
+            message_log_id=message_log_id,
+            external_userid=msg.external_userid,
+            reason=reason, status="draft", reviewer=reviewer,
+            golden_exported=False)
+        self.s.add(qr)
+        self.s.commit()
+        self._export_golden(qr, msg)
+        qr.golden_exported = True
+        self.s.commit()
+        return qr
+
+    def list_all(self, status: Optional[str] = None) -> list[QualityReview]:
+        q = select(QualityReview).order_by(QualityReview.created_at.desc())
+        if status:
+            q = q.where(QualityReview.status == status)
+        return list(self.s.scalars(q))
+
+    def get(self, review_id: int) -> Optional[QualityReview]:
+        return self.s.get(QualityReview, review_id)
+
+    def count_pending(self) -> int:
+        from sqlalchemy import func
+        return self.s.scalar(
+            select(func.count()).select_from(QualityReview).where(
+                QualityReview.status == "draft")) or 0
+
+    def resolve(self, review_id: int, reviewer: str = "wb") -> bool:
+        qr = self.s.get(QualityReview, review_id)
+        if qr is None:
+            return False
+        qr.status = "resolved"
+        qr.reviewer = reviewer
+        qr.resolved_at = _now()
+        self.s.commit()
+        return True
+
+    def _export_golden(self, qr: QualityReview, msg: MessageLog) -> None:
+        """回流黄金集：写 harness/golden_set/quality_feedback.jsonl（学习闭环入口）"""
+        import json
+        import os
+        root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
+        out_dir = os.path.join(root, "harness", "golden_set")
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, "quality_feedback.jsonl")
+        entry = {
+            "type": "reply_quality",
+            "external_userid": qr.external_userid,
+            "ai_reply": msg.content,
+            "reason": qr.reason,
+            "flagged_at": qr.created_at.isoformat() if qr.created_at else None,
+        }
+        with open(out_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+class PlanRepository:
+    """营养素补充方案：顾问 CRUD，每人至多一份 active"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def get_active(self, client_id: int) -> Optional[TreatmentPlan]:
+        return self.s.scalar(
+            select(TreatmentPlan)
+            .where(TreatmentPlan.client_id == client_id,
+                   TreatmentPlan.status == "active")
+            .order_by(TreatmentPlan.updated_at.desc())
+            .limit(1))
+
+    def get_current(self, client_id: int) -> Optional[TreatmentPlan]:
+        """展示用：优先 active，否则最近一份（含已暂停）。"""
+        active = self.get_active(client_id)
+        if active is not None:
+            return active
+        return self.s.scalar(
+            select(TreatmentPlan)
+            .where(TreatmentPlan.client_id == client_id)
+            .order_by(TreatmentPlan.updated_at.desc())
+            .limit(1))
+
+    def list_active_clients(self) -> list[TreatmentPlan]:
+        return list(self.s.scalars(
+            select(TreatmentPlan).where(TreatmentPlan.status == "active")))
+
+    _UNSET = object()
+
+    def upsert_active(self, client_id: int, *, title: str, items: list,
+                      reminder_script: str, notes: str = "",
+                      starts_on=_UNSET, ends_on=_UNSET) -> TreatmentPlan:
+        """保存/更新方案并置为 active。
+
+        若仅有已暂停方案，在其上恢复并更新，避免「看不见又新建一份」。
+        starts_on / ends_on：未传时新建默认次日开始；更新保留原值；显传 None=不限期。
+        """
+        from datetime import timedelta, timezone as tz
+        plan = self.get_current(client_id)
+        title = (title or "营养素补充方案").strip()[:64]
+        script = (reminder_script or "").strip() or (
+            "今天补充剂按时吃了吗？吃完回我一声就好～")
+        bj_today = datetime.now(tz(timedelta(hours=8))).date()
+        if plan is None:
+            so = (bj_today + timedelta(days=1)
+                  if starts_on is self._UNSET else starts_on)
+            eo = None if ends_on is self._UNSET else ends_on
+            plan = TreatmentPlan(
+                client_id=client_id, title=title, items=items or [],
+                reminder_script=script, notes=notes or "",
+                starts_on=so, ends_on=eo, status="active")
+            self.s.add(plan)
+        else:
+            plan.title = title
+            plan.items = items or []
+            plan.reminder_script = script
+            plan.notes = notes or ""
+            plan.status = "active"
+            if starts_on is not self._UNSET:
+                plan.starts_on = starts_on
+            if ends_on is not self._UNSET:
+                plan.ends_on = ends_on
+            # 从暂停恢复且仍无开始日 → 默认次日
+            if plan.starts_on is None and starts_on is self._UNSET:
+                plan.starts_on = bj_today + timedelta(days=1)
+            plan.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return plan
+
+    @staticmethod
+    def supervising_on(plan: TreatmentPlan, day=None) -> bool:
+        """当日是否在方案监督窗口内（北京日历日）。starts/ends 空则不限制该侧。
+        非 active 不算监督中。"""
+        from datetime import timedelta, timezone as tz
+        if getattr(plan, "status", "active") != "active":
+            return False
+        if day is None:
+            day = datetime.now(tz(timedelta(hours=8))).date()
+        if plan.starts_on is not None and day < plan.starts_on:
+            return False
+        if plan.ends_on is not None and day > plan.ends_on:
+            return False
+        return True
+
+    def pause(self, client_id: int) -> bool:
+        plan = self.get_active(client_id)
+        if plan is None:
+            return False
+        plan.status = "paused"
+        plan.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return True
+
+    def resume(self, client_id: int) -> bool:
+        plan = self.get_current(client_id)
+        if plan is None or plan.status == "active":
+            return False
+        plan.status = "active"
+        if plan.starts_on is None:
+            from datetime import timedelta, timezone as tz
+            bj = datetime.now(tz(timedelta(hours=8))).date()
+            plan.starts_on = bj + timedelta(days=1)
+        plan.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return True
+
+    def delete(self, client_id: int) -> bool:
+        """删除当前方案（active 或 paused），硬删除。"""
+        plan = self.get_current(client_id)
+        if plan is None:
+            return False
+        self.s.delete(plan)
+        self.s.commit()
+        return True
+
+
+class ProductRepository:
+    """产品库：补充剂预设，配方案时勾选"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def list_all(self, include_off: bool = False) -> list[ProductCatalog]:
+        q = select(ProductCatalog).order_by(ProductCatalog.name.asc())
+        if not include_off:
+            q = q.where(ProductCatalog.status == "on")
+        return list(self.s.scalars(q))
+
+    def get(self, product_id: int) -> Optional[ProductCatalog]:
+        return self.s.get(ProductCatalog, product_id)
+
+    def add(self, name: str, default_dose: str = "",
+            default_timing: str = "", note: str = "") -> ProductCatalog:
+        p = ProductCatalog(
+            name=name.strip()[:64],
+            default_dose=(default_dose or "").strip()[:40],
+            default_timing=(default_timing or "").strip()[:40],
+            note=(note or "").strip()[:120],
+            status="on")
+        self.s.add(p)
+        self.s.commit()
+        return p
+
+    def update(self, product_id: int, *, name: str, default_dose: str = "",
+               default_timing: str = "", note: str = "") -> Optional[ProductCatalog]:
+        p = self.s.get(ProductCatalog, product_id)
+        if p is None:
+            return None
+        p.name = name.strip()[:64]
+        p.default_dose = (default_dose or "").strip()[:40]
+        p.default_timing = (default_timing or "").strip()[:40]
+        p.note = (note or "").strip()[:120]
+        p.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return p
+
+    def set_status(self, product_id: int, status: str) -> bool:
+        if status not in ("on", "off"):
+            return False
+        p = self.s.get(ProductCatalog, product_id)
+        if p is None:
+            return False
+        p.status = status
+        p.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return True
+
+    def delete(self, product_id: int) -> bool:
+        p = self.s.get(ProductCatalog, product_id)
+        if p is None:
+            return False
+        self.s.delete(p)
+        self.s.commit()
+        return True
+
+
+# ---------- 辅助查询（N7 断录 / N8 48h 窗口） ----------
+
+
+def _beijing_today_start(now=None) -> datetime:
+    """北京时间当日 00:00（naive，便于与 SQLite naive 时间比较）"""
+    from datetime import timedelta, timezone as tz
+    if now is None:
+        now = datetime.now(tz(timedelta(hours=8)))
+    bj = now.astimezone(tz(timedelta(hours=8)))
+    return bj.replace(hour=0, minute=0, second=0, microsecond=0)

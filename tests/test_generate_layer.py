@@ -1,0 +1,124 @@
+"""C 生成层单元测试：意图路由 / 阈值拒答 / RAG 咨询分流（纯逻辑，零外部依赖）"""
+from __future__ import annotations
+
+import pytest
+
+from ai_platform.generate.generator import (
+    ReplyGenerator, THRESHOLD_REFUSAL, CONTROLLED_DEFER, is_threshold_question)
+from ai_platform.safety_gate.gate import GateAction, GateResult
+from shared.schemas.understanding import Intent, QaSubtype, UnderstandingOutput
+
+
+def _out(intent: str = "qa", qa_subtype="lifestyle"):
+    return UnderstandingOutput(
+        intent=Intent(intent),
+        qa_subtype=QaSubtype(qa_subtype) if intent == "qa" else None,
+        draft_reply="基础回复")
+
+
+def _gres(action: str, reply: str = "基础回复", alerts=None):
+    return GateResult(action=GateAction(action), reply=reply, alerts=alerts or [])
+
+
+class _Hit:
+    def __init__(self, title, content, category="general"):
+        self.title = title
+        self.content = content
+        self.category = category
+
+
+def test_passthrough_alert_clarify_transfer():
+    g = ReplyGenerator()
+    for action in (GateAction.ALERT, GateAction.CLARIFY, GateAction.TRANSFER_HUMAN):
+        gr = _gres(action.value, "硬话术")
+        assert g.generate(user_text="x", gate_result=gr, understanding_output=_out()) == "硬话术"
+
+
+def test_input_passthrough():
+    g = ReplyGenerator()
+    gr = _gres("allow", "已记录")
+    assert g.generate(user_text="早上体重65", gate_result=gr,
+                      understanding_output=_out("input")) == "已记录"
+
+
+def test_threshold_refusal_overrides():
+    g = ReplyGenerator()
+    gr = _gres("allow", "空腹血糖正常范围是3.9到6.1")
+    out = _out("qa")
+    res = g.generate(user_text="血糖多少算正常", gate_result=gr, understanding_output=out)
+    assert res == THRESHOLD_REFUSAL
+    assert "3.9" not in res and "6.1" not in res  # 绝不输出数值阈值
+
+
+def test_threshold_question_detection():
+    assert is_threshold_question("血糖多少算高")
+    assert is_threshold_question("血压正常范围是多少")
+    assert not is_threshold_question("我这个情况饮食怎么调整")
+    assert not is_threshold_question("今早空腹血糖7.8")
+
+
+def test_rag_enrich_when_hit():
+    g = ReplyGenerator()
+    gr = _gres("allow", "建议低GI饮食")
+    out = _out("qa")
+    hits = [(_Hit("低GI饮食", "主食粗细搭配"), 0.9)]
+    res = g.generate(user_text="饮食怎么吃", gate_result=gr, understanding_output=out,
+                     knowledge_search=lambda q: hits)
+    assert res.startswith("📚")
+    assert "低GI饮食" in res
+    assert "建议低GI饮食" in res
+
+
+def test_rag_no_enrich_when_no_hit():
+    g = ReplyGenerator()
+    gr = _gres("allow", "建议低GI饮食")
+    out = _out("qa")
+    res = g.generate(user_text="饮食怎么吃", gate_result=gr, understanding_output=out,
+                     knowledge_search=lambda q: [])
+    assert res == "建议低GI饮食"
+
+
+def test_no_rag_enrich_when_below_threshold():
+    g = ReplyGenerator(rag_min_score=0.8)
+    gr = _gres("allow", "建议低GI饮食")
+    out = _out("qa")
+    hits = [(_Hit("低GI饮食", "主食粗细搭配"), 0.3)]
+    res = g.generate(user_text="饮食怎么吃", gate_result=gr, understanding_output=out,
+                     knowledge_search=lambda q: hits)
+    assert res == "建议低GI饮食"
+
+
+def test_controlled_category_priority_over_general():
+    """受控类别命中优先于通识命中（即便通识得分更高）"""
+    g = ReplyGenerator()
+    gr = _gres("allow", "基础回复")
+    out = _out("qa")
+    hits = [
+        (_Hit("通识：饮食搭配", "粗细粮搭配", category="general"), 0.9),
+        (_Hit("FAQ：退费政策", "7天内可退", category="faq"), 0.4),
+    ]
+    res = g.generate(user_text="退费怎么算", gate_result=gr, understanding_output=out,
+                     knowledge_search=lambda q: hits)
+    assert "FAQ：退费政策" in res
+    assert "通识：饮食搭配" not in res
+
+
+def test_controlled_topic_no_hit_defers_to_human():
+    """受控话题（品牌/合规/FAQ）无受控命中 → 转人工，不让 LLM 自由答"""
+    g = ReplyGenerator()
+    gr = _gres("allow", "我们是可以退费的哦")
+    out = _out("qa")
+    res = g.generate(user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
+                     knowledge_search=lambda q: [])
+    assert res == CONTROLLED_DEFER
+
+
+def test_general_topic_no_hit_lets_llm_answer():
+    """通识话题无命中 → LLM 自由答（不被误拒）"""
+    g = ReplyGenerator()
+    gr = _gres("allow", "建议低GI饮食为主")
+    out = _out("qa")
+    res = g.generate(user_text="今天饮食怎么安排", gate_result=gr, understanding_output=out,
+                     knowledge_search=lambda q: [])
+    assert res == "建议低GI饮食为主"
+    assert res != CONTROLLED_DEFER

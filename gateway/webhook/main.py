@@ -1,0 +1,52 @@
+"""接入层服务入口：装配真实配置并启动 FastAPI。
+
+运行：python -m gateway.webhook.main
+事件流：回调解密 → KfPipeline（sync_msg 拉取 → 安全判定 → send_msg 回复）
+"""
+from __future__ import annotations
+
+import logging
+import os
+
+import uvicorn
+
+from shared.config.settings import WeComKfConfig, load_dotenv
+
+from ..pipeline import KfPipeline
+from .crypto import WXBizMsgCrypt
+from .kf_client import AccessTokenManager, KfClient
+from .routes import create_app
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("gateway")
+
+
+def build_app():
+    load_dotenv()
+    cfg = WeComKfConfig.from_env()
+    crypt = WXBizMsgCrypt(cfg.token, cfg.encoding_aes_key, cfg.corpid)
+    pipeline = KfPipeline(KfClient(AccessTokenManager(cfg)))
+
+    async def on_event(plain: str) -> None:
+        logger.info("收到回调事件: %s", plain[:300])
+        await pipeline.handle_event(plain)
+
+    app = create_app(crypt, on_event)
+
+    # 营养师工作台（N1/N2/N3）：token 从 .env 读，缺省随机生成（重启即失效，仅开发期）
+    from workbench.routes import create_workbench_router, new_token
+    wb_token = os.environ.get("WORKBENCH_TOKEN", "") or new_token()
+    logger.info("工作台地址: /workbench/alerts?t=%s", wb_token)
+    app.include_router(create_workbench_router(wb_token, kf=pipeline.kf))
+
+    # 客户侧 H5（S9 画像自填）
+    from h5.routes import router as h5_router
+    app.include_router(h5_router)
+    return app
+
+
+app = build_app()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("APP_PORT", "8000"))
+    uvicorn.run(app, host="127.0.0.1", port=port)

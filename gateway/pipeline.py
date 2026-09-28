@@ -1,0 +1,799 @@
+"""消息处理管道：回调事件 → sync_msg 拉取 → 5s 防抖合批 → 理解层 → 安全闸门 → 回复发送
+
+正式链路：Debouncer（同客户 5s 窗口合批）→ Understander（单次 LLM）
+→ SafetyGate.run()（纯代码 8 步闸）→ send_msg。
+LLM 不可用 / Schema 损坏 → 闸门兜底强制澄清，严禁默认放行。
+图片消息：get_media 下载 → qwen-vl-max 描述 → 以「[图片] 描述」进批次；语音暂记技术债。
+游标按 open_kfid 持久化到项目根 .kf_cursor.json，防重启重复消费。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Optional
+
+from ai_platform.generate.generator import ReplyGenerator
+from ai_platform.safety_gate.gate import ClientContext, SafetyGate
+from ai_platform.understand.understander import Understander
+from h5.sign import profile_url, trend_url, growth_url
+from persistence.db import get_session, init_db
+from persistence.repositories import (
+    AlertRepository, ClientRepository, DraftRepository,
+    KnowledgeRepository, MessageLogRepository, RecordRepository,
+)
+from shared.config.settings import InMemoryConfigStore
+from shared.constants import service_messages as sm
+from shared.schemas.understanding import AdherenceStatus, Intent
+from shared.utils.adherence import infer_adherence
+
+from .debounce.debouncer import (
+    BufferedMessage, Debouncer, InMemoryBackend, MessageBatch,
+)
+from .webhook.kf_client import KfClient, WeComKfApiError
+
+logger = logging.getLogger("pipeline")
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CURSOR_FILE = _PROJECT_ROOT / ".kf_cursor.json"
+
+ORIGIN_EXTERNAL = 3  # 微信客户发的消息
+
+# 指标中文名（与 selfquery 对齐）
+_METRIC_LABEL_CN = {
+    "blood_glucose": "血糖", "blood_pressure": "血压", "weight": "体重",
+    "heart_rate": "心率", "sleep_duration": "睡眠时长", "body_temperature": "体温",
+}
+
+# 一天多次测量正常的指标：仅同测量语境（空腹/餐后/随机）才算重复打卡
+_CONTEXT_SENSITIVE = {"blood_glucose", "blood_pressure", "heart_rate"}
+
+
+def _fmt_num(v) -> str:
+    f = float(v)
+    return str(int(f)) if f == int(f) else str(f)
+
+
+def _profile_summary(p) -> str:
+    parts = []
+    if p.age:
+        parts.append(f"{p.age} 岁")
+    if p.gender:
+        parts.append(str(p.gender))
+    tags = "、".join(p.tags) if p.tags else "无"
+    meds = "、".join(p.meds) if p.meds else "无"
+    base = "，".join(parts) if parts else "基本信息"
+    return f"{base}，慢病：{tags}，用药：{meds}"
+
+
+def _find_today_duplicate(records, client_id: int, new_metrics):
+    """当日同指标已存在 → (旧记录, 旧指标 dict, 新指标) 或 None"""
+    from datetime import datetime, timedelta, timezone
+    if not new_metrics:
+        return None
+    cn = timezone(timedelta(hours=8))
+    day_start = datetime.now(cn).replace(hour=0, minute=0, second=0, microsecond=0)
+    todays = records.list_since(client_id, day_start.astimezone(timezone.utc))
+    for nm in new_metrics:
+        ntype = getattr(nm, "type", None) or nm.get("type")
+        nctx = getattr(nm, "context", None)
+        nctx = getattr(nctx, "value", nctx)  # Enum → str
+        for rec in todays:
+            for m in (rec.metrics or []):
+                if m.get("type") != ntype:
+                    continue
+                if ntype in _CONTEXT_SENSITIVE and (m.get("context") or None) != (nctx or None):
+                    continue
+                return rec, m, nm
+    return None
+
+
+class CursorStore:
+    """sync_msg 游标文件持久化（生产应换 Redis/PG）"""
+
+    def __init__(self, path: Path = CURSOR_FILE):
+        self.path = path
+
+    def get(self, open_kfid: str) -> str:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8")).get(open_kfid, "")
+        except (FileNotFoundError, json.JSONDecodeError):
+            return ""
+
+    def set(self, open_kfid: str, cursor: str) -> None:
+        data = {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+        data[open_kfid] = cursor
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+
+
+class KfPipeline:
+    def __init__(self, kf: KfClient, cursor_store: Optional[CursorStore] = None,
+                 understander: Optional[Understander] = None,
+                 gate: Optional[SafetyGate] = None,
+                 report_extractor=None):
+        self.kf = kf
+        self.cursors = cursor_store or CursorStore()
+        self.understander = understander or Understander()
+        self.gate = gate or SafetyGate(InMemoryConfigStore().get_config())
+        self.generator = ReplyGenerator()
+        if report_extractor is None:
+            from ai_platform.understand.report_ocr import ReportExtractor
+            report_extractor = ReportExtractor()
+        self.report_extractor = report_extractor
+        self.debouncer = Debouncer(InMemoryBackend(), on_flush=self._on_flush)
+        # 重复打卡待确认：{(open_kfid, external_userid): pending dict}
+        # 内存态，重启丢失——最坏情况是客户重发一次，生产应落库（技术债）
+        self._pending_overwrite: dict[tuple[str, str], dict] = {}
+        init_db()  # 开发期自动建表
+
+    # ---------- 事件入口 ----------
+
+    async def handle_event(self, plain: str) -> None:
+        """处理解密后的回调明文（XML）"""
+        try:
+            root = ET.fromstring(plain)
+        except ET.ParseError:
+            logger.warning("事件 XML 解析失败: %s", plain[:200])
+            return
+        event = (root.findtext("Event") or "").strip()
+        open_kfid = (root.findtext("OpenKfId") or "").strip()
+        logger.info("事件: %s open_kfid=%s", event, open_kfid)
+        if event == "kf_msg_or_event" and open_kfid:
+            await self._pull_and_process(open_kfid)
+
+    # ---------- 拉取与分发 ----------
+
+    async def _pull_and_process(self, open_kfid: str) -> None:
+        cursor = self.cursors.get(open_kfid)
+        while True:
+            resp = self.kf.sync_msg(cursor=cursor, open_kfid=open_kfid)
+            cursor = resp.get("next_cursor", cursor)
+            for msg in resp.get("msg_list", []):
+                await self._process_msg(open_kfid, msg)
+            self.cursors.set(open_kfid, cursor)
+            if not resp.get("has_more"):
+                break
+
+    async def _process_msg(self, open_kfid: str, msg: dict) -> None:
+        msgtype = msg.get("msgtype")
+        origin = msg.get("origin")
+        external_userid = msg.get("external_userid", "")
+        msgid = msg.get("msgid", "")
+        if origin != ORIGIN_EXTERNAL:
+            logger.info("跳过非客户消息: msgtype=%s origin=%s", msgtype, origin)
+            return
+        # 同步微信昵称（工作台展示用；失败不影响收消息）
+        if external_userid:
+            _s = get_session()
+            try:
+                from shared.utils.wecom_nickname import ensure_nickname
+                ensure_nickname(self.kf, _s, external_userid, open_kfid)
+            finally:
+                _s.close()
+        if msgtype == "event":
+            logger.info("客户事件: %s", msg.get("event", {}).get("event_type"))
+            return
+        if msgtype == "text":
+            text = msg.get("text", {}).get("content", "").strip()
+            logger.info("客户消息: %s", text[:100])
+            if self._pre_dispatch(open_kfid, external_userid, text):
+                return  # 身份披露 / 授权门已处理，不进正常链路
+            self._log_incoming(open_kfid, external_userid, text)
+            await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
+                type="text", content=text, timestamp=time.time(), msg_id=msgid))
+            return
+        if msgtype == "image":
+            media_id = msg.get("image", {}).get("media_id", "")
+            image_bytes = None
+            if media_id:
+                try:
+                    image_bytes = self.kf.get_media(media_id)
+                except Exception as e:
+                    logger.warning("图片下载失败: %s", e)
+            if image_bytes is None:
+                self._send(open_kfid, external_userid,
+                           "这张图片我没能看清楚，可以换一张或直接用文字告诉我哦～")
+                return
+            # 授权门：未授权不识别、不存储（与文本同口径）
+            session = get_session()
+            try:
+                consented = ClientRepository(session).get_or_create(
+                    external_userid, open_kfid).consented_at is not None
+            finally:
+                session.close()
+            if not consented:
+                self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
+                return
+            # S17：先试体检报告结构化提取；是报告 → 草稿预填流程
+            try:
+                extraction = self.report_extractor.extract(image_bytes)
+            except Exception as e:
+                logger.warning("体检报告提取异常: %s", e)
+                extraction = None
+            if extraction is not None and extraction.doc_kind == "lab_report":
+                session = get_session()
+                try:
+                    DraftRepository(session).save_draft(
+                        external_userid, open_kfid, extraction.model_dump())
+                finally:
+                    session.close()
+                reply = sm.REPORT_PREFILL_PROMPT.format(
+                    summary=extraction.summary or "已识别主要指标",
+                    url=profile_url(external_userid))
+                self._log_incoming(open_kfid, external_userid,
+                                   f"[体检报告] {extraction.summary}", "image")
+                self._send(open_kfid, external_userid, reply)
+                logger.info("体检报告预填草稿已生成 -> %s metrics=%d",
+                            external_userid[:8], len(extraction.metrics))
+                # AI 评估异步补：不阻塞回执，后台生成后写回草稿
+                asyncio.create_task(
+                    self._fill_report_comments(external_userid, open_kfid, extraction))
+                return
+            # S6：普通图片走描述 → 防抖 → 理解层
+            desc = None
+            try:
+                desc = self.understander.describe_image(image_bytes)
+            except Exception as e:
+                logger.warning("图片识别失败: %s", e)
+            if desc:
+                logger.info("图片描述: %s", desc[:80])
+                self._log_incoming(open_kfid, external_userid, f"[图片] {desc}", "image")
+                await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
+                    type="image", content=f"[图片] {desc}",
+                    timestamp=time.time(), msg_id=msgid))
+            else:
+                self._send(open_kfid, external_userid,
+                           "这张图片我没能看清楚，可以换一张或直接用文字告诉我哦～")
+            return
+        if msgtype == "voice":
+            # TODO 技术债：语音转写（ASR 需公网可访问的文件地址，OSS 配好后接入）
+            self._send(open_kfid, external_userid,
+                       "语音转写还在接入中，麻烦先发文字哦～")
+            return
+        self._send(open_kfid, external_userid,
+                   "这种消息类型我暂时还处理不了，用文字告诉我吧～")
+
+    @staticmethod
+    def _log_incoming(open_kfid: str, external_userid: str, content: str,
+                      msgtype: str = "text") -> None:
+        session = get_session()
+        try:
+            MessageLogRepository(session).log(
+                open_kfid, external_userid, "in", content, msgtype=msgtype)
+        finally:
+            session.close()
+
+    # ---------- 前置分发：S16 身份披露 + S8 授权门（纯代码，不过 LLM） ----------
+
+    def _pre_dispatch(self, open_kfid: str, external_userid: str, text: str) -> bool:
+        """返回 True = 本条已处理完，不进理解层。
+
+        合规约束：未授权前不落任何客户数据（message_log 也不记入站内容），
+        仅授权动作本身（同意 + 系统确认）作为合规凭证留痕。
+        """
+        def hit(patterns: list[str]) -> bool:
+            return any(re.search(p, text, re.IGNORECASE) for p in patterns)
+
+        session = get_session()
+        try:
+            clients = ClientRepository(session)
+            msglog = MessageLogRepository(session)
+
+            # S16 身份披露：无论是否授权都必须如实回答
+            if hit(sm.IDENTITY_ASK_PATTERNS):
+                msglog.log(open_kfid, external_userid, "in", text)
+                msglog.log(open_kfid, external_userid, "out",
+                           sm.AI_IDENTITY_REPLY, gate_action="identity")
+                self._send(open_kfid, external_userid, sm.AI_IDENTITY_REPLY)
+                logger.info("身份披露回复 -> %s", external_userid[:8])
+                return True
+
+            profile = clients.get_or_create(external_userid, open_kfid)
+            if profile.consented_at is not None:
+                # 已授权再说「同意」：状态感知回复，不走授权流程、不掉给 LLM
+                if re.fullmatch(sm.CONSENT_AGREE_PATTERN, text):
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               sm.ALREADY_CONSENTED, gate_action="already_consented")
+                    self._send(open_kfid, external_userid, sm.ALREADY_CONSENTED)
+                    return True
+                # 成长曲线：看方案进度 / 成长曲线 / 我的曲线
+                if re.search(r"(成长曲线|我的曲线|方案进度|健康曲线|看看曲线)", text):
+                    from persistence.repositories import PlanRepository
+                    plan = PlanRepository(session).get_active(profile.id)
+                    range_key = "plan" if plan else "30d"
+                    label = "方案执行期" if plan else "近 30 天"
+                    url = growth_url(external_userid, range_key)
+                    reply = sm.GROWTH_PROMPT.format(label=label, url=url)
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               reply, gate_action="growth")
+                    self._send(open_kfid, external_userid, reply)
+                    return True
+                # 问目前计划有没有 / 内容是什么（纯代码，保证不编）
+                from shared.utils.plan_status import (
+                    is_plan_status_query, render_plan_status)
+                if is_plan_status_query(text):
+                    from persistence.repositories import PlanRepository
+                    plan = PlanRepository(session).get_active(profile.id)
+                    today_adh = RecordRepository(session).today_adherence(
+                        profile.id)
+                    reply = render_plan_status(plan, today_adh=today_adh)
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               reply, gate_action="plan_status")
+                    self._send(open_kfid, external_userid, reply)
+                    logger.info("方案状态回复 -> %s has_plan=%s",
+                                external_userid[:8], plan is not None)
+                    return True
+                # S14 对话式自查：查数纯代码统计（数值计算永不过 LLM）
+                from shared.utils.selfquery import (
+                    parse_query, render_answer, is_trend_request, extract_points)
+                from types import SimpleNamespace
+                spec = parse_query(text)
+                if spec is not None:
+                    records = RecordRepository(session).list_since(
+                        profile.id, spec.since)
+                    if is_trend_request(text):
+                        # S10 趋势可视化：有数据 → H5 曲线链接；无数据 → 文字引导
+                        pts = extract_points(
+                            SimpleNamespace(metric=spec.metric), records)
+                        if not pts:
+                            answer = render_answer(spec, records)
+                            msglog.log(open_kfid, external_userid, "in", text)
+                            msglog.log(open_kfid, external_userid, "out",
+                                       answer, gate_action="self_query")
+                            self._send(open_kfid, external_userid, answer)
+                        else:
+                            url = trend_url(
+                                external_userid, spec.metric,
+                                spec.since.isoformat(), spec.time_label)
+                            reply = sm.TREND_PROMPT.format(
+                                metric=spec.metric_label,
+                                label=spec.time_label, url=url)
+                            msglog.log(open_kfid, external_userid, "in", text)
+                            msglog.log(open_kfid, external_userid, "out",
+                                       reply, gate_action="trend")
+                            self._send(open_kfid, external_userid, reply)
+                        logger.info("趋势/自查回复 -> %s: %s %s (%d点)",
+                                    external_userid[:8], spec.time_label,
+                                    spec.metric, len(pts))
+                        return True
+                    answer = render_answer(spec, records)
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               answer, gate_action="self_query")
+                    self._send(open_kfid, external_userid, answer)
+                    logger.info("自查回复 -> %s: %s %s",
+                                external_userid[:8], spec.time_label, spec.metric)
+                    return True
+                # S15 纠错撤销：纯代码识别，命中即短路（不进 LLM、不落新记录）
+                from shared.utils.correction import detect_correction
+                cspec = detect_correction(text)
+                if cspec is not None:
+                    c_rec = RecordRepository(session).latest(profile.id, since_days=1)
+                    if c_rec is None:
+                        reply = sm.CORRECT_NO_RECORD
+                        msglog.log(open_kfid, external_userid, "in", text)
+                        msglog.log(open_kfid, external_userid, "out",
+                                   reply, gate_action="correct")
+                        self._send(open_kfid, external_userid, reply)
+                        return True
+                    if cspec.action == "delete":
+                        RecordRepository(session).soft_delete_record(c_rec)
+                        reply = sm.CORRECT_DELETED
+                    else:  # modify
+                        target = None
+                        if cspec.metric_hint:
+                            for m in (c_rec.metrics or []):
+                                if m.get("type") == cspec.metric_hint:
+                                    target = m
+                                    break
+                        elif len(c_rec.metrics or []) == 1:
+                            target = (c_rec.metrics or [])[0]
+                        if target is None and not cspec.metric_hint:
+                            # 多条记录且未指明类型 → 让客户说清楚
+                            names = "、".join(
+                                _METRIC_LABEL_CN.get(m.get("type", ""), m.get("type", ""))
+                                for m in (c_rec.metrics or []))
+                            msglog.log(open_kfid, external_userid, "in", text)
+                            msglog.log(open_kfid, external_userid, "out",
+                                       sm.CORRECT_AMBIGUOUS.format(names=names),
+                                       gate_action="correct")
+                            self._send(open_kfid, external_userid,
+                                       sm.CORRECT_AMBIGUOUS.format(names=names))
+                            return True
+                        if target is None:
+                            label = _METRIC_LABEL_CN.get(
+                                cspec.metric_hint, cspec.metric_hint)
+                            reply = sm.CORRECT_NO_MATCH.format(label=label)
+                        elif cspec.value is None:
+                            reply = sm.CORRECT_NEED_VALUE
+                        else:
+                            old = target.get("value")
+                            label = _METRIC_LABEL_CN.get(
+                                target.get("type", ""), target.get("type", ""))
+                            unit = target.get("unit", "")
+                            RecordRepository(session).correct_metric(
+                                c_rec, target, cspec.value)
+                            reply = sm.CORRECT_DONE.format(
+                                label=label,
+                                old=f"{_fmt_num(old)}{unit}",
+                                new=f"{_fmt_num(cspec.value)}{unit}")
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               reply, gate_action="correct")
+                    self._send(open_kfid, external_userid, reply)
+                    logger.info("纠错处理 -> %s action=%s", external_userid[:8], cspec.action)
+                    return True
+                # S9 画像自填入口（已授权客户）：已填好则状态感知回复
+                if hit(sm.PROFILE_ASK_PATTERNS):
+                    url = profile_url(external_userid)
+                    if profile.profile_completeness >= 1.0:
+                        prompt = sm.PROFILE_ALREADY_COMPLETE.format(
+                            summary=_profile_summary(profile), url=url)
+                    else:
+                        prompt = sm.PROFILE_LINK_PROMPT.format(url=url)
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               prompt, gate_action="profile_link")
+                    self._send(open_kfid, external_userid, prompt)
+                    logger.info("画像入口 -> %s (completeness=%.2f)",
+                                external_userid[:8], profile.profile_completeness)
+                    return True
+                return False  # 已授权，走正常链路
+
+            # S8 授权门
+            if re.fullmatch(sm.CONSENT_AGREE_PATTERN, text):
+                clients.set_consent(external_userid, open_kfid, sm.CONSENT_VERSION)
+                msglog.log(open_kfid, external_userid, "in", text,
+                           gate_action="consent")  # 授权凭证留痕
+                msglog.log(open_kfid, external_userid, "out",
+                           sm.CONSENT_CONFIRMED, gate_action="consent")
+                self._send(open_kfid, external_userid, sm.CONSENT_CONFIRMED)
+                logger.info("客户已授权 -> %s (version=%s)",
+                            external_userid[:8], sm.CONSENT_VERSION)
+                # 授权成功顺手推画像链接（S9 获客入口）
+                self._send(open_kfid, external_userid,
+                           sm.PROFILE_LINK_AFTER_CONSENT.format(
+                               url=profile_url(external_userid)))
+                return True
+            if hit(sm.NOTICE_ASK_PATTERNS):
+                self._send(open_kfid, external_userid, sm.CONSENT_NOTICE)
+                return True
+            # 未授权的其他消息：不录数据、不答问题，仅提示授权（出站服务话术不入审计）
+            self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
+            logger.info("未授权拦截 -> %s: %s", external_userid[:8], text[:30])
+            return True
+        finally:
+            session.close()
+
+    # ---------- 防抖冲刷：合批 → 回复 ----------
+
+    async def _on_flush(self, batch: MessageBatch) -> None:
+        texts = [m.content for m in batch.messages]
+        first_msgid = next((m.msg_id for m in batch.messages if m.msg_id), "")
+        if len(texts) > 1:
+            logger.info("防抖合批: %d 条 -> %s", len(texts), batch.external_userid[:8])
+        reply = self._reply(texts, batch.open_kfid, batch.external_userid, first_msgid)
+        self._send(batch.open_kfid, batch.external_userid, reply)
+
+    # ---------- 回复生成：档案读取 → 理解层 → 安全闸门 → 落库 ----------
+
+    def _reply(self, texts: list[str], open_kfid: str, external_userid: str,
+               msgid: str = "") -> str:
+        text = "\n".join(texts)  # 合并原文（闸门输入红线复核 / 落库 raw_text 用）
+        session = get_session()
+        try:
+            clients = ClientRepository(session)
+            records = RecordRepository(session)
+            msglog = MessageLogRepository(session)
+            alerts = AlertRepository(session)
+
+            profile = clients.get_or_create(external_userid, open_kfid)
+
+            # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库
+            pending = self._pending_overwrite.pop((open_kfid, external_userid), None)
+            if pending is not None:
+                decision = sm.overwrite_decision(text)
+                if decision == "overwrite":
+                    records.update_metric_value(
+                        pending["record_id"], pending["metric_type"],
+                        pending["new_value"])
+                    reply = sm.OVERWRITE_DONE.format(
+                        label=pending["label"], new=pending["new_fmt"])
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action="overwrite")
+                    logger.info("重复打卡已覆盖 -> %s %s",
+                                external_userid[:8], pending["metric_type"])
+                    return reply
+                if decision == "append":
+                    records.save_input(**pending["save_kwargs"])
+                    reply = sm.APPEND_DONE.format(label=pending["label"])
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action="append")
+                    return reply
+                # 客户没接这个话茬：先把挂起的记录按新增落库（不丢数据），
+                # 当前消息继续走正常链路
+                records.save_input(**pending["save_kwargs"])
+                logger.info("重复打卡默认按新增落库 -> %s", external_userid[:8])
+
+            client = ClientContext(
+                client_id=external_userid,
+                age=profile.age, gender=profile.gender,
+                tags=list(profile.tags or []), meds=list(profile.meds or []),
+                profile_completeness=profile.profile_completeness,
+            )
+            # 档案 + 近 90 天打卡摘要（代码统计）注入理解层，问答必须据此作答
+            from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+            from persistence.repositories import PlanRepository as _PlanRepo
+            from shared.utils.health_context import build_health_context
+            _pl = _PlanRepo(session).get_active(profile.id)
+            plan_names = [
+                (it.get("name") or "").strip()
+                for it in ((_pl.items if _pl else None) or [])
+                if (it.get("name") or "").strip()]
+            since_90 = _dt.now(_tz.utc) - _td(days=90)
+            hist_recs = records.list_since(profile.id, since_90)
+            today_adh = records.today_adherence(profile.id)
+            health = build_health_context(
+                profile, hist_recs, plan=_pl, today_adh=today_adh)
+            # 会话上下文：近期对话摘要喂给理解层（澄清追问的后续回答依赖它，
+            # 如「今天体重」→追问→「70」，没有上下文 70 就是无意义文本）
+            history = msglog.recent_dialog(external_userid)
+            current = set(texts)
+            session_summary = "\n".join(
+                f"{'客户' if m.direction == 'in' else '助手'}: {m.content[:100]}"
+                for m in history if m.content not in current
+            )
+            result = self.understander.understand(
+                message_batch=texts,
+                client_context={
+                    "client_id": external_userid, "age": profile.age,
+                    "gender": profile.gender, "tags": profile.tags,
+                    "meds": profile.meds,
+                    "profile_completeness": profile.profile_completeness,
+                    "profile_summary": _profile_summary(profile),
+                    "supplement_plan": plan_names,
+                    "health": health,
+                },
+                session_summary=session_summary,
+            )
+            # 图片已 VL 描述成功，但理解层 JSON 偶发坏格式 → 按饮食打卡兜底，避免「没听清」
+            if result.parse_error and any(
+                    (t or "").startswith("[图片]") for t in texts):
+                from shared.schemas.understanding import (
+                    DietItem, ExtractedData, UnderstandingOutput)
+                desc = text.replace("[图片]", "").strip() or "饮食照片"
+                short = desc if len(desc) <= 40 else desc[:40] + "…"
+                result = type(result)(
+                    output=UnderstandingOutput(
+                        intent=Intent.INPUT,
+                        extracted_data=ExtractedData(
+                            diet=[DietItem(item=short)]),
+                        draft_reply=f"已记下您的饮食照片：{short}",
+                        risk_flags=["NONE"],
+                    ),
+                    parse_error=False,
+                    model=result.model or "image_fallback",
+                    raw=result.raw,
+                )
+                logger.info("图片理解兜底为饮食打卡 -> %s", external_userid[:8])
+            # 依从兜底：模型没抽到时，用规则从原文补 yes/no
+            if (result.output is not None
+                    and result.output.extracted_data.adherence is None):
+                guessed = infer_adherence(text)
+                if guessed is not None:
+                    result.output.extracted_data.adherence = guessed
+                    if result.output.intent == Intent.CHAT:
+                        result.output.intent = Intent.INPUT
+            # 方案依从只在有启用方案时记录；无方案 → 不落库 + 引导建计划
+            no_plan_adh_only = False
+            if (result.output is not None
+                    and result.output.extracted_data.adherence is not None
+                    and _pl is None):
+                ex0 = result.output.extracted_data
+                only_adh = (not ex0.metrics and not ex0.diet
+                            and not ex0.symptoms)
+                result.output.extracted_data.adherence = None
+                if only_adh:
+                    no_plan_adh_only = True
+                    logger.info("无方案拒绝依从打卡 -> %s", external_userid[:8])
+            if no_plan_adh_only:
+                reply = sm.NO_PLAN_GUIDE
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="no_plan_adh")
+                return reply
+            gate_result = self.gate.run(
+                raw_text=text, output=result.output,
+                client=client, parse_error=result.parse_error,
+            )
+            logger.info(
+                "闸门判定: action=%s confidence=%.2f reasons=%s model=%s",
+                gate_result.action.value, gate_result.confidence,
+                gate_result.reasons, result.model or "-",
+            )
+
+            # 打卡落库（msgid 去重，防重试重复记账）
+            # 两种情况都存：
+            # 1) intent=input 常规打卡；
+            # 2) 闸门判定危急（alert）且提取到指标——LLM 遇到危急值常把意图标成
+            #    escalate，但危急读数恰是最必须进档案的数据，不能依赖意图标签
+            is_critical_with_metrics = (
+                gate_result.action.value == "alert"
+                and bool(gate_result.normalized_metrics)
+            )
+            if (
+                result.output is not None
+                and (result.output.intent.value == "input" or is_critical_with_metrics)
+                and not records.already_saved(msgid)
+            ):
+                ex = result.output.extracted_data
+                if ex.metrics or ex.diet or ex.symptoms or ex.adherence is not None:
+                    # 当日同指标重复打卡拦截（危急值除外：立即落库不等确认）。
+                    # 血糖/血压/心率一天多次正常，仅同测量语境（空腹/餐后）才算重复
+                    dup = None
+                    if not is_critical_with_metrics and ex.metrics:
+                        dup = _find_today_duplicate(
+                            records, profile.id,
+                            gate_result.normalized_metrics or list(ex.metrics))
+                    if dup is not None:
+                        old_rec, old_m, new_m = dup
+                        ntype = old_m.get("type", "")
+                        label = _METRIC_LABEL_CN.get(ntype, ntype)
+                        nval = float(getattr(new_m, "value", None) or new_m.get("value"))
+                        nunit = getattr(new_m, "unit", None) or new_m.get("unit") or old_m.get("unit", "")
+                        self._pending_overwrite[(open_kfid, external_userid)] = {
+                            "record_id": old_rec.id, "metric_type": ntype,
+                            "new_value": nval, "label": label,
+                            "new_fmt": f"{_fmt_num(nval)}{nunit}",
+                            "save_kwargs": dict(
+                                client_id=profile.id, raw_text=text, extracted=ex,
+                                normalized_metrics=gate_result.normalized_metrics,
+                                confidence=gate_result.confidence, msgid=msgid),
+                        }
+                        ask = sm.OVERWRITE_ASK.format(
+                            label=label,
+                            old=f"{_fmt_num(old_m.get('value', 0))}{old_m.get('unit', '')}",
+                            new=f"{_fmt_num(nval)}{nunit}")
+                        msglog.log(open_kfid, external_userid, "out", ask,
+                                   gate_action="dup_ask")
+                        logger.info("重复打卡拦截 -> %s %s", external_userid[:8], ntype)
+                        return ask
+                    records.save_input(
+                        client_id=profile.id, raw_text=text, extracted=ex,
+                        normalized_metrics=gate_result.normalized_metrics,
+                        confidence=gate_result.confidence, msgid=msgid,
+                    )
+                    logger.info("打卡已落库 client=%s metrics=%d diet=%d",
+                                external_userid[:8], len(ex.metrics), len(ex.diet))
+
+            # 告警落库（危急值 / 转人工，工作台队列数据源）
+            if gate_result.alerts:
+                alerts.raise_alerts(open_kfid, external_userid,
+                                    gate_result.alerts, gate_result.reasons, text)
+
+            # C 生成层：意图路由 / 阈值拒答 / RAG 咨询分流（闸门之后、发送之前）
+            final_reply = gate_result.reply
+            if result.output is not None:
+                def _kb_search(q: str):
+                    sess = get_session()
+                    try:
+                        return KnowledgeRepository(sess).search(q, top_k=3)
+                    finally:
+                        sess.close()
+                final_reply = self.generator.generate(
+                    user_text=text, gate_result=gate_result,
+                    understanding_output=result.output, client=client,
+                    knowledge_search=_kb_search)
+
+            # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）
+            if (result.output is not None
+                    and result.output.intent.value == "input"
+                    and result.output.extracted_data.adherence is not None
+                    and not (final_reply or "").strip()):
+                adh = result.output.extracted_data.adherence
+                if adh == AdherenceStatus.YES:
+                    final_reply = "好的，已记下今天按时吃了～"
+                elif adh == AdherenceStatus.NO:
+                    final_reply = "已记下今天还没吃，顾问稍后会关心你一声。"
+                else:
+                    final_reply = "收到，先帮你记下，有不清楚的再告诉我。"
+
+            # 发送策略：lifestyle/通识营养短答直发（档案已注入理解层）；
+            # medical 进草稿+短承接；打卡/红线危急仍直出
+            from shared.utils.send_policy import decide_client_send
+            from persistence.repositories import AdviceDraftRepository
+            intent_val = (result.output.intent.value
+                          if result.output is not None else None)
+            qa_sub = None
+            if result.output is not None and result.output.qa_subtype is not None:
+                qa_sub = result.output.qa_subtype.value
+            decision = decide_client_send(
+                gate_action=gate_result.action.value,
+                intent=intent_val,
+                alerts=list(gate_result.alerts or []),
+                reply=final_reply or "",
+                qa_subtype=qa_sub)
+            if decision.save_draft and (decision.draft_text or "").strip():
+                AdviceDraftRepository(session).save(
+                    client_id=profile.id,
+                    external_userid=external_userid,
+                    open_kfid=open_kfid,
+                    kind="qa" if intent_val == "qa" else "hold",
+                    user_text=text,
+                    draft_text=decision.draft_text)
+                logger.info("话术草稿已存 -> %s kind=%s subtype=%s mode=%s",
+                            external_userid[:8], intent_val or "hold",
+                            qa_sub, decision.mode)
+            out_text = decision.client_reply
+            msglog.log(open_kfid, external_userid, "out", out_text,
+                       gate_action=gate_result.action.value,
+                       confidence=gate_result.confidence, model=result.model or None)
+            return out_text
+        finally:
+            session.close()
+
+    # ---------- 发送 ----------
+
+    async def _fill_report_comments(self, external_userid: str, open_kfid: str,
+                                    extraction) -> None:
+        """异步生成 AI 健康评估并写回草稿（S17 回执不等待 LLM 第二次调用）"""
+        import asyncio as _aio
+        try:
+            from ai_platform.understand.health_comments import HealthCommenter
+            comments = await _aio.to_thread(HealthCommenter().generate, extraction)
+            if not comments:
+                return
+            session = get_session()
+            try:
+                repo = DraftRepository(session)
+                draft = repo.get_draft(external_userid)
+                if draft is None:  # 客户已确认并清空草稿
+                    return
+                payload = dict(draft.payload or {})
+                payload["comments"] = comments
+                repo.save_draft(external_userid, open_kfid, payload)
+                logger.info("AI 健康评估已写回草稿 -> %s", external_userid[:8])
+            finally:
+                session.close()
+        except Exception as e:
+            logger.warning("异步健康评估生成异常: %s", e)
+
+    def _send(self, open_kfid: str, external_userid: str, content: str) -> None:
+        if not external_userid:
+            return
+        # N3：该客户若已被营养师在工作台接管（human 态），AI 不向客户发消息，
+        # 避免「AI 抢话 / 双簧」。理解层、落库、告警仍照常（数据不丢、危急值入队列）。
+        try:
+            from persistence.repositories import HandoffRepository
+            hs = get_session()
+            try:
+                if HandoffRepository(hs).is_human(external_userid):
+                    logger.info("客户 %s 处于人工接管态，AI 静默（不回复客户）",
+                                external_userid[:8])
+                    return
+            finally:
+                hs.close()
+        except Exception as e:
+            logger.warning("接管态判断异常，按 AI 接待放行: %s", e)
+        try:
+            # API 发消息前须把会话接管为「智能助手接待」(state=1)
+            self.kf.trans_service_state(open_kfid, external_userid, service_state=1)
+        except WeComKfApiError as e:
+            # 95017=会话状态无需变更（已是该状态），其余错误仅记录不阻断发送
+            if e.errcode != 95017:
+                logger.warning("接管会话失败 %s: %s", e.errcode, e.errmsg)
+        try:
+            self.kf.send_text(external_userid, open_kfid, content)
+            logger.info("回复已发送 -> %s: %s", external_userid[:8], content[:50])
+        except WeComKfApiError as e:
+            logger.error("发送失败 %s: %s", e.errcode, e.errmsg)
