@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from .models import (
     AdviceDraft, AlertLog, ClientProfile, HealthRecord, KnowledgeItem,
     KnowledgePushLog, MessageLog, MonthlyReportDraft, ProductCatalog,
-    ProfileDraft, QualityReview, TreatmentPlan, WeeklyReportDraft)
+    ProductDraft, ProfileDraft, QualityReview, TreatmentPlan, WeeklyReportDraft)
 
 
 class ClientRepository:
@@ -97,6 +97,15 @@ class ClientRepository:
         if client is None:
             return False
         client.accept_outreach = bool(accept)
+        self.s.commit()
+        return True
+
+    def set_is_advisor(self, client_id: int, is_advisor: bool) -> bool:
+        """360：标记顾问账号（可走产品入库识图链路）"""
+        client = self.s.get(ClientProfile, client_id)
+        if client is None:
+            return False
+        client.is_advisor = bool(is_advisor)
         self.s.commit()
         return True
 
@@ -1134,26 +1143,44 @@ class ProductRepository:
         return self.s.get(ProductCatalog, product_id)
 
     def add(self, name: str, default_dose: str = "",
-            default_timing: str = "", note: str = "") -> ProductCatalog:
+            default_timing: str = "", note: str = "",
+            brand: str = "", sku_code: str = "", spec: str = "",
+            price: str = "", category: str = "",
+            health_function: str = "") -> ProductCatalog:
         p = ProductCatalog(
-            name=name.strip()[:64],
+            name=name.strip()[:128],
+            brand=(brand or "").strip()[:64],
+            sku_code=(sku_code or "").strip()[:32],
+            spec=(spec or "").strip()[:64],
+            price=(price or "").strip()[:24],
+            category=(category or "").strip()[:32],
+            health_function=(health_function or "").strip()[:120],
             default_dose=(default_dose or "").strip()[:40],
             default_timing=(default_timing or "").strip()[:40],
-            note=(note or "").strip()[:120],
+            note=(note or "").strip()[:200],
             status="on")
         self.s.add(p)
         self.s.commit()
         return p
 
     def update(self, product_id: int, *, name: str, default_dose: str = "",
-               default_timing: str = "", note: str = "") -> Optional[ProductCatalog]:
+               default_timing: str = "", note: str = "",
+               brand: str = "", sku_code: str = "", spec: str = "",
+               price: str = "", category: str = "",
+               health_function: str = "") -> Optional[ProductCatalog]:
         p = self.s.get(ProductCatalog, product_id)
         if p is None:
             return None
-        p.name = name.strip()[:64]
+        p.name = name.strip()[:128]
+        p.brand = (brand or "").strip()[:64]
+        p.sku_code = (sku_code or "").strip()[:32]
+        p.spec = (spec or "").strip()[:64]
+        p.price = (price or "").strip()[:24]
+        p.category = (category or "").strip()[:32]
+        p.health_function = (health_function or "").strip()[:120]
         p.default_dose = (default_dose or "").strip()[:40]
         p.default_timing = (default_timing or "").strip()[:40]
-        p.note = (note or "").strip()[:120]
+        p.note = (note or "").strip()[:200]
         p.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         self.s.commit()
         return p
@@ -1174,6 +1201,97 @@ class ProductRepository:
         if p is None:
             return False
         self.s.delete(p)
+        self.s.commit()
+        return True
+
+
+class ProductDraftRepository:
+    """产品入库待确认草稿"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def add(self, *, name: str, default_dose: str = "",
+            default_timing: str = "", note: str = "", summary: str = "",
+            source_text: str = "", external_userid: str = "",
+            open_kfid: str = "", brand: str = "", sku_code: str = "",
+            spec: str = "", price: str = "", category: str = "",
+            health_function: str = "") -> ProductDraft:
+        d = ProductDraft(
+            name=(name or "").strip()[:128],
+            brand=(brand or "").strip()[:64],
+            sku_code=(sku_code or "").strip()[:32],
+            spec=(spec or "").strip()[:64],
+            price=(price or "").strip()[:24],
+            category=(category or "").strip()[:32],
+            health_function=(health_function or "").strip()[:120],
+            default_dose=(default_dose or "").strip()[:40],
+            default_timing=(default_timing or "").strip()[:40],
+            note=(note or "").strip()[:200],
+            summary=(summary or "").strip()[:200],
+            source_text=(source_text or "")[:2000],
+            external_userid=external_userid or "",
+            open_kfid=open_kfid or "",
+            status="pending")
+        self.s.add(d)
+        self.s.commit()
+        return d
+
+    def list_pending(self, limit: int = 50) -> list[ProductDraft]:
+        return list(self.s.scalars(
+            select(ProductDraft)
+            .where(ProductDraft.status == "pending")
+            .order_by(ProductDraft.created_at.desc())
+            .limit(limit)))
+
+    def get(self, draft_id: int) -> Optional[ProductDraft]:
+        return self.s.get(ProductDraft, draft_id)
+
+    def update_fields(self, draft_id: int, *, name: str, default_dose: str = "",
+                      default_timing: str = "", note: str = "",
+                      brand: str = "", sku_code: str = "", spec: str = "",
+                      price: str = "", category: str = "",
+                      health_function: str = "") -> Optional[ProductDraft]:
+        d = self.s.get(ProductDraft, draft_id)
+        if d is None or d.status != "pending":
+            return None
+        d.name = name.strip()[:128]
+        d.brand = (brand or "").strip()[:64]
+        d.sku_code = (sku_code or "").strip()[:32]
+        d.spec = (spec or "").strip()[:64]
+        d.price = (price or "").strip()[:24]
+        d.category = (category or "").strip()[:32]
+        d.health_function = (health_function or "").strip()[:120]
+        d.default_dose = (default_dose or "").strip()[:40]
+        d.default_timing = (default_timing or "").strip()[:40]
+        d.note = (note or "").strip()[:200]
+        d.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return d
+
+    def confirm(self, draft_id: int) -> Optional[ProductCatalog]:
+        """确认入库：写入 product_catalog，草稿标 confirmed。"""
+        d = self.s.get(ProductDraft, draft_id)
+        if d is None or d.status != "pending":
+            return None
+        if not (d.name or "").strip():
+            return None
+        p = ProductRepository(self.s).add(
+            d.name, d.default_dose, d.default_timing, d.note,
+            brand=d.brand, sku_code=d.sku_code, spec=d.spec,
+            price=d.price, category=d.category,
+            health_function=d.health_function)
+        d.status = "confirmed"
+        d.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return p
+
+    def discard(self, draft_id: int) -> bool:
+        d = self.s.get(ProductDraft, draft_id)
+        if d is None or d.status != "pending":
+            return False
+        d.status = "discarded"
+        d.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         self.s.commit()
         return True
 

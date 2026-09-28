@@ -128,10 +128,14 @@ class KfPipeline:
             from ai_platform.understand.report_ocr import ReportExtractor
             report_extractor = ReportExtractor()
         self.report_extractor = report_extractor
+        from ai_platform.understand.product_ocr import ProductExtractor
+        self.product_extractor = ProductExtractor()
         self.debouncer = Debouncer(InMemoryBackend(), on_flush=self._on_flush)
         # 重复打卡待确认：{(open_kfid, external_userid): pending dict}
         # 内存态，重启丢失——最坏情况是客户重发一次，生产应落库（技术债）
         self._pending_overwrite: dict[tuple[str, str], dict] = {}
+        # 产品入库口令后等待照片：{(open_kfid, uid): expire_ts}
+        self._product_ingest_wait: dict[tuple[str, str], float] = {}
         init_db()  # 开发期自动建表
 
     # ---------- 事件入口 ----------
@@ -212,6 +216,12 @@ class KfPipeline:
             if not consented:
                 self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
                 return
+            # 产品入库：顾问账号 / 刚说了入库口令 → 识图进待确认（先于体检报告）
+            if self._want_product_ingest(open_kfid, external_userid):
+                handled = self._handle_product_image(
+                    open_kfid, external_userid, image_bytes)
+                if handled:
+                    return
             # S17：先试体检报告结构化提取；是报告 → 草稿预填流程
             try:
                 extraction = self.report_extractor.extract(image_bytes)
@@ -237,6 +247,20 @@ class KfPipeline:
                 asyncio.create_task(
                     self._fill_report_comments(external_userid, open_kfid, extraction))
                 return
+            # 顾问账号：若图是产品包装（即使没说口令）也进待确认
+            session = get_session()
+            try:
+                profile = ClientRepository(session).get_or_create(
+                    external_userid, open_kfid)
+                is_adv = bool(getattr(profile, "is_advisor", False))
+            finally:
+                session.close()
+            if is_adv:
+                handled = self._handle_product_image(
+                    open_kfid, external_userid, image_bytes,
+                    only_if_product=True)
+                if handled:
+                    return
             # S6：普通图片走描述 → 防抖 → 理解层
             desc = None
             try:
@@ -260,6 +284,80 @@ class KfPipeline:
             return
         self._send(open_kfid, external_userid,
                    "这种消息类型我暂时还处理不了，用文字告诉我吧～")
+
+    def _want_product_ingest(self, open_kfid: str, external_userid: str) -> bool:
+        key = (open_kfid, external_userid)
+        exp = self._product_ingest_wait.get(key)
+        if exp and exp > time.time():
+            return True
+        if exp:
+            self._product_ingest_wait.pop(key, None)
+        return False
+
+    def _handle_product_image(self, open_kfid: str, external_userid: str,
+                             image_bytes: bytes,
+                             only_if_product: bool = False) -> bool:
+        """识图入库待确认。返回 True=已处理完（含失败回执）。"""
+        from persistence.repositories import ProductDraftRepository
+        try:
+            extraction = self.product_extractor.extract(image_bytes)
+        except Exception as e:
+            logger.warning("产品识图异常: %s", e)
+            extraction = None
+        if extraction is None:
+            if only_if_product:
+                return False
+            self._log_incoming(open_kfid, external_userid, "[产品图] 识别失败", "image")
+            self._send(open_kfid, external_userid, sm.PRODUCT_INGEST_FAIL)
+            self._product_ingest_wait.pop((open_kfid, external_userid), None)
+            return True
+        if extraction.doc_kind != "product" or not (extraction.name or "").strip():
+            if only_if_product:
+                return False
+            self._log_incoming(open_kfid, external_userid,
+                               f"[产品图] 非产品 {extraction.summary}", "image")
+            self._send(open_kfid, external_userid, sm.PRODUCT_INGEST_FAIL)
+            self._product_ingest_wait.pop((open_kfid, external_userid), None)
+            return True
+        session = get_session()
+        try:
+            ProductDraftRepository(session).add(
+                name=extraction.name,
+                brand=extraction.brand,
+                sku_code=extraction.sku_code,
+                spec=extraction.spec,
+                price=extraction.price,
+                category=extraction.category,
+                health_function=extraction.health_function,
+                default_dose=extraction.default_dose,
+                default_timing=extraction.default_timing,
+                note=extraction.note,
+                summary=extraction.summary,
+                source_text=extraction.summary or extraction.name,
+                external_userid=external_userid,
+                open_kfid=open_kfid)
+        finally:
+            session.close()
+        bits = []
+        if extraction.sku_code:
+            bits.append(f"编号 {extraction.sku_code}")
+        if extraction.spec:
+            bits.append(f"规格 {extraction.spec}")
+        if extraction.price:
+            bits.append(f"¥{extraction.price}")
+        if extraction.health_function:
+            bits.append(extraction.health_function)
+        if extraction.default_dose:
+            bits.append(f"剂量 {extraction.default_dose}")
+        extra = ("，" + "，".join(bits)) if bits else ""
+        reply = sm.PRODUCT_INGEST_DONE.format(name=extraction.name, extra=extra)
+        self._log_incoming(open_kfid, external_userid,
+                           f"[产品入库] {extraction.name}", "image")
+        self._send(open_kfid, external_userid, reply)
+        self._product_ingest_wait.pop((open_kfid, external_userid), None)
+        logger.info("产品待确认草稿 -> %s name=%s sku=%s",
+                    external_userid[:8], extraction.name, extraction.sku_code)
+        return True
 
     @staticmethod
     def _log_incoming(open_kfid: str, external_userid: str, content: str,
@@ -333,6 +431,46 @@ class KfPipeline:
                     self._send(open_kfid, external_userid, reply)
                     logger.info("方案状态回复 -> %s has_plan=%s",
                                 external_userid[:8], plan is not None)
+                    return True
+                # 产品入库：口令 / 文字录入 → 待确认草稿（顾问账号或任何说出口令的人）
+                from ai_platform.understand.product_ocr import (
+                    is_product_ingest_text, parse_product_text)
+                if is_product_ingest_text(text):
+                    from persistence.repositories import ProductDraftRepository
+                    parsed = parse_product_text(text)
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    if parsed is not None and (parsed.name or "").strip():
+                        ProductDraftRepository(session).add(
+                            name=parsed.name,
+                            default_dose=parsed.default_dose,
+                            default_timing=parsed.default_timing,
+                            note=parsed.note,
+                            summary=parsed.summary,
+                            source_text=text,
+                            external_userid=external_userid,
+                            open_kfid=open_kfid)
+                        bits = []
+                        if parsed.default_dose:
+                            bits.append(f"剂量 {parsed.default_dose}")
+                        if parsed.default_timing:
+                            bits.append(f"时段 {parsed.default_timing}")
+                        extra = ("，" + "，".join(bits)) if bits else ""
+                        reply = sm.PRODUCT_INGEST_DONE.format(
+                            name=parsed.name, extra=extra)
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="product_ingest")
+                        self._send(open_kfid, external_userid, reply)
+                        self._product_ingest_wait.pop(
+                            (open_kfid, external_userid), None)
+                    else:
+                        # 仅口令：等下一张照片（10 分钟）
+                        self._product_ingest_wait[
+                            (open_kfid, external_userid)] = time.time() + 600
+                        msglog.log(open_kfid, external_userid, "out",
+                                   sm.PRODUCT_INGEST_HINT,
+                                   gate_action="product_ingest")
+                        self._send(open_kfid, external_userid,
+                                   sm.PRODUCT_INGEST_HINT)
                     return True
                 # S14 对话式自查：查数纯代码统计（数值计算永不过 LLM）
                 from shared.utils.selfquery import (

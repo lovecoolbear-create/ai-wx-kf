@@ -45,6 +45,8 @@ class ClientProfile(Base):
     # 小知识推送开关（字段名沿用 accept_outreach）：开=允许推小知识（当前不自动直发）；
     # 关=不推小知识。方案打卡催办与此开关无关。
     accept_outreach: Mapped[bool] = mapped_column(Boolean, default=True)
+    # 顾问账号：可在微信客服发产品照 → 待确认入库产品库（普通客户不走此链路）
+    is_advisor: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
@@ -121,17 +123,50 @@ class TreatmentPlan(Base):
 class ProductCatalog(Base):
     """产品库：顾问预先录入的营养素/补充剂，配方案时勾选即可
 
+    字段对齐商城商品页模版（品名/编号/规格/价格/保健功能等）；
     默认剂量与时段可在配方案时按客户改写；停用(status=off)后不再出现在勾选列表。
     """
 
     __tablename__ = "product_catalog"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(64), index=True)
+    name: Mapped[str] = mapped_column(String(128), index=True)
+    brand: Mapped[str] = mapped_column(String(64), default="")
+    sku_code: Mapped[str] = mapped_column(String(32), default="", index=True)  # 编号如 130
+    spec: Mapped[str] = mapped_column(String(64), default="")  # 规格 28片/瓶
+    price: Mapped[str] = mapped_column(String(24), default="")  # 展示价，如 58.00
+    category: Mapped[str] = mapped_column(String(32), default="")  # 保健食品
+    health_function: Mapped[str] = mapped_column(String(120), default="")  # 补充维生素C
     default_dose: Mapped[str] = mapped_column(String(40), default="")
     default_timing: Mapped[str] = mapped_column(String(40), default="")
-    note: Mapped[str] = mapped_column(String(120), default="")
+    note: Mapped[str] = mapped_column(String(200), default="")
     status: Mapped[str] = mapped_column(String(8), default="on", index=True)  # on/off
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class ProductDraft(Base):
+    """产品库待确认草稿：微信识图/文字提取后暂存，顾问在工作台确认才进 product_catalog"""
+
+    __tablename__ = "product_draft"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    brand: Mapped[str] = mapped_column(String(64), default="")
+    sku_code: Mapped[str] = mapped_column(String(32), default="")
+    spec: Mapped[str] = mapped_column(String(64), default="")
+    price: Mapped[str] = mapped_column(String(24), default="")
+    category: Mapped[str] = mapped_column(String(32), default="")
+    health_function: Mapped[str] = mapped_column(String(120), default="")
+    default_dose: Mapped[str] = mapped_column(String(40), default="")
+    default_timing: Mapped[str] = mapped_column(String(40), default="")
+    note: Mapped[str] = mapped_column(String(200), default="")
+    summary: Mapped[str] = mapped_column(String(200), default="")
+    source_text: Mapped[str] = mapped_column(Text, default="")
+    external_userid: Mapped[str] = mapped_column(String(64), default="", index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
+    # pending / confirmed / discarded
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 

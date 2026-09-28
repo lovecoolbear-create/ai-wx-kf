@@ -16,7 +16,7 @@ import logging
 import secrets
 from urllib.parse import quote as _url_escape
 
-from fastapi import APIRouter, HTTPException, Query, Form, Request
+from fastapi import APIRouter, File, HTTPException, Query, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 
@@ -25,8 +25,9 @@ from persistence.models import AlertLog, ClientProfile, MessageLog
 from persistence.repositories import (
     AdviceDraftRepository, AlertRepository, ClientRepository,
     HandoffRepository, KnowledgeRepository, MessageLogRepository,
-    MonthlyReportRepository, PlanRepository, ProductRepository,
-    QualityReviewRepository, RecordRepository, WeeklyReportRepository)
+    MonthlyReportRepository, PlanRepository, ProductDraftRepository,
+    ProductRepository, QualityReviewRepository, RecordRepository,
+    WeeklyReportRepository)
 from datetime import datetime, timezone, timedelta
 from shared.utils.selfquery import _METRIC_LABEL as _METRIC_CN
 
@@ -423,6 +424,28 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             url=f"/workbench/client?t={t}&u={_url_escape(u)}&ok={_url_escape(tip)}",
             status_code=303)
 
+    @router.post("/client/advisor")
+    def save_client_advisor(t: str = Query(""), u: str = Form(""),
+                            advisor: str = Form("0")):
+        """360：标记顾问账号（微信产品入库识图）"""
+        _check(t)
+        from fastapi.responses import RedirectResponse
+        session = get_session()
+        try:
+            client = session.scalar(
+                select(ClientProfile).where(ClientProfile.external_userid == u))
+            if client is None:
+                raise HTTPException(status_code=404, detail="客户不存在")
+            on = advisor in ("1", "true", "on", "yes")
+            ClientRepository(session).set_is_advisor(client.id, on)
+            tip = ("已标记为顾问账号（可微信发产品照入库）" if on
+                   else "已取消顾问标记")
+        finally:
+            session.close()
+        return RedirectResponse(
+            url=f"/workbench/client?t={t}&u={_url_escape(u)}&ok={_url_escape(tip)}",
+            status_code=303)
+
     @router.post("/client/plan")
     async def save_client_plan(request: Request, t: str = Query("")):
         """保存/暂停补充方案。优先勾选产品库；items_text 为额外手填行。"""
@@ -556,12 +579,16 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         session = get_session()
         try:
             items = ProductRepository(session).list_all(include_off=True)
+            drafts = ProductDraftRepository(session).list_pending()
         finally:
             session.close()
-        return _render_products(t, items, err=err, ok=ok)
+        return _render_products(t, items, drafts=drafts, err=err, ok=ok)
 
     @router.post("/products/add")
     def products_add(t: str = Query(""), name: str = Form(""),
+                     brand: str = Form(""), sku_code: str = Form(""),
+                     spec: str = Form(""), price: str = Form(""),
+                     category: str = Form(""), health_function: str = Form(""),
                      default_dose: str = Form(""),
                      default_timing: str = Form(""),
                      note: str = Form("")):
@@ -573,15 +600,146 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         session = get_session()
         try:
             ProductRepository(session).add(
-                name, default_dose, default_timing, note)
+                name, default_dose, default_timing, note,
+                brand=brand, sku_code=sku_code, spec=spec, price=price,
+                category=category, health_function=health_function)
         finally:
             session.close()
         return RedirectResponse(
             url=f"/workbench/products?t={t}&ok=已添加", status_code=303)
 
+    @router.post("/products/upload")
+    async def products_upload(t: str = Query(""),
+                              image: UploadFile = File(...)):
+        """工作台上传商品图/包装照 → 识图进待确认（主入库路径）"""
+        _check(t)
+        from fastapi.responses import RedirectResponse
+        from ai_platform.understand.product_ocr import ProductExtractor
+
+        ctype = (image.content_type or "").lower()
+        if ctype and not ctype.startswith("image/"):
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=请上传图片文件",
+                status_code=303)
+        raw = await image.read()
+        if not raw:
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=图片为空", status_code=303)
+        if len(raw) > 8 * 1024 * 1024:
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=图片过大（上限 8MB）",
+                status_code=303)
+
+        extractor = ProductExtractor()
+        if not extractor.available:
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=识图未配置（缺 DASHSCOPE_API_KEY）",
+                status_code=303)
+        try:
+            extraction = extractor.extract(raw)
+        except Exception as e:
+            logger.warning("工作台产品识图异常: %s", e)
+            extraction = None
+        if extraction is None:
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=识图失败，请换图或手工录入",
+                status_code=303)
+        if extraction.doc_kind != "product" or not (extraction.name or "").strip():
+            tip = _url_escape(
+                (extraction.summary or "未识别为商品图")[:40])
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err={tip}", status_code=303)
+
+        session = get_session()
+        try:
+            ProductDraftRepository(session).add(
+                name=extraction.name,
+                brand=extraction.brand,
+                sku_code=extraction.sku_code,
+                spec=extraction.spec,
+                price=extraction.price,
+                category=extraction.category,
+                health_function=extraction.health_function,
+                default_dose=extraction.default_dose,
+                default_timing=extraction.default_timing,
+                note=extraction.note,
+                summary=extraction.summary or "工作台上传识图",
+                source_text=f"workbench_upload:{image.filename or 'image'}",
+                external_userid="workbench",
+                open_kfid="")
+        finally:
+            session.close()
+        return RedirectResponse(
+            url=(f"/workbench/products?t={t}&ok="
+                 f"已识别「{_url_escape(extraction.name)}」，请确认入库"),
+            status_code=303)
+
+    @router.post("/products/draft/confirm")
+    def products_draft_confirm(t: str = Query(""), did: str = Form(""),
+                               name: str = Form(""),
+                               brand: str = Form(""), sku_code: str = Form(""),
+                               spec: str = Form(""), price: str = Form(""),
+                               category: str = Form(""),
+                               health_function: str = Form(""),
+                               default_dose: str = Form(""),
+                               default_timing: str = Form(""),
+                               note: str = Form("")):
+        _check(t)
+        from fastapi.responses import RedirectResponse
+        try:
+            draft_id = int(did)
+        except (TypeError, ValueError):
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=无效草稿", status_code=303)
+        if not name.strip():
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=产品名称必填", status_code=303)
+        session = get_session()
+        try:
+            repo = ProductDraftRepository(session)
+            repo.update_fields(
+                draft_id, name=name, brand=brand, sku_code=sku_code,
+                spec=spec, price=price, category=category,
+                health_function=health_function,
+                default_dose=default_dose, default_timing=default_timing,
+                note=note)
+            p = repo.confirm(draft_id)
+        finally:
+            session.close()
+        if p is None:
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=确认失败（可能已处理）",
+                status_code=303)
+        return RedirectResponse(
+            url=f"/workbench/products?t={t}&ok=已入库「{_url_escape(p.name)}」",
+            status_code=303)
+
+    @router.post("/products/draft/discard")
+    def products_draft_discard(t: str = Query(""), did: str = Form("")):
+        _check(t)
+        from fastapi.responses import RedirectResponse
+        try:
+            draft_id = int(did)
+        except (TypeError, ValueError):
+            return RedirectResponse(
+                url=f"/workbench/products?t={t}&err=无效草稿", status_code=303)
+        session = get_session()
+        try:
+            ok = ProductDraftRepository(session).discard(draft_id)
+        finally:
+            session.close()
+        tip = "已丢弃" if ok else "丢弃失败"
+        q = "ok" if ok else "err"
+        return RedirectResponse(
+            url=f"/workbench/products?t={t}&{q}={tip}", status_code=303)
+
     @router.post("/products/edit")
     def products_edit(t: str = Query(""), pid: str = Form(""),
-                      name: str = Form(""), default_dose: str = Form(""),
+                      name: str = Form(""), brand: str = Form(""),
+                      sku_code: str = Form(""), spec: str = Form(""),
+                      price: str = Form(""), category: str = Form(""),
+                      health_function: str = Form(""),
+                      default_dose: str = Form(""),
                       default_timing: str = Form(""), note: str = Form("")):
         _check(t)
         from fastapi.responses import RedirectResponse
@@ -596,8 +754,11 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         session = get_session()
         try:
             ProductRepository(session).update(
-                product_id, name=name, default_dose=default_dose,
-                default_timing=default_timing, note=note)
+                product_id, name=name, brand=brand, sku_code=sku_code,
+                spec=spec, price=price, category=category,
+                health_function=health_function,
+                default_dose=default_dose, default_timing=default_timing,
+                note=note)
         finally:
             session.close()
         return RedirectResponse(
@@ -1782,32 +1943,123 @@ def _render_trend_charts(series: dict[str, list]) -> str:
         '<p class="empty">暂无足够数据绘制趋势</p>'
 
 
-def _render_products(t, items, err: str = "", ok: str = "") -> str:
+def _render_products(t, items, drafts=None, err: str = "", ok: str = "") -> str:
     esc = html.escape
+    drafts = drafts or []
     err_html = f'<div class="errbox">{esc(err)}</div>' if err else ""
     ok_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
                f'padding:8px 12px;border-radius:6px;margin-bottom:10px">{esc(ok)}</div>'
                if ok else "")
+
+    def _prod_fields(prefix: str, obj, *, wide_name: bool = True) -> str:
+        nw = "220px" if wide_name else "160px"
+        return f"""
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            <input name="{prefix}name" value="{esc(getattr(obj,'name','') or '')}"
+                   placeholder="品名 *" required style="width:{nw};padding:5px">
+            <input name="{prefix}brand" value="{esc(getattr(obj,'brand','') or '')}"
+                   placeholder="品牌" style="width:90px;padding:5px">
+            <input name="{prefix}sku_code" value="{esc(getattr(obj,'sku_code','') or '')}"
+                   placeholder="编号" style="width:70px;padding:5px">
+            <input name="{prefix}spec" value="{esc(getattr(obj,'spec','') or '')}"
+                   placeholder="规格 如28片/瓶" style="width:100px;padding:5px">
+            <input name="{prefix}price" value="{esc(getattr(obj,'price','') or '')}"
+                   placeholder="价格" style="width:70px;padding:5px">
+            <input name="{prefix}category" value="{esc(getattr(obj,'category','') or '')}"
+                   placeholder="分类 保健食品" style="width:90px;padding:5px">
+            <input name="{prefix}health_function" value="{esc(getattr(obj,'health_function','') or '')}"
+                   placeholder="保健功能" style="width:120px;padding:5px">
+            <input name="{prefix}default_dose" value="{esc(getattr(obj,'default_dose','') or '')}"
+                   placeholder="单次剂量" style="width:80px;padding:5px">
+            <input name="{prefix}default_timing" value="{esc(getattr(obj,'default_timing','') or '')}"
+                   placeholder="服用时段" style="width:90px;padding:5px">
+            <input name="{prefix}note" value="{esc(getattr(obj,'note','') or '')}"
+                   placeholder="备注" style="width:140px;padding:5px">
+          </div>"""
+
+    draft_rows = []
+    for d in drafts:
+        # draft confirm form uses bare field names (no prefix)
+        class _O: pass
+        o = _O()
+        for k in ("name","brand","sku_code","spec","price","category",
+                  "health_function","default_dose","default_timing","note"):
+            setattr(o, k, getattr(d, k, "") or "")
+        fields = _prod_fields("", o).replace('name="name"', 'name="name"').replace(
+            'name="brand"', 'name="brand"')  # already bare
+        # _prod_fields with prefix "" gives name="name" etc — good
+        draft_rows.append(f"""
+        <tr>
+          <td>
+            <form method="post" action="/workbench/products/draft/confirm?t={esc(t)}">
+              <input type="hidden" name="did" value="{d.id}">
+              {_prod_fields("", o)}
+              <div style="margin-top:8px">
+                <button class="btn primary" type="submit">确认入库</button>
+              </div>
+            </form>
+            <div class="meta" style="margin-top:4px">{esc((d.summary or d.source_text or '')[:100])}</div>
+          </td>
+          <td>{d.created_at:%m-%d %H:%M}</td>
+          <td>
+            <form method="post" action="/workbench/products/draft/discard?t={esc(t)}" class="inline"
+                  onsubmit="return confirm('丢弃这条识别结果？')">
+              <input type="hidden" name="did" value="{d.id}">
+              <button class="btn" type="submit">丢弃</button>
+            </form>
+          </td>
+        </tr>""")
+    draft_body = "".join(draft_rows) or \
+        '<tr><td colspan="3" class="empty">暂无待确认</td></tr>'
+    upload_card = f"""
+    <div class="card">
+      <h2>上传图片入库（推荐）</h2>
+      <div class="meta">上传商城商品详情截图或包装瓶照片，自动识别品名/编号/规格/价格等，
+        结果进入下方「待确认」，核对后入库。</div>
+      <form method="post" action="/workbench/products/upload?t={esc(t)}"
+            enctype="multipart/form-data"
+            style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <input type="file" name="image" accept="image/*" required
+               style="padding:6px;max-width:100%">
+        <button class="btn primary" type="submit">识图提取</button>
+      </form>
+    </div>"""
+    draft_card = f"""
+    <div class="card flush"><h2>识别待确认（{len(drafts)}）</h2>
+      <div class="meta" style="padding:10px 16px 0">
+        模版：品名、品牌、编号、规格、价格、分类、保健功能、剂量时段。
+        主路径为上方工作台上传；也可微信发「产品入库」+ 图（备用）。须确认后才进产品列表。
+      </div>
+      <table><thead><tr><th>识别结果（可改）</th><th>时间</th><th>操作</th></tr></thead>
+      <tbody>{draft_body}</tbody></table>
+    </div>"""
+
     rows = []
     for p in items:
         st = "启用" if p.status == "on" else "停用"
         toggle_to = "off" if p.status == "on" else "on"
         toggle_lbl = "停用" if p.status == "on" else "启用"
+        meta_bits = []
+        if p.sku_code:
+            meta_bits.append(f"编号 {esc(p.sku_code)}")
+        if p.spec:
+            meta_bits.append(esc(p.spec))
+        if p.price:
+            meta_bits.append(f"¥{esc(p.price)}")
+        if p.health_function:
+            meta_bits.append(esc(p.health_function))
+        meta = " · ".join(meta_bits)
         rows.append(f"""
         <tr>
           <td>
-            <form method="post" action="/workbench/products/edit?t={esc(t)}"
-                  style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            <form method="post" action="/workbench/products/edit?t={esc(t)}">
               <input type="hidden" name="pid" value="{p.id}">
-              <input name="name" value="{esc(p.name)}" style="width:110px;padding:5px" required>
-              <input name="default_dose" value="{esc(p.default_dose or '')}"
-                     placeholder="默认剂量" style="width:80px;padding:5px">
-              <input name="default_timing" value="{esc(p.default_timing or '')}"
-                     placeholder="默认时段" style="width:90px;padding:5px">
-              <input name="note" value="{esc(p.note or '')}"
-                     placeholder="备注" style="width:140px;padding:5px">
-              <button class="btn primary" type="submit">保存</button>
+              {_prod_fields("", p)}
+              <div style="margin-top:8px">
+                <button class="btn primary" type="submit">保存</button>
+              </div>
             </form>
+            {"<div class='meta' style='margin-top:4px'>" + meta + "</div>" if meta else ""}
           </td>
           <td>{esc(st)}</td>
           <td>
@@ -1824,22 +2076,19 @@ def _render_products(t, items, err: str = "", ok: str = "") -> str:
           </td>
         </tr>""")
     body = "".join(rows) or '<tr><td colspan="3" class="empty">暂无产品，请先添加</td></tr>'
+    blank = type("B", (), {k: "" for k in (
+        "name","brand","sku_code","spec","price","category",
+        "health_function","default_dose","default_timing","note")})()
     content = f"""
     {err_html}{ok_html}
+    {upload_card}
+    {draft_card}
     <div class="card">
-      <h2>新增产品</h2>
-      <div class="meta">录入一次，给客户配方案时勾选即可，不必逐行手填。</div>
-      <form method="post" action="/workbench/products/add?t={esc(t)}"
-            style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:10px">
-        <div><label class="f">名称</label>
-          <input name="name" required placeholder="如：鱼油" style="padding:8px;width:120px"></div>
-        <div><label class="f">默认剂量</label>
-          <input name="default_dose" placeholder="1粒" style="padding:8px;width:80px"></div>
-        <div><label class="f">默认时段</label>
-          <input name="default_timing" placeholder="早餐后" style="padding:8px;width:90px"></div>
-        <div><label class="f">备注</label>
-          <input name="note" placeholder="可选" style="padding:8px;width:140px"></div>
-        <button class="btn primary" type="submit">添加</button>
+      <h2>手工新增</h2>
+      <div class="meta">字段模版示例：优莎纳®维生素C片（成人）28片 · 编号130 · 28片/瓶 · ¥58 · 保健食品 · 补充维生素C</div>
+      <form method="post" action="/workbench/products/add?t={esc(t)}" style="margin-top:10px">
+        {_prod_fields("", blank)}
+        <div style="margin-top:10px"><button class="btn primary" type="submit">添加</button></div>
       </form>
     </div>
     <div class="card flush"><h2>产品列表（{len(items)}）</h2>
@@ -1847,7 +2096,7 @@ def _render_products(t, items, err: str = "", ok: str = "") -> str:
       <tbody>{body}</tbody></table>
     </div>
     """
-    return _layout(t, "产品库", "补充剂预设 · 配方案时勾选", "products", content)
+    return _layout(t, "产品库", "商城商品页模版 · 配方案时勾选", "products", content)
 
 
 def _render_clients(t: str, rows: list, open_total: int) -> str:
@@ -2210,6 +2459,30 @@ def _render_client(t: str, c: ClientProfile, records: list,
       </form>
     </div>"""
 
+    is_adv = bool(getattr(c, "is_advisor", False))
+    adv_badge = ('<span class="badge green">顾问</span>' if is_adv
+                 else '<span class="badge">客户</span>')
+    advisor_card = f"""
+    <div class="card"><h2>账号角色 {adv_badge}</h2>
+      <div class="meta" style="margin-bottom:10px">
+        标记为顾问后，在微信客服发补充剂包装照可走「产品入库待确认」；
+        也可随时发口令「产品入库」再拍照。
+      </div>
+      <form method="post" action="/workbench/client/advisor?t={esc(t)}"
+            style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="hidden" name="u" value="{esc(c.external_userid)}">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="radio" name="advisor" value="1"
+            {"checked" if is_adv else ""}> 顾问账号
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="radio" name="advisor" value="0"
+            {"" if is_adv else "checked"}> 普通客户
+        </label>
+        <button class="btn primary" type="submit">保存</button>
+      </form>
+    </div>"""
+
     content = f"""
     <div class="card"><h2>健康画像</h2><div class="kv">
       <div class="it"><b>年龄</b><span>{esc(str(c.age) if c.age is not None else "—")}</span></div>
@@ -2220,6 +2493,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
       <div class="it" style="min-width:100%"><b>用药</b><span>{meds}</span></div>
       <div class="it" style="min-width:100%"><b>授权时间</b><span>{esc(consent_str)}</span></div>
     </div></div>
+    {advisor_card}
     {outreach_card}
     {plan_card}
     {ai_card}

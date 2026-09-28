@@ -82,6 +82,7 @@ def _sqlite_automigrate(engine) -> None:
             ("consent_version", "VARCHAR(20)"),
             ("tags_confirmed", "BOOLEAN DEFAULT 0"),
             ("accept_outreach", "BOOLEAN DEFAULT 1"),
+            ("is_advisor", "BOOLEAN DEFAULT 0"),
         ],
         "alert_log": [
             ("times", "INTEGER DEFAULT 1"),
@@ -101,6 +102,22 @@ def _sqlite_automigrate(engine) -> None:
         "treatment_plan": [
             ("starts_on", "DATE"),
             ("ends_on", "DATE"),
+        ],
+        "product_catalog": [
+            ("brand", "VARCHAR(64) DEFAULT ''"),
+            ("sku_code", "VARCHAR(32) DEFAULT ''"),
+            ("spec", "VARCHAR(64) DEFAULT ''"),
+            ("price", "VARCHAR(24) DEFAULT ''"),
+            ("category", "VARCHAR(32) DEFAULT ''"),
+            ("health_function", "VARCHAR(120) DEFAULT ''"),
+        ],
+        "product_draft": [
+            ("brand", "VARCHAR(64) DEFAULT ''"),
+            ("sku_code", "VARCHAR(32) DEFAULT ''"),
+            ("spec", "VARCHAR(64) DEFAULT ''"),
+            ("price", "VARCHAR(24) DEFAULT ''"),
+            ("category", "VARCHAR(32) DEFAULT ''"),
+            ("health_function", "VARCHAR(120) DEFAULT ''"),
         ],
     }
     with engine.begin() as conn:
