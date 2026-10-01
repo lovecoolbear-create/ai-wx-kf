@@ -78,7 +78,61 @@ def test_critical_hyperglycemia():
     assert r.action == GateAction.ALERT and "CRITICAL_HYPERGLYCEMIA" in r.alerts
 
 
-# ---- 3. 输入红线复核 ----
+def test_critical_hypertension_sys():
+    gate = make_gate()
+    out = make_output(metrics=[
+        {"type": "blood_pressure_sys", "value": 190, "unit": "mmHg"},
+        {"type": "blood_pressure_dia", "value": 95, "unit": "mmHg"},
+    ])
+    r = gate.run("血压 190/95", out, CLIENT_FULL)
+    assert r.action == GateAction.ALERT
+    assert "CRITICAL_HYPERTENSION" in r.alerts
+    assert any(m.type == "blood_pressure_sys" for m in r.normalized_metrics)
+
+
+def test_critical_hypertension_dia():
+    gate = make_gate()
+    out = make_output(metrics=[
+        {"type": "blood_pressure_sys", "value": 150, "unit": "mmHg"},
+        {"type": "blood_pressure_dia", "value": 125, "unit": "mmHg"},
+    ])
+    r = gate.run("血压 150/125", out, CLIENT_FULL)
+    assert r.action == GateAction.ALERT
+    assert "CRITICAL_HYPERTENSION" in r.alerts
+
+
+def test_legacy_bp_pair_expands_and_alerts():
+    """遗留两条 blood_pressure → 扩成 sys/dia 后再判危急"""
+    gate = make_gate()
+    out = make_output(metrics=[
+        {"type": "blood_pressure", "value": 200, "unit": "mmHg"},
+        {"type": "blood_pressure", "value": 110, "unit": "mmHg"},
+    ])
+    r = gate.run("血压 200/110", out, CLIENT_FULL)
+    assert r.action == GateAction.ALERT
+    assert "CRITICAL_HYPERTENSION" in r.alerts
+    types = {m.type for m in r.normalized_metrics}
+    assert "blood_pressure_sys" in types and "blood_pressure_dia" in types
+
+
+def test_legacy_single_bp_as_sys_alerts():
+    gate = make_gate()
+    out = make_output(metrics=[
+        {"type": "blood_pressure", "value": 185, "unit": "mmHg"},
+    ])
+    r = gate.run("收缩压 185", out, CLIENT_FULL)
+    assert r.action == GateAction.ALERT
+    assert "CRITICAL_HYPERTENSION" in r.alerts
+
+
+def test_normal_bp_passes():
+    gate = make_gate()
+    out = make_output(metrics=[
+        {"type": "blood_pressure_sys", "value": 128, "unit": "mmHg"},
+        {"type": "blood_pressure_dia", "value": 82, "unit": "mmHg"},
+    ], draft="血压已记下。")
+    r = gate.run("血压 128/82", out, CLIENT_FULL)
+    assert r.action == GateAction.ALLOW
 
 def test_drug_ask_intercepted():
     gate = make_gate()

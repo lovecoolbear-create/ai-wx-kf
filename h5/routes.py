@@ -14,7 +14,9 @@ from fastapi.responses import HTMLResponse
 _CN = timezone(timedelta(hours=8))  # 北京时间，用于趋势图日期标签
 
 from persistence.db import get_session
-from persistence.repositories import ClientRepository, DraftRepository, RecordRepository
+from persistence.repositories import (
+    ClientRepository, DraftRepository, RecordRepository, ShadowRepository,
+)
 
 from .sign import verify_uid
 
@@ -254,11 +256,15 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
                     ai_comment=comment,
                     ai_comment_status="pending" if comment else None)
                 metrics_flushed = len(selected)
+                # 同步写入影子档案，侧边栏 / 健康本可见
+                from ai_platform.shadow.report_to_shadow import metrics_to_vitals
+                ShadowRepository(session).append_vitals(
+                    u, metrics_to_vitals(selected), source="lab_report")
             DraftRepository(session).clear_draft(u)
     finally:
         session.close()
     flushed_line = (f"<p>已同步 {metrics_flushed} 项（共提取 {metrics_total} 项）"
-                    f"报告指标到您的健康记录，可随时问我「近30天指标怎么样」。</p>"
+                    f"报告指标到健康记录与健康本，侧边栏也能看到。</p>"
                     ) if metrics_flushed else ""
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">

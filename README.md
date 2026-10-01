@@ -1,24 +1,33 @@
-# AI 健康数字助理 · 微信客服 1v1 系统
+# 私域 AI 动态健康助理
 
-> 架构版本：v2.1.1 | 单次理解调用 + Schema 解析硬兜底 + 安全代码闸门 + 窗口内推送 / 窗口外转人工
+顾问用企微，客户继续用微信；系统从会话里长出健康档案，做**侧边栏副驾驶**（草稿默认不发送），不替人卖货、不自动接管私聊。
 
-## 目录导航
+## 先读文档
 
-| 目录 | 职责 | 对应架构层 |
-|---|---|---|
-| `gateway/` | 微信客服 API 接入、防抖、Media 下载 | 【接入层】 |
-| `ai_platform/` | 理解(A) → 安全闸门(B) → 生成(C) | 【AI 中台】 |
-| `rag/` | 混合检索 + 重排知识库 | AI 中台 C·生成层依赖 |
-| `persistence/` | PostgreSQL ORM、迁移、对象存储 | 【持久层】 |
-| `workbench/` | 营养师 Web 工作台后端 API | 【线2·营养师工作台】 |
-| `harness/` | 黄金集标注 + 自动化评测回归 | Agent Harness 护航 |
-| `shared/` | Pydantic Schema、配置、工具函数、常量 | 横切共享 |
-| `infra/` | Docker、Nginx、运维脚本 | 部署基础设施 |
-| `docs/` | 架构决策记录（ADR）、接口文档 | 决策归档 |
+完整地图：[docs/README.md](./docs/README.md)
 
-## 铁律（不可违反）
+1. [产品定位](./docs/prd/产品定位_私域动态健康助理_v1.0.md)  
+2. [开发计划](./docs/prd/开发计划_v1.0.md)  
+3. [ADR-003](./docs/decisions/ADR-003-主通道与副驾驶定位.md)
 
-- **数值与阈值判定永不交给 AI**：危急值判断必须在 `ai_platform/safety_gate/` 纯代码处理
-- **Schema 损坏强制追问**：`ai_platform/understand/` 解析失败严禁默认放行
-- **境外模型零引入**：全链路使用 Qwen-Max / Qwen-Plus / qwen-vl-max
-- **窗口外禁止自动触达**：超出 48h 窗口一律转 `workbench/` 人工处理
+## 代码目录
+
+| 目录 | 职责 |
+|---|---|
+| `gateway/` | 企微接入、防抖、Media |
+| `ai_platform/` | 理解 → 安全闸门 → 生成 |
+| `rag/` | 检索（按需） |
+| `persistence/` | 存储 |
+| `workbench/` | 顾问工作台（试验线）；主路径侧边栏将复用/改造 |
+| `harness/` | 评测回归 |
+| `shared/` | Schema、配置、常量 |
+| `infra/` | 部署相关 |
+| `sidebar/` | 企微聊天侧边栏副驾驶 H5 |
+| `docs/` | 产品 / ADR / 运维 / 归档 |
+
+## 铁律
+
+- **数值与危急判定不交给模型** → `ai_platform/safety_gate/`
+- **Schema 损坏强制追问** → `ai_platform/understand/`
+- **境外模型零引入** → Qwen 系（VL：`qwen3-vl-plus` / `qwen3.7-plus`）
+- **主路径不向客户私聊自动发健康建议/荐品** → 见 ADR-003

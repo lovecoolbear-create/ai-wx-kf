@@ -1,6 +1,7 @@
 """仓储层：业务代码只经过这里访问数据库（禁止跨层直接写 SQL）"""
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -8,9 +9,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .models import (
-    AdviceDraft, AlertLog, ClientProfile, HealthRecord, KnowledgeItem,
-    KnowledgePushLog, MessageLog, MonthlyReportDraft, ProductCatalog,
-    ProductDraft, ProfileDraft, QualityReview, TreatmentPlan, WeeklyReportDraft)
+    AdviceDraft, AlertLog, ArchiveEventLog, ArchiveMessage, ClientProfile,
+    HealthRecord, KnowledgeItem, KnowledgePushLog, MessageLog,
+    MonthlyReportDraft, ProductCatalog, ProductDraft, ProfileDraft,
+    ProfilePending, QualityReview, TreatmentPlan, WeeklyReportDraft)
 
 
 class ClientRepository:
@@ -91,6 +93,31 @@ class ClientRepository:
         self.s.commit()
         return client
 
+    def bind_advisor(self, external_userid: str, open_kfid: str,
+                     advisor_userid: str) -> ClientProfile:
+        """ADR-005：个人挂顾问 → service_mode=advisor_bound。"""
+        from datetime import datetime, timezone
+        from shared.constants.service_mode import MODE_ADVISOR_BOUND
+        client = self.get_or_create(external_userid, open_kfid)
+        aid = (advisor_userid or "").strip()
+        if not aid:
+            raise ValueError("advisor_userid required")
+        client.service_mode = MODE_ADVISOR_BOUND
+        client.bound_advisor_userid = aid[:64]
+        client.advisor_bound_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return client
+
+    def unbind_advisor(self, external_userid: str, open_kfid: str = "") -> ClientProfile:
+        """解绑顾问；档案留在个人侧，模式回到 self。"""
+        from shared.constants.service_mode import MODE_SELF
+        client = self.get_or_create(external_userid, open_kfid or "")
+        client.service_mode = MODE_SELF
+        client.bound_advisor_userid = None
+        client.advisor_bound_at = None
+        self.s.commit()
+        return client
+
     def set_accept_outreach(self, client_id: int, accept: bool) -> bool:
         """360：小知识推送开关（不影响方案打卡催办）"""
         client = self.s.get(ClientProfile, client_id)
@@ -106,6 +133,21 @@ class ClientRepository:
         if client is None:
             return False
         client.is_advisor = bool(is_advisor)
+        self.s.commit()
+        return True
+
+    def patch_shadow_prefs(self, client_id: int, **prefs) -> bool:
+        """写入 shadow_data.prefs（如 diet_photo_auto）。"""
+        from sqlalchemy.orm.attributes import flag_modified
+        client = self.s.get(ClientProfile, client_id)
+        if client is None or not prefs:
+            return False
+        data = dict(client.shadow_data or {})
+        cur = dict(data.get("prefs") or {})
+        cur.update(prefs)
+        data["prefs"] = cur
+        client.shadow_data = data
+        flag_modified(client, "shadow_data")
         self.s.commit()
         return True
 
@@ -292,6 +334,7 @@ class RecordRepository:
             raw_text=raw_text,
             metrics=metrics,
             diet=[d.model_dump() for d in extracted.diet],
+            exercise=[e.model_dump() for e in (getattr(extracted, "exercise", None) or [])],
             symptoms=list(extracted.symptoms),
             adherence=adh,
             confidence=confidence,
@@ -357,6 +400,7 @@ class RecordRepository:
             raw_text=raw_text,
             metrics=metrics,
             diet=[],
+            exercise=[],
             symptoms=[],
             confidence=confidence,
             source="manual",
@@ -772,6 +816,24 @@ class AdviceDraftRepository:
             select(AdviceDraft).where(
                 AdviceDraft.external_userid == external_userid)
             .order_by(AdviceDraft.id.desc()).limit(limit)))
+
+    def latest_howami(self, external_userid: str) -> Optional[AdviceDraft]:
+        return self.s.scalar(
+            select(AdviceDraft)
+            .where(AdviceDraft.external_userid == external_userid,
+                   AdviceDraft.kind == "howami",
+                   AdviceDraft.status == "pending")
+            .order_by(AdviceDraft.id.desc())
+            .limit(1))
+
+    def latest_howami_self(self, external_userid: str) -> Optional[AdviceDraft]:
+        """个人健康本「我最近怎么样」摘要（与顾问侧 howami 草稿隔离）。"""
+        return self.s.scalar(
+            select(AdviceDraft)
+            .where(AdviceDraft.external_userid == external_userid,
+                   AdviceDraft.kind == "howami_self")
+            .order_by(AdviceDraft.id.desc())
+            .limit(1))
 
     def get(self, draft_id: int) -> Optional[AdviceDraft]:
         return self.s.get(AdviceDraft, draft_id)
@@ -1294,6 +1356,305 @@ class ProductDraftRepository:
         d.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         self.s.commit()
         return True
+
+
+class ShadowRepository:
+    """主路径影子档案 + 待确认 + 存档消息"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def get_or_create_client(self, external_userid: str) -> ClientProfile:
+        return ClientRepository(self.s).get_or_create(external_userid, open_kfid="")
+
+    def get_shadow(self, external_userid: str) -> dict:
+        c = self.s.scalar(
+            select(ClientProfile).where(ClientProfile.external_userid == external_userid))
+        if c is None:
+            return {"vitals": [], "meals": [], "exercise": [], "safety": []}
+        data = dict(c.shadow_data or {})
+        data.setdefault("vitals", [])
+        data.setdefault("meals", [])
+        data.setdefault("exercise", [])
+        data.setdefault("safety", [])
+        data.setdefault("emotion", [])
+        data.setdefault("lifestyle", [])
+        return data
+
+    def list_pending(self, external_userid: str, status: str = "pending") -> list[ProfilePending]:
+        return list(self.s.scalars(
+            select(ProfilePending)
+            .where(ProfilePending.external_userid == external_userid,
+                   ProfilePending.status == status)
+            .order_by(ProfilePending.id.desc())
+            .limit(50)))
+
+    def apply_extraction(
+        self,
+        external_userid: str,
+        staff_userid: str,
+        source_msg_id: str,
+        extraction: dict,
+        *,
+        auto_write_min: float = 0.75,
+    ) -> dict:
+        """写入可自动入档的 vitals/meals/exercise；safety_candidates → pending。"""
+        from ai_platform.shadow.extractor import filter_for_auto_write, parse_shadow_json
+
+        client = self.get_or_create_client(external_userid)
+        ext = parse_shadow_json(extraction)
+        auto = filter_for_auto_write(ext)
+        data = dict(client.shadow_data or {})
+        data.setdefault("vitals", [])
+        data.setdefault("meals", [])
+        data.setdefault("exercise", [])
+        data.setdefault("safety", [])
+        data.setdefault("emotion", [])
+        data.setdefault("lifestyle", [])
+        now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(
+            timespec="seconds")
+        for v in auto.vitals:
+            row = v.model_dump()
+            row.setdefault("recorded_at", now_iso)
+            data["vitals"].append(row)
+        for m in auto.meals:
+            row = m.model_dump()
+            row.setdefault("recorded_at", now_iso)
+            data["meals"].append(row)
+        for e in auto.exercise:
+            row = e.model_dump()
+            row.setdefault("recorded_at", now_iso)
+            data["exercise"].append(row)
+
+        def _append_tags(bucket: str, items: list) -> int:
+            recent = {
+                str(x.get("label") or "")
+                for x in (data.get(bucket) or [])[-15:]
+                if isinstance(x, dict)
+            }
+            added = 0
+            for it in items:
+                row = it.model_dump()
+                label = str(row.get("label") or "").strip()
+                if not label or label in recent:
+                    continue
+                row.setdefault("recorded_at", now_iso)
+                data.setdefault(bucket, []).append(row)
+                recent.add(label)
+                added += 1
+            return added
+
+        emotion_added = _append_tags("emotion", list(auto.emotion or []))
+        lifestyle_added = _append_tags("lifestyle", list(auto.lifestyle or []))
+
+        # 保留最近 50 条
+        data["vitals"] = data["vitals"][-50:]
+        data["meals"] = data["meals"][-50:]
+        data["exercise"] = data["exercise"][-50:]
+        data["emotion"] = (data.get("emotion") or [])[-30:]
+        data["lifestyle"] = (data.get("lifestyle") or [])[-30:]
+        client.shadow_data = data
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(client, "shadow_data")
+        try:
+            from ai_platform.shadow.summary import build_profile_summary
+            client.profile_summary = build_profile_summary(
+                data, meds=list(client.meds or []))
+            flag_modified(client, "profile_summary")
+        except Exception:
+            pass
+
+        pending_ids = []
+        open_rows = self.list_pending(external_userid)
+
+        def _norm_key(kind: str, text: str) -> tuple[str, str]:
+            cleaned = re.sub(r"\s+", "", (text or "").strip().lower())[:48]
+            return ((kind or "").strip().lower(), cleaned)
+
+        existing_keys = {
+            _norm_key(
+                str((p.extracted_data or {}).get("kind") or ""),
+                str((p.extracted_data or {}).get("text") or ""),
+            )
+            for p in open_rows
+        }
+        existing_msg_kinds = {
+            (p.source_msg_id or "", str((p.extracted_data or {}).get("kind") or ""))
+            for p in open_rows
+            if p.source_msg_id
+        }
+        # 已确认进档的同类安全项也去重，避免反复弹待确认
+        shadow_safety = data.get("safety") or []
+        approved_keys = {
+            _norm_key(str(s.get("kind") or ""), str(s.get("text") or ""))
+            for s in shadow_safety
+            if isinstance(s, dict)
+        }
+
+        for s in ext.safety_candidates:
+            if s.confidence < 0.4:
+                continue
+            key = _norm_key(s.kind, s.text)
+            if key in existing_keys or key in approved_keys:
+                continue
+            if source_msg_id and (source_msg_id, s.kind) in existing_msg_kinds:
+                continue
+            row = ProfilePending(
+                external_userid=external_userid,
+                staff_userid=staff_userid or "",
+                field_category="safety",
+                extracted_data=s.model_dump(),
+                source_msg_id=source_msg_id or "",
+                confidence=s.confidence,
+                status="pending",
+            )
+            self.s.add(row)
+            self.s.flush()
+            pending_ids.append(row.id)
+            existing_keys.add(key)
+            if source_msg_id:
+                existing_msg_kinds.add((source_msg_id, s.kind))
+
+        self.s.commit()
+        return {
+            "vitals_added": len(auto.vitals),
+            "meals_added": len(auto.meals),
+            "exercise_added": len(auto.exercise),
+            "emotion_added": emotion_added,
+            "lifestyle_added": lifestyle_added,
+            "pending_ids": pending_ids,
+            "shadow": data,
+        }
+
+    def append_vitals(
+        self,
+        external_userid: str,
+        vitals: list,
+        *,
+        source: str = "lab_report",
+    ) -> int:
+        """追加已确认体征到 shadow_data（不进 pending）。返回写入条数。"""
+        from sqlalchemy.orm.attributes import flag_modified
+
+        if not vitals:
+            return 0
+        client = self.get_or_create_client(external_userid)
+        data = dict(client.shadow_data or {})
+        data.setdefault("vitals", [])
+        data.setdefault("meals", [])
+        data.setdefault("exercise", [])
+        data.setdefault("safety", [])
+        now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(
+            timespec="seconds")
+        n = 0
+        for v in vitals:
+            if hasattr(v, "model_dump"):
+                row = v.model_dump()
+            elif isinstance(v, dict):
+                row = dict(v)
+            else:
+                continue
+            row.setdefault("recorded_at", now_iso)
+            row.setdefault("source", source)
+            data["vitals"].append(row)
+            n += 1
+        data["vitals"] = data["vitals"][-50:]
+        client.shadow_data = data
+        flag_modified(client, "shadow_data")
+        try:
+            from ai_platform.shadow.summary import build_profile_summary
+            client.profile_summary = build_profile_summary(
+                data, meds=list(client.meds or []))
+            flag_modified(client, "profile_summary")
+        except Exception:
+            pass
+        self.s.commit()
+        return n
+
+    def resolve_pending(self, pending_id: int, action: str) -> bool:
+        row = self.s.get(ProfilePending, pending_id)
+        if row is None or row.status != "pending":
+            return False
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if action == "approve":
+            client = self.get_or_create_client(row.external_userid)
+            data = dict(client.shadow_data or {})
+            data.setdefault("safety", [])
+            item = dict(row.extracted_data or {})
+            item.setdefault(
+                "recorded_at",
+                datetime.now(timezone.utc).replace(tzinfo=None).isoformat(
+                    timespec="seconds"))
+            data["safety"].append(item)
+            data["safety"] = data["safety"][-50:]
+            client.shadow_data = data
+            from sqlalchemy.orm.attributes import flag_modified
+            flag_modified(client, "shadow_data")
+            try:
+                from ai_platform.shadow.summary import build_profile_summary
+                client.profile_summary = build_profile_summary(
+                    data, meds=list(client.meds or []))
+                flag_modified(client, "profile_summary")
+            except Exception:
+                pass
+            row.status = "approved"
+        elif action == "reject":
+            row.status = "rejected"
+        else:
+            return False
+        row.resolved_at = now
+        self.s.commit()
+        return True
+
+    def log_archive_event(self, plain_xml: str, note: str = "") -> int:
+        row = ArchiveEventLog(plain_xml=plain_xml[:8000], note=note[:120])
+        self.s.add(row)
+        self.s.commit()
+        return row.id
+
+    def ingest_message(
+        self,
+        msg_id: str,
+        external_userid: str,
+        content: str,
+        staff_userid: str = "",
+        msg_type: str = "text",
+    ) -> dict:
+        """演示/联调：写入消息并跑规则影子提取。msg_id 去重。"""
+        from ai_platform.shadow.extractor import extract_shadow_rules
+
+        existing = self.s.scalar(
+            select(ArchiveMessage).where(ArchiveMessage.msg_id == msg_id))
+        if existing is not None:
+            return {"deduped": True, "msg_id": msg_id, "extracted": existing.extracted}
+
+        ext = extract_shadow_rules(content)
+        dumped = ext.model_dump()
+        row = ArchiveMessage(
+            msg_id=msg_id,
+            external_userid=external_userid,
+            staff_userid=staff_userid or "",
+            msg_type=msg_type,
+            content=content,
+            extracted=dumped,
+        )
+        self.s.add(row)
+        self.s.commit()
+        applied = self.apply_extraction(
+            external_userid, staff_userid, msg_id, dumped)
+        return {"deduped": False, "msg_id": msg_id, "extracted": dumped, "applied": applied}
+
+    def list_recent_contents(
+        self, external_userid: str, *, limit: int = 20,
+    ) -> list[str]:
+        """近窗存档原文（顾问冲突扫描用）。"""
+        rows = self.s.scalars(
+            select(ArchiveMessage)
+            .where(ArchiveMessage.external_userid == external_userid)
+            .order_by(ArchiveMessage.id.desc())
+            .limit(limit)
+        ).all()
+        return [r.content for r in rows if (r.content or "").strip()]
 
 
 # ---------- 辅助查询（N7 断录 / N8 48h 窗口） ----------

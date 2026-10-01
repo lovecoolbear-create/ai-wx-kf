@@ -82,6 +82,38 @@ def test_clients_lists_client(env):
     assert "100%" in resp.text          # 4 项全确认 → 完备度 100%
     assert "糖尿病" not in resp.text     # 列表页不泄露慢病明文
     assert "1" in resp.text             # 未处理告警计数
+    assert "自用" in resp.text           # ADR-005 类型列
+    assert "类型" in resp.text
+
+
+def test_clients_shows_bound_advisor(env):
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(UID, "kf1", "adv_wang")
+    finally:
+        s.close()
+    resp = env.get(f"/workbench/clients?t={TOKEN}")
+    assert resp.status_code == 200
+    assert "已挂顾问" in resp.text
+    assert "adv_wang" in resp.text
+
+
+def test_clients_filter_by_mode(env):
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(UID, "kf1", "adv_filter")
+        ClientRepository(s).get_or_create("wmN2self0002", "kf1")
+    finally:
+        s.close()
+    all_page = env.get(f"/workbench/clients?t={TOKEN}")
+    assert "仅自用" in all_page.text and "仅已挂顾问" in all_page.text
+    bound = env.get(f"/workbench/clients?t={TOKEN}&mode=bound")
+    assert bound.status_code == 200
+    assert "adv_filter" in bound.text
+    assert "仅已挂顾问" in bound.text
+    self_page = env.get(f"/workbench/clients?t={TOKEN}&mode=self")
+    assert self_page.status_code == 200
+    assert "adv_filter" not in self_page.text
 
 
 def test_client_360_requires_token(env):
@@ -92,6 +124,7 @@ def test_client_360_renders(env):
     resp = env.get(f"/workbench/client?t={TOKEN}&u={UID}")
     assert resp.status_code == 200
     assert "健康画像" in resp.text
+    assert "自用" in resp.text or "服务模式" in resp.text
     assert "糖尿病" in resp.text          # 档案页展示慢病
     assert "二甲双胍" in resp.text         # 档案页展示用药
     assert "血糖 6.5" in resp.text         # 打卡指标

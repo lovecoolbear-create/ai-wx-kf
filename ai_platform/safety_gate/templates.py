@@ -51,13 +51,48 @@ DRUG_CONFLICT_TRANSFER_REPLY = (
     "已为您转交营养师，会尽快为您人工回复。"
 )
 
-# 档案完备度门（画像不全 → 通用科普 + 引导补全）
-def profile_incomplete_reply(generic_advice: str) -> str:
-    return (
-        f"{generic_advice}\n\n"
-        "为了给您更贴合个人情况的建议，推荐您补全健康档案（年龄/慢病史/用药情况等），"
-        "点击本对话中的档案链接即可完成，只需 1 分钟。"
-    )
+REDLINE_PRODUCT_RECOMMEND_REPLY = (
+    "我这边不能推荐具体品牌或保健品。日常饮食与作息可以一起聊聊；"
+    "若考虑补充剂，请咨询医生或持证营养师，并结合您的用药与体检情况评估。"
+)
 
-# 澄清追问兜底（Schema 损坏/低置信）
-CLARIFICATION_FALLBACK = "抱歉刚刚没太听清，您可以再描述一下吗？比如是记录饮食、身体指标，还是有健康方面的问题？"
+# 档案完备度门（画像不全 → 通用科普 + 引导补全）
+# {url} 由发送层注入真实 H5 签名链接；未注入时勿提「对话中的链接」
+import re
+
+_PROFILE_INCOMPLETE_TIPS = (
+    "为更贴合您的情况，建议补全健康档案（年龄/慢病史/用药）。回复「完善档案」可获取填写链接。",
+    "为了给您更贴合个人情况的建议，推荐您补全健康档案（年龄/慢病史/用药情况等），"
+    "点击本对话中的档案链接即可完成，只需 1 分钟。",
+)
+
+
+def profile_incomplete_reply(generic_advice: str, url: str = "") -> str:
+    tip = (
+        f"点这里补全健康档案（年龄/慢病史/用药等），约 1 分钟：{url}"
+        if (url or "").strip()
+        else "为更贴合您的情况，建议补全健康档案（年龄/慢病史/用药）。回复「完善档案」可获取填写链接。"
+    )
+    return f"{generic_advice}\n\n{tip}"
+
+
+def strip_profile_incomplete_tip(text: str) -> str:
+    """去掉闸门/旧版档案引导句，便于发送层重拼带真实链接的版本。"""
+    out = text or ""
+    for tip in _PROFILE_INCOMPLETE_TIPS:
+        out = out.replace(tip, "")
+    out = re.sub(r"\n*点这里补全健康档案[^\n]*", "", out)
+    out = re.sub(r"\n*点这里填写[^\n]*", "", out)
+    return out.strip()
+
+# 澄清追问兜底（Schema 损坏/低置信）：问清需求，不装「没听清」
+CLARIFICATION_FALLBACK = (
+    "想跟您确认一下：您是要记饮食、运动或身体指标，"
+    "还是有营养/生活方式方面的问题？直接回一句，我按您的意思处理～"
+)
+
+# 批次含图片时的澄清：承认收到图，再问意图
+CLARIFICATION_WITH_IMAGE = (
+    "照片收到了。想确认一下：是要记成饮食或运动打卡，还是有别的健康问题要问？"
+    "回「记下饮食」「记下运动」，或直接说您的问题就行～"
+)

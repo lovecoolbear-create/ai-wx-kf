@@ -27,10 +27,14 @@ _LIPID_FACTORS = {
     "mg/dL": 1 / 38.67,  # 胆固醇类；TG 精确系数不同，估算场景按通用系数，标低置信
 }
 
+_BP_FACTORS = {"mmHg": 1.0, "mmhg": 1.0, "毫米汞柱": 1.0}
+
 _FACTORS_BY_METRIC = {
     "weight": (_WEIGHT_FACTORS, "kg"),
     "blood_glucose": (_GLUCOSE_FACTORS, "mmol/L"),
-    "blood_pressure": ({"mmHg": 1.0, "mmhg": 1.0}, "mmHg"),
+    "blood_pressure": (_BP_FACTORS, "mmHg"),
+    "blood_pressure_sys": (_BP_FACTORS, "mmHg"),
+    "blood_pressure_dia": (_BP_FACTORS, "mmHg"),
     "heart_rate": ({"次/分": 1.0, "bpm": 1.0}, "次/分"),
     "blood_lipid_tc": (_LIPID_FACTORS, "mmol/L"),
     "blood_lipid_tg": (_LIPID_FACTORS, "mmol/L"),

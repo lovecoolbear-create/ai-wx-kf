@@ -15,6 +15,26 @@ def test_lifestyle_qa_sends_short_and_saves_draft():
     assert d.client_reply != QA_HOLD_ACK
 
 
+def test_lifestyle_held_when_advisor_bound():
+    d = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="lifestyle", alerts=[],
+        reply="维生素C有助于抗氧化。",
+        service_mode="advisor_bound")
+    assert d.mode == "hold"
+    assert d.client_reply == QA_HOLD_ACK
+    assert d.save_draft is True
+    assert "维生素C" in d.draft_text
+
+
+def test_input_still_sends_when_advisor_bound():
+    d = decide_client_send(
+        gate_action="allow", intent="input", alerts=[],
+        reply="已记下空腹血糖 6.2 mmol/L",
+        service_mode="advisor_bound")
+    assert d.mode == "send"
+    assert "6.2" in d.client_reply
+
+
 def test_medical_qa_holds():
     d = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],

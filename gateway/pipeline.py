@@ -3,7 +3,8 @@
 正式链路：Debouncer（同客户 5s 窗口合批）→ Understander（单次 LLM）
 → SafetyGate.run()（纯代码 8 步闸）→ send_msg。
 LLM 不可用 / Schema 损坏 → 闸门兜底强制澄清，严禁默认放行。
-图片消息：get_media 下载 → qwen-vl-max 描述 → 以「[图片] 描述」进批次；语音暂记技术债。
+图片消息：get_media 下载 → qwen3-vl-plus 描述 → 以「[图片] 描述」进批次；
+语音：get_media → qwen3-asr-flash 转写 → 以 type=voice_asr 进批次（同文字管道）。
 游标按 open_kfid 持久化到项目根 .kf_cursor.json，防重启重复消费。
 """
 from __future__ import annotations
@@ -19,8 +20,9 @@ from typing import Optional
 
 from ai_platform.generate.generator import ReplyGenerator
 from ai_platform.safety_gate.gate import ClientContext, SafetyGate
+from ai_platform.safety_gate import templates as gate_templates
 from ai_platform.understand.understander import Understander
-from h5.sign import profile_url, trend_url, growth_url
+from h5.sign import me_url, profile_url, trend_url, growth_url
 from persistence.db import get_session, init_db
 from persistence.repositories import (
     AlertRepository, ClientRepository, DraftRepository,
@@ -30,10 +32,23 @@ from shared.config.settings import InMemoryConfigStore
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import infer_adherence
+from shared.utils.confirm_intent import confirm_decision
+from shared.utils.exercise import infer_exercise
+from shared.utils.meal_critique import (
+    photo_auto_enabled, profile_focus_lines, rule_fallback_critique,
+    wants_photo_analysis, wants_photo_auto,
+)
+from shared.utils.photo_intent import (
+    desc_suggests_diet, desc_suggests_exercise, diet_hint_from_texts,
+    guess_activity_from_texts, image_lines, is_image_only_batch,
+    is_meal_log_caption, is_photo_opinion_ask, meal_label_cn,
+    meal_slot_from_texts, user_text_only, wants_explicit_log,
+)
 
 from .debounce.debouncer import (
     BufferedMessage, Debouncer, InMemoryBackend, MessageBatch,
 )
+from .media.asr import VoiceAsr
 from .webhook.kf_client import KfClient, WeComKfApiError
 
 logger = logging.getLogger("pipeline")
@@ -45,7 +60,9 @@ ORIGIN_EXTERNAL = 3  # 微信客户发的消息
 
 # 指标中文名（与 selfquery 对齐）
 _METRIC_LABEL_CN = {
-    "blood_glucose": "血糖", "blood_pressure": "血压", "weight": "体重",
+    "blood_glucose": "血糖", "blood_pressure": "血压",
+    "blood_pressure_sys": "收缩压", "blood_pressure_dia": "舒张压",
+    "weight": "体重",
     "heart_rate": "心率", "sleep_duration": "睡眠时长", "body_temperature": "体温",
 }
 
@@ -118,12 +135,15 @@ class KfPipeline:
     def __init__(self, kf: KfClient, cursor_store: Optional[CursorStore] = None,
                  understander: Optional[Understander] = None,
                  gate: Optional[SafetyGate] = None,
-                 report_extractor=None):
+                 report_extractor=None,
+                 voice_asr: Optional[VoiceAsr] = None):
         self.kf = kf
         self.cursors = cursor_store or CursorStore()
         self.understander = understander or Understander()
         self.gate = gate or SafetyGate(InMemoryConfigStore().get_config())
         self.generator = ReplyGenerator()
+        self.voice_asr = voice_asr or VoiceAsr(
+            api_key=getattr(self.understander, "api_key", None) or None)
         if report_extractor is None:
             from ai_platform.understand.report_ocr import ReportExtractor
             report_extractor = ReportExtractor()
@@ -134,6 +154,8 @@ class KfPipeline:
         # 重复打卡待确认：{(open_kfid, external_userid): pending dict}
         # 内存态，重启丢失——最坏情况是客户重发一次，生产应落库（技术债）
         self._pending_overwrite: dict[tuple[str, str], dict] = {}
+        # 模糊意图待确认（纯图疑似运动/饮食）：{(open_kfid, uid): pending}
+        self._pending_confirm: dict[tuple[str, str], dict] = {}
         # 产品入库口令后等待照片：{(open_kfid, uid): expire_ts}
         self._product_ingest_wait: dict[tuple[str, str], float] = {}
         init_db()  # 开发期自动建表
@@ -278,12 +300,73 @@ class KfPipeline:
                            "这张图片我没能看清楚，可以换一张或直接用文字告诉我哦～")
             return
         if msgtype == "voice":
-            # TODO 技术债：语音转写（ASR 需公网可访问的文件地址，OSS 配好后接入）
-            self._send(open_kfid, external_userid,
-                       "语音转写还在接入中，麻烦先发文字哦～")
+            media_id = msg.get("voice", {}).get("media_id", "")
+            audio_bytes = None
+            if media_id:
+                try:
+                    audio_bytes = self.kf.get_media(media_id)
+                except Exception as e:
+                    logger.warning("语音下载失败: %s", e)
+            if not audio_bytes:
+                self._send(open_kfid, external_userid, sm.VOICE_ASR_FAIL)
+                return
+            text = None
+            try:
+                text = self.voice_asr.transcribe(audio_bytes)
+            except Exception as e:
+                logger.warning("语音转写异常: %s", e)
+            if not text:
+                self._send(open_kfid, external_userid, sm.VOICE_ASR_FAIL)
+                return
+            text = text.strip()
+            if not text:
+                self._send(open_kfid, external_userid, sm.VOICE_ASR_EMPTY)
+                return
+            logger.info("语音转写: %s", text[:100])
+            # 与文字同口径：身份/授权门 → 防抖合批
+            if self._pre_dispatch(open_kfid, external_userid, text):
+                return
+            self._log_incoming(open_kfid, external_userid, text, "voice_asr")
+            await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
+                type="voice_asr", content=text,
+                timestamp=time.time(), msg_id=msgid))
             return
         self._send(open_kfid, external_userid,
                    "这种消息类型我暂时还处理不了，用文字告诉我吧～")
+
+    def _mirror_life_tags(self, external_userid: str, text: str) -> None:
+        """口语里的情绪/场景 → shadow emotion/lifestyle（去重由仓储处理）。"""
+        from shared.schemas.shadow_extract import (
+            EmotionTag, LifestyleTag, ShadowExtraction,
+        )
+        from shared.utils.life_context import infer_life_tags
+        from persistence.repositories import ShadowRepository
+
+        tags = infer_life_tags(text or "")
+        if not tags:
+            return
+        ext = ShadowExtraction(
+            emotion=[
+                EmotionTag(label=t.label, confidence=t.confidence)
+                for t in tags if t.kind == "emotion"
+            ],
+            lifestyle=[
+                LifestyleTag(label=t.label, confidence=t.confidence)
+                for t in tags if t.kind == "lifestyle"
+            ],
+        )
+        if ext.is_empty():
+            return
+        session = get_session()
+        try:
+            ShadowRepository(session).apply_extraction(
+                external_userid,
+                staff_userid="",
+                source_msg_id=f"kf-life-{abs(hash(text)) % (10**10)}",
+                extraction=ext.model_dump(),
+            )
+        finally:
+            session.close()
 
     def _want_product_ingest(self, open_kfid: str, external_userid: str) -> bool:
         key = (open_kfid, external_userid)
@@ -587,6 +670,15 @@ class KfPipeline:
                     logger.info("画像入口 -> %s (completeness=%.2f)",
                                 external_userid[:8], profile.profile_completeness)
                     return True
+                # 健康本入口（自用回看）
+                if hit(sm.ME_BOOK_ASK_PATTERNS):
+                    prompt = sm.ME_BOOK_LINK_PROMPT.format(
+                        url=me_url(external_userid))
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               prompt, gate_action="me_book_link")
+                    self._send(open_kfid, external_userid, prompt)
+                    return True
                 return False  # 已授权，走正常链路
 
             # S8 授权门
@@ -599,10 +691,11 @@ class KfPipeline:
                 self._send(open_kfid, external_userid, sm.CONSENT_CONFIRMED)
                 logger.info("客户已授权 -> %s (version=%s)",
                             external_userid[:8], sm.CONSENT_VERSION)
-                # 授权成功顺手推画像链接（S9 获客入口）
+                # 授权成功：完善档案 + 健康本（自用入口）
                 self._send(open_kfid, external_userid,
                            sm.PROFILE_LINK_AFTER_CONSENT.format(
-                               url=profile_url(external_userid)))
+                               profile_url=profile_url(external_userid),
+                               me_url=me_url(external_userid)))
                 return True
             if hit(sm.NOTICE_ASK_PATTERNS):
                 self._send(open_kfid, external_userid, sm.CONSENT_NOTICE)
@@ -621,8 +714,14 @@ class KfPipeline:
         first_msgid = next((m.msg_id for m in batch.messages if m.msg_id), "")
         if len(texts) > 1:
             logger.info("防抖合批: %d 条 -> %s", len(texts), batch.external_userid[:8])
-        reply = self._reply(texts, batch.open_kfid, batch.external_userid, first_msgid)
-        self._send(batch.open_kfid, batch.external_userid, reply)
+        try:
+            reply = self._reply(texts, batch.open_kfid, batch.external_userid,
+                                first_msgid)
+        except Exception:
+            logger.exception("合批处理失败 -> %s", batch.external_userid[:8])
+            reply = sm.LLM_TEMP_UNAVAILABLE
+        if reply:
+            self._send(batch.open_kfid, batch.external_userid, reply)
 
     # ---------- 回复生成：档案读取 → 理解层 → 安全闸门 → 落库 ----------
 
@@ -637,9 +736,75 @@ class KfPipeline:
             alerts = AlertRepository(session)
 
             profile = clients.get_or_create(external_userid, open_kfid)
+            key = (open_kfid, external_userid)
+
+            # 情绪 / 生活场景轻量标签 → 影子档案（不挡主链路）
+            try:
+                self._mirror_life_tags(external_userid, text)
+            except Exception:
+                logger.exception("生活标签写入失败 -> %s", external_userid[:8])
+
+            # 模糊意图待确认（先问再记）：yes 落库 / no 跳过 / 无关则取消挂起继续
+            pending_c = self._pending_confirm.pop(key, None)
+            if pending_c is not None:
+                from shared.schemas.understanding import (
+                    DietItem, ExerciseItem, ExtractedData,
+                )
+                decision = confirm_decision(text)
+                # 餐图/运动图：说「分析/下次直接记下」也视为确认记账
+                if (decision is None
+                        and pending_c.get("kind") in ("diet", "exercise")
+                        and (wants_photo_analysis(text)
+                             or wants_photo_auto(text))):
+                    decision = "yes"
+                if decision == "yes":
+                    kind = pending_c.get("kind")
+                    self._maybe_enable_photo_auto(clients, profile, text)
+                    # 点评已在发图时给出；确认后只记账，短回执
+                    if kind == "exercise":
+                        act = pending_c.get("activity") or "运动"
+                        guessed = infer_exercise(user_text_only(texts) or text)
+                        if guessed:
+                            act = guessed[0].activity
+                        ex = ExtractedData(exercise=[ExerciseItem(activity=act)])
+                        records.save_input(
+                            client_id=profile.id,
+                            raw_text=pending_c.get("raw_text") or text,
+                            extracted=ex,
+                            normalized_metrics=[],
+                            confidence=0.8,
+                            msgid=msgid or pending_c.get("msgid") or "",
+                        )
+                        reply = (sm.CONFIRM_LOG_DONE_SHORT
+                                 if pending_c.get("analyzed")
+                                 else sm.CONFIRM_LOG_DONE.format(label=act))
+                    else:
+                        item = pending_c.get("diet_item") or "饮食"
+                        ex = ExtractedData(diet=[DietItem(item=item)])
+                        records.save_input(
+                            client_id=profile.id,
+                            raw_text=pending_c.get("raw_text") or text,
+                            extracted=ex,
+                            normalized_metrics=[],
+                            confidence=0.8,
+                            msgid=msgid or pending_c.get("msgid") or "",
+                        )
+                        reply = (sm.CONFIRM_LOG_DONE_SHORT
+                                 if pending_c.get("analyzed")
+                                 else sm.CONFIRM_LOG_DONE.format(label=item))
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action="confirm_yes")
+                    return reply
+                if decision == "no":
+                    reply = sm.CONFIRM_LOG_SKIP
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action="confirm_no")
+                    return reply
+                # 无关：不默认落库（与重复打卡不同），当前句继续正常理解
+                logger.info("确认挂起取消(接话茬) -> %s", external_userid[:8])
 
             # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库
-            pending = self._pending_overwrite.pop((open_kfid, external_userid), None)
+            pending = self._pending_overwrite.pop(key, None)
             if pending is not None:
                 decision = sm.overwrite_decision(text)
                 if decision == "overwrite":
@@ -705,26 +870,305 @@ class KfPipeline:
                 },
                 session_summary=session_summary,
             )
-            # 图片已 VL 描述成功，但理解层 JSON 偶发坏格式 → 按饮食打卡兜底，避免「没听清」
+            # 图片已 VL 描述成功，但理解层 JSON 偶发坏格式 →
+            # 不再默认「饮食打卡」：先澄清，避免风景/运动照被乱记
             if result.parse_error and any(
                     (t or "").startswith("[图片]") for t in texts):
                 from shared.schemas.understanding import (
                     DietItem, ExtractedData, UnderstandingOutput)
-                desc = text.replace("[图片]", "").strip() or "饮食照片"
-                short = desc if len(desc) <= 40 else desc[:40] + "…"
-                result = type(result)(
-                    output=UnderstandingOutput(
-                        intent=Intent.INPUT,
-                        extracted_data=ExtractedData(
-                            diet=[DietItem(item=short)]),
-                        draft_reply=f"已记下您的饮食照片：{short}",
-                        risk_flags=["NONE"],
-                    ),
-                    parse_error=False,
-                    model=result.model or "image_fallback",
-                    raw=result.raw,
-                )
-                logger.info("图片理解兜底为饮食打卡 -> %s", external_userid[:8])
+                if is_meal_log_caption(texts):
+                    hint = diet_hint_from_texts(texts)
+                    slot = meal_slot_from_texts(texts)
+                    result = type(result)(
+                        output=UnderstandingOutput(
+                            intent=Intent.INPUT,
+                            extracted_data=ExtractedData(
+                                diet=[DietItem(item=hint, meal=slot)]),
+                            draft_reply=self._compose_meal_critique(
+                                hint, profile, health, logged=True),
+                            risk_flags=["NONE"],
+                        ),
+                        parse_error=False,
+                        model=result.model or "meal_caption_fallback",
+                        raw=result.raw,
+                        failure_kind="",
+                    )
+                    logger.info("餐次配图(解析失败兜底) -> %s",
+                                external_userid[:8])
+                else:
+                    auto_on = photo_auto_enabled(profile.shadow_data)
+                    if (auto_on and desc_suggests_exercise(texts)):
+                        from shared.schemas.understanding import ExerciseItem
+                        act = guess_activity_from_texts(texts)
+                        hint = diet_hint_from_texts(texts) or act
+                        result = type(result)(
+                            output=UnderstandingOutput(
+                                intent=Intent.INPUT,
+                                extracted_data=ExtractedData(
+                                    exercise=[ExerciseItem(activity=act)]),
+                                draft_reply=self._compose_photo_critique(
+                                    hint, profile, health, logged=True,
+                                    scene="exercise"),
+                                risk_flags=["NONE"],
+                            ),
+                            parse_error=False,
+                            model=result.model or "exercise_auto",
+                            raw=result.raw,
+                            failure_kind="",
+                        )
+                        logger.info("运动图自动分析(解析失败兜底) -> %s",
+                                    external_userid[:8])
+                    elif (auto_on and desc_suggests_diet(texts)
+                          and not desc_suggests_exercise(texts)):
+                        hint = diet_hint_from_texts(texts)
+                        result = type(result)(
+                            output=UnderstandingOutput(
+                                intent=Intent.INPUT,
+                                extracted_data=ExtractedData(
+                                    diet=[DietItem(item=hint)]),
+                                draft_reply=self._compose_photo_critique(
+                                    hint, profile, health, logged=True,
+                                    scene="meal"),
+                                risk_flags=["NONE"],
+                            ),
+                            parse_error=False,
+                            model=result.model or "diet_auto",
+                            raw=result.raw,
+                            failure_kind="",
+                        )
+                        logger.info("餐图自动分析(解析失败兜底) -> %s",
+                                    external_userid[:8])
+                    else:
+                        if desc_suggests_exercise(texts):
+                            act = guess_activity_from_texts(texts)
+                            hint = diet_hint_from_texts(texts) or act
+                            critique = self._compose_photo_critique(
+                                hint, profile, health, logged=False,
+                                scene="exercise")
+                            ask = (critique.rstrip()
+                                   + sm.PHOTO_EXERCISE_ASK_TAIL.format(
+                                       activity=act))
+                            self._pending_confirm[key] = {
+                                "kind": "exercise", "activity": act,
+                                "raw_text": text, "msgid": msgid,
+                                "analyzed": True,
+                            }
+                        elif desc_suggests_diet(texts):
+                            hint = diet_hint_from_texts(texts)
+                            critique = self._compose_photo_critique(
+                                hint, profile, health, logged=False,
+                                scene="meal")
+                            ask = critique.rstrip() + sm.PHOTO_DIET_ASK_TAIL
+                            self._pending_confirm[key] = {
+                                "kind": "diet",
+                                "diet_item": hint,
+                                "raw_text": text, "msgid": msgid,
+                                "analyzed": True,
+                            }
+                        else:
+                            ask = "照片收到了。若要记账，请用文字说下是饮食还是运动哦～"
+                        result = type(result)(
+                            output=UnderstandingOutput(
+                                intent=Intent.CHAT,
+                                extracted_data=ExtractedData(),
+                                draft_reply=ask,
+                                risk_flags=["NONE"],
+                            ),
+                            parse_error=False,
+                            model=result.model or "image_fallback",
+                            raw=result.raw,
+                            failure_kind="",
+                        )
+                        logger.info("图片理解失败改先分析再问 -> %s",
+                                    external_userid[:8])
+                        msglog.log(open_kfid, external_userid, "out", ask,
+                                   gate_action="photo_clarify")
+                        return ask
+            # 上游不可用：与 Schema 损坏澄清区分，直接短提示（不落健康数据）
+            if result.parse_error and getattr(result, "failure_kind", "") in (
+                    "no_key", "upstream"):
+                reply = sm.LLM_TEMP_UNAVAILABLE
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="llm_unavailable")
+                logger.warning("理解层不可用 -> %s kind=%s",
+                               external_userid[:8], result.failure_kind)
+                return reply
+
+            # 照片观感 / 纯图疑似运动：不落运动库，固定话术
+            if result.output is not None and is_photo_opinion_ask(texts):
+                result.output.extracted_data.exercise = []
+                result.output.extracted_data.diet = []
+                result.output.extracted_data.metrics = []
+                result.output.intent = Intent.CHAT
+                result.output.qa_subtype = None
+                result.output.draft_reply = sm.PHOTO_OPINION_REPLY
+                result.output.clarification_needed = False
+                logger.info("照片观感不记账 -> %s", external_userid[:8])
+                msglog.log(open_kfid, external_userid, "out",
+                           sm.PHOTO_OPINION_REPLY, gate_action="photo_opinion")
+                return sm.PHOTO_OPINION_REPLY
+
+            # 配图 +「我今天的早餐」等：明确饮食打卡 + 档案向 211 点评
+            if (result.output is not None
+                    and image_lines(texts)
+                    and is_meal_log_caption(texts)):
+                from shared.schemas.understanding import DietItem, ExtractedData
+                hint = diet_hint_from_texts(texts)
+                slot = meal_slot_from_texts(texts)
+                label = meal_label_cn(slot)
+                draft = self._compose_meal_critique(
+                    hint, profile, health, logged=True)
+                result.output = result.output.model_copy(update={
+                    "intent": Intent.INPUT,
+                    "qa_subtype": None,
+                    "extracted_data": ExtractedData(
+                        diet=[DietItem(item=hint, meal=slot)]),
+                    "clarification_needed": False,
+                    "clarification_question": None,
+                    "draft_reply": draft,
+                    "risk_flags": ["NONE"],
+                })
+                logger.info("餐次配图强制饮食打卡 -> %s %s",
+                            external_userid[:8], label)
+
+            if (result.output is not None
+                    and is_image_only_batch(texts)
+                    and not wants_explicit_log(texts)
+                    and (result.output.extracted_data.exercise
+                         or desc_suggests_exercise(texts))):
+                act = guess_activity_from_texts(texts)
+                hint = diet_hint_from_texts(texts) or act
+                if photo_auto_enabled(profile.shadow_data):
+                    from shared.schemas.understanding import (
+                        ExerciseItem, ExtractedData,
+                    )
+                    result.output.intent = Intent.INPUT
+                    result.output.qa_subtype = None
+                    result.output.extracted_data = ExtractedData(
+                        exercise=[ExerciseItem(activity=act)])
+                    result.output.clarification_needed = False
+                    result.output.clarification_question = None
+                    result.output.draft_reply = self._compose_photo_critique(
+                        hint, profile, health, logged=True, scene="exercise")
+                    result.output.risk_flags = ["NONE"]
+                    logger.info("运动图自动分析记账 -> %s %s",
+                                external_userid[:8], act)
+                else:
+                    # 默认：先点评，再问是否记账（发图即期望分析）
+                    critique = self._compose_photo_critique(
+                        hint, profile, health, logged=False, scene="exercise")
+                    ask_tail = sm.PHOTO_EXERCISE_ASK_TAIL.format(activity=act)
+                    reply = critique.rstrip() + ask_tail
+                    result.output.extracted_data.exercise = []
+                    result.output.intent = Intent.CHAT
+                    result.output.qa_subtype = None
+                    result.output.draft_reply = reply
+                    self._pending_confirm[key] = {
+                        "kind": "exercise",
+                        "activity": act,
+                        "raw_text": text,
+                        "msgid": msgid,
+                        "analyzed": True,
+                    }
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action="photo_ex_analyze_ask")
+                    logger.info("运动图先分析再问记 -> %s %s",
+                                external_userid[:8], act)
+                    return reply
+            if (result.output is not None
+                    and is_image_only_batch(texts)
+                    and not wants_explicit_log(texts)
+                    and (result.output.extracted_data.diet
+                         or desc_suggests_diet(texts))
+                    and not desc_suggests_exercise(texts)):
+                hint = diet_hint_from_texts(texts)
+                if photo_auto_enabled(profile.shadow_data):
+                    from shared.schemas.understanding import DietItem, ExtractedData
+                    result.output.intent = Intent.INPUT
+                    result.output.qa_subtype = None
+                    result.output.extracted_data = ExtractedData(
+                        diet=[DietItem(item=hint)])
+                    result.output.clarification_needed = False
+                    result.output.clarification_question = None
+                    result.output.draft_reply = self._compose_photo_critique(
+                        hint, profile, health, logged=True, scene="meal")
+                    result.output.risk_flags = ["NONE"]
+                    logger.info("餐图自动分析记账 -> %s", external_userid[:8])
+                else:
+                    critique = self._compose_photo_critique(
+                        hint, profile, health, logged=False, scene="meal")
+                    reply = critique.rstrip() + sm.PHOTO_DIET_ASK_TAIL
+                    result.output.extracted_data.diet = []
+                    result.output.intent = Intent.CHAT
+                    result.output.qa_subtype = None
+                    result.output.draft_reply = reply
+                    self._pending_confirm[key] = {
+                        "kind": "diet",
+                        "diet_item": hint,
+                        "raw_text": text,
+                        "msgid": msgid,
+                        "analyzed": True,
+                    }
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action="photo_diet_analyze_ask")
+                    logger.info("餐图先分析再问记 -> %s", external_userid[:8])
+                    return reply
+
+            # 餐食/运动记账：短回执升级为档案向点评；并记下自动分析偏好
+            u_only = user_text_only(texts) or text
+            self._maybe_enable_photo_auto(clients, profile, u_only)
+            if (result.output is not None
+                    and image_lines(texts)
+                    and desc_suggests_diet(texts)
+                    and result.output.extracted_data.diet
+                    and (wants_photo_analysis(u_only)
+                         or len((result.output.draft_reply or "").strip()) < 80)):
+                hint = diet_hint_from_texts(texts)
+                item0 = result.output.extracted_data.diet[0]
+                hint = (getattr(item0, "item", None) or hint)
+                result.output.intent = Intent.INPUT
+                result.output.qa_subtype = None
+                result.output.clarification_needed = False
+                result.output.draft_reply = self._compose_photo_critique(
+                    hint, profile, health, logged=True, scene="meal")
+                logger.info("餐图点评增强 -> %s", external_userid[:8])
+            if (result.output is not None
+                    and image_lines(texts)
+                    and desc_suggests_exercise(texts)
+                    and result.output.extracted_data.exercise
+                    and (wants_photo_analysis(u_only)
+                         or len((result.output.draft_reply or "").strip()) < 80)):
+                hint = diet_hint_from_texts(texts) or guess_activity_from_texts(
+                    texts)
+                result.output.intent = Intent.INPUT
+                result.output.qa_subtype = None
+                result.output.clarification_needed = False
+                result.output.draft_reply = self._compose_photo_critique(
+                    hint, profile, health, logged=True, scene="exercise")
+                logger.info("运动图点评增强 -> %s", external_userid[:8])
+
+            # 无新图但客户追问分析：用近期饮食再点评（不重复落库）
+            if (result.output is not None
+                    and not image_lines(texts)
+                    and wants_photo_analysis(u_only)
+                    and not result.output.extracted_data.diet
+                    and not result.output.extracted_data.exercise):
+                recent_meals = list(health.get("recent_diet") or [])
+                meal_hint = str(recent_meals[0])[:160] if recent_meals else ""
+                if not meal_hint:
+                    for line in (health.get("recent_timeline") or [])[:8]:
+                        if "饮食" in str(line):
+                            meal_hint = str(line)
+                            break
+                if meal_hint:
+                    from shared.schemas.understanding import QaSubtype
+                    result.output.intent = Intent.QA
+                    result.output.qa_subtype = QaSubtype.LIFESTYLE
+                    result.output.draft_reply = self._compose_photo_critique(
+                        meal_hint, profile, health, logged=False, scene="meal")
+                    result.output.clarification_needed = False
+                    logger.info("追问餐点评(用近餐) -> %s", external_userid[:8])
+
             # 依从兜底：模型没抽到时，用规则从原文补 yes/no
             if (result.output is not None
                     and result.output.extracted_data.adherence is None):
@@ -733,6 +1177,27 @@ class KfPipeline:
                     result.output.extracted_data.adherence = guessed
                     if result.output.intent == Intent.CHAT:
                         result.output.intent = Intent.INPUT
+            # 运动兜底：只看客户原文，不看 [图片] VL 描述（避免图里「骑车」误记）
+            if result.output is not None:
+                ex_data = result.output.extracted_data
+                if not ex_data.exercise:
+                    guessed_ex = infer_exercise(user_text_only(texts))
+                    if guessed_ex:
+                        ex_data.exercise = guessed_ex
+                        if result.output.intent in (Intent.CHAT, Intent.QA):
+                            result.output.intent = Intent.INPUT
+                            result.output.qa_subtype = None
+                        result.output.clarification_needed = False
+                        result.output.clarification_question = None
+                        if not (result.output.draft_reply or "").strip():
+                            bits = [guessed_ex[0].activity]
+                            if guessed_ex[0].distance_text:
+                                bits.append(guessed_ex[0].distance_text)
+                            elif guessed_ex[0].duration_text:
+                                bits.append(guessed_ex[0].duration_text)
+                            result.output.draft_reply = f"已记下{' '.join(bits)}～"
+                        logger.info("运动规则兜底 -> %s %s",
+                                    external_userid[:8], guessed_ex[0].activity)
             # 方案依从只在有启用方案时记录；无方案 → 不落库 + 引导建计划
             no_plan_adh_only = False
             if (result.output is not None
@@ -740,7 +1205,7 @@ class KfPipeline:
                     and _pl is None):
                 ex0 = result.output.extracted_data
                 only_adh = (not ex0.metrics and not ex0.diet
-                            and not ex0.symptoms)
+                            and not ex0.symptoms and not ex0.exercise)
                 result.output.extracted_data.adherence = None
                 if only_adh:
                     no_plan_adh_only = True
@@ -775,7 +1240,7 @@ class KfPipeline:
                 and not records.already_saved(msgid)
             ):
                 ex = result.output.extracted_data
-                if ex.metrics or ex.diet or ex.symptoms or ex.adherence is not None:
+                if ex.metrics or ex.diet or ex.symptoms or ex.exercise or ex.adherence is not None:
                     # 当日同指标重复打卡拦截（危急值除外：立即落库不等确认）。
                     # 血糖/血压/心率一天多次正常，仅同测量语境（空腹/餐后）才算重复
                     dup = None
@@ -811,8 +1276,10 @@ class KfPipeline:
                         normalized_metrics=gate_result.normalized_metrics,
                         confidence=gate_result.confidence, msgid=msgid,
                     )
-                    logger.info("打卡已落库 client=%s metrics=%d diet=%d",
-                                external_userid[:8], len(ex.metrics), len(ex.diet))
+                    logger.info(
+                        "打卡已落库 client=%s metrics=%d diet=%d exercise=%d",
+                        external_userid[:8], len(ex.metrics), len(ex.diet),
+                        len(ex.exercise))
 
             # 告警落库（危急值 / 转人工，工作台队列数据源）
             if gate_result.alerts:
@@ -831,7 +1298,7 @@ class KfPipeline:
                 final_reply = self.generator.generate(
                     user_text=text, gate_result=gate_result,
                     understanding_output=result.output, client=client,
-                    knowledge_search=_kb_search)
+                    knowledge_search=_kb_search, health=health)
 
             # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）
             if (result.output is not None
@@ -860,7 +1327,9 @@ class KfPipeline:
                 intent=intent_val,
                 alerts=list(gate_result.alerts or []),
                 reply=final_reply or "",
-                qa_subtype=qa_sub)
+                qa_subtype=qa_sub,
+                service_mode=getattr(profile, "service_mode", None) or "self",
+            )
             if decision.save_draft and (decision.draft_text or "").strip():
                 AdviceDraftRepository(session).save(
                     client_id=profile.id,
@@ -873,12 +1342,82 @@ class KfPipeline:
                             external_userid[:8], intent_val or "hold",
                             qa_sub, decision.mode)
             out_text = decision.client_reply
+            # 档案不完备：把「假链接」话术换成真实 H5 签名链接
+            if "PROFILE_INCOMPLETE" in (gate_result.alerts or []):
+                url = profile_url(external_userid)
+                out_text = gate_templates.profile_incomplete_reply(
+                    # 闸门回复已含科普正文+引导句；剥掉引导句，只留科普再拼带链接版
+                    gate_templates.strip_profile_incomplete_tip(out_text),
+                    url=url,
+                )
             msglog.log(open_kfid, external_userid, "out", out_text,
                        gate_action=gate_result.action.value,
                        confidence=gate_result.confidence, model=result.model or None)
             return out_text
         finally:
             session.close()
+
+    # ---------- 健康相关图片点评（餐食/运动共用，不靠逐图定规则）----------
+
+    def _compose_meal_critique(
+        self,
+        meal_desc: str,
+        profile,
+        health: dict | None = None,
+        *,
+        logged: bool = True,
+    ) -> str:
+        """兼容旧调用 → meal scene。"""
+        return self._compose_photo_critique(
+            meal_desc, profile, health, logged=logged, scene="meal")
+
+    def _compose_photo_critique(
+        self,
+        image_desc: str,
+        profile,
+        health: dict | None = None,
+        *,
+        logged: bool = True,
+        scene: str = "meal",
+    ) -> str:
+        """LLM 点评优先；失败则薄规则兜底。scene: meal|exercise|other。"""
+        tags = list(getattr(profile, "tags", None) or [])
+        meds = list(getattr(profile, "meds", None) or [])
+        health = health or {}
+        try:
+            text = self.understander.critique_photo(
+                image_desc, tags=tags, meds=meds, health=health,
+                logged=logged, scene=scene)
+            if text:
+                hit = SafetyGate._check_output_redlines(text)
+                if hit is None:
+                    return text
+                logger.info("图片点评触红线，改规则兜底 scene=%s", scene)
+        except Exception:
+            logger.exception("图片点评调用异常 scene=%s", scene)
+        focus = profile_focus_lines(tags=tags, meds=meds, health=health)
+        return rule_fallback_critique(
+            image_desc, focus=focus, logged=logged, scene=scene)
+
+    def _maybe_enable_diet_auto(self, clients: ClientRepository,
+                                profile, user_text: str) -> bool:
+        return self._maybe_enable_photo_auto(clients, profile, user_text)
+
+    def _maybe_enable_photo_auto(self, clients: ClientRepository,
+                                 profile, user_text: str) -> bool:
+        if not wants_photo_auto(user_text or ""):
+            return False
+        ok = clients.patch_shadow_prefs(
+            profile.id, photo_auto_critique=True, diet_photo_auto=True)
+        if ok:
+            data = dict(profile.shadow_data or {})
+            prefs = dict(data.get("prefs") or {})
+            prefs["photo_auto_critique"] = True
+            prefs["diet_photo_auto"] = True
+            data["prefs"] = prefs
+            profile.shadow_data = data
+            logger.info("已开启图片自动分析记账 -> client=%s", profile.id)
+        return ok
 
     # ---------- 发送 ----------
 

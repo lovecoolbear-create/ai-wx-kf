@@ -89,7 +89,8 @@ def test_consent_activates_and_audited(env):
     pipe, kf = env
     say(pipe, "我同意。")
     assert sm.CONSENT_CONFIRMED in kf.sent
-    assert "/h5/profile?u=" in kf.sent[-1]  # 授权后顺手推画像链接（S9 入口）
+    assert "/h5/profile?u=" in kf.sent[-1]
+    assert "/h5/me?u=" in kf.sent[-1]  # 授权后推健康本
     s = db.get_session()
     try:
         p = s.scalar(select(ClientProfile).where(ClientProfile.external_userid == USER))
@@ -116,9 +117,12 @@ def test_consented_flow_passes_gate(env):
     kf.sent.clear()
     # 已授权消息进防抖合批（5s 定时器，测试不等待），直接调 _reply 验证链路
     reply = pipe._reply(["今天有点累"], KF, USER)
-    assert reply != sm.CONSENT_REQUIRED  # LLM 不可用 → Schema 损坏兜底澄清，走正常链路
+    assert reply != sm.CONSENT_REQUIRED
+    # Key 空 → failure_kind=no_key → 临时不可用话术（与 Schema 澄清区分）
+    assert reply == sm.LLM_TEMP_UNAVAILABLE
     logs = [l for l in rows(MessageLog) if l.gate_action != "consent"]
-    assert any(l.direction == "out" and l.gate_action for l in logs)  # 授权后走闸门链路并留痕
+    assert any(l.direction == "out" and l.gate_action == "llm_unavailable"
+               for l in logs)
 
 
 # ---------- S16 身份披露 ----------

@@ -41,7 +41,9 @@ class Meal(str, Enum):
 # 指标注册表首期白名单（完整注册表运行时从 record_type_config 加载，此处为代码兜底）
 KNOWN_METRIC_TYPES = {
     "weight",
-    "blood_pressure",
+    "blood_pressure",          # 旧单值/成对遗留；闸门会扩成 sys/dia
+    "blood_pressure_sys",      # 收缩压（危急判定主字段）
+    "blood_pressure_dia",      # 舒张压
     "blood_glucose",
     "heart_rate",
     "blood_lipid_tc",
@@ -98,6 +100,15 @@ class DietItem(BaseModel):
     meal: Optional[Meal] = None
 
 
+class ExerciseItem(BaseModel):
+    """单条运动记录（轻量）：类型 + 时长/距离原文，不做卡路里估算"""
+
+    activity: str  # 骑车/跑步/游泳/走路/徒步/瑜伽/力量训练/球类/跳绳/运动…
+    duration_text: Optional[str] = None  # 原文时长，如「40分钟」「1小时」
+    distance_text: Optional[str] = None  # 原文距离，如「八十多公里」「5km」
+    feeling: Optional[str] = None  # 可选主观感受
+
+
 class AdherenceStatus(str, Enum):
     YES = "yes"
     NO = "no"
@@ -107,6 +118,7 @@ class AdherenceStatus(str, Enum):
 class ExtractedData(BaseModel):
     metrics: list[Metric] = Field(default_factory=list)
     diet: list[DietItem] = Field(default_factory=list)
+    exercise: list[ExerciseItem] = Field(default_factory=list)
     symptoms: list[str] = Field(default_factory=list)
     # 是否按时按方案吃了补充剂：yes / no / unknown；未提及则为 null
     adherence: Optional[AdherenceStatus] = None
@@ -151,6 +163,7 @@ DEFAULT_WEIGHTS = {"schema": 0.5, "normalization": 0.3, "plausibility": 0.2}
 PLAUSIBLE_RANGES: dict[str, tuple[float, float]] = {
     "weight": (20.0, 300.0),            # kg
     "blood_glucose": (1.0, 33.3),       # mmol/L
+    "blood_pressure": (30.0, 260.0),    # 遗留单值（扩字段前）
     "blood_pressure_sys": (60.0, 260.0),  # mmHg
     "blood_pressure_dia": (30.0, 160.0),  # mmHg
     "heart_rate": (30.0, 220.0),        # 次/分

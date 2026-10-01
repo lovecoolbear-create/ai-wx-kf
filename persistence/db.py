@@ -83,6 +83,11 @@ def _sqlite_automigrate(engine) -> None:
             ("tags_confirmed", "BOOLEAN DEFAULT 0"),
             ("accept_outreach", "BOOLEAN DEFAULT 1"),
             ("is_advisor", "BOOLEAN DEFAULT 0"),
+            ("shadow_data", "JSON DEFAULT '{}'"),
+            ("profile_summary", "JSON DEFAULT '{}'"),
+            ("service_mode", "VARCHAR(32) DEFAULT 'self'"),
+            ("bound_advisor_userid", "VARCHAR(64)"),
+            ("advisor_bound_at", "DATETIME"),
         ],
         "alert_log": [
             ("times", "INTEGER DEFAULT 1"),
@@ -94,6 +99,7 @@ def _sqlite_automigrate(engine) -> None:
             ("ai_comment_status", "VARCHAR(16)"),
             ("adherence", "VARCHAR(12)"),
             ("source", "VARCHAR(12) DEFAULT 'auto'"),
+            ("exercise", "JSON DEFAULT '[]'"),
         ],
         "knowledge_item": [
             ("category", "VARCHAR(24) DEFAULT 'general'"),

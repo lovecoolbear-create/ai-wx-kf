@@ -48,3 +48,16 @@ def growth_url(uid: str, range_key: str = "plan") -> str:
     base = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
     return (f"{base}/h5/growth?u={uid}&sig={sign_uid(uid)}"
             f"&range={quote(range_key or 'plan')}")
+
+
+def me_url(uid: str) -> str:
+    """个人健康本（只读一屏，ADR-005 自用）。"""
+    base = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+    return f"{base}/h5/me?u={uid}&sig={sign_uid(uid)}"
+
+
+def bind_url(uid: str, advisor_userid: str) -> str:
+    """挂顾问确认页：用户本人签名链接 + 顾问 ID。"""
+    base = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+    return (f"{base}/h5/bind?u={uid}&sig={sign_uid(uid)}"
+            f"&advisor={quote(advisor_userid or '')}")

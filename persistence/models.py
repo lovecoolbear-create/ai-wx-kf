@@ -47,6 +47,16 @@ class ClientProfile(Base):
     accept_outreach: Mapped[bool] = mapped_column(Boolean, default=True)
     # 顾问账号：可在微信客服发产品照 → 待确认入库产品库（普通客户不走此链路）
     is_advisor: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 主路径影子档案：{"vitals":[], "meals":[], "exercise":[], "safety":[]}（safety 仅已确认项）
+    shadow_data: Mapped[dict] = mapped_column(JSON, default=dict)
+    # ADR-004 滚动摘要：{"version", "window_days", "updated_at", "text", "stats"}
+    profile_summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    # ADR-005：self | advisor_bound
+    service_mode: Mapped[str] = mapped_column(String(32), default="self")
+    bound_advisor_userid: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True)
+    advisor_bound_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
@@ -76,6 +86,7 @@ class HealthRecord(Base):
     raw_text: Mapped[str] = mapped_column(Text)
     metrics: Mapped[list] = mapped_column(JSON, default=list)   # 归一化后 [{type,value,unit,raw_value,raw_unit,context,measured_at}]
     diet: Mapped[list] = mapped_column(JSON, default=list)      # [{item,amount_text,meal}]
+    exercise: Mapped[list] = mapped_column(JSON, default=list)  # [{activity,duration_text,distance_text,feeling}]
     symptoms: Mapped[list] = mapped_column(JSON, default=list)
     # 方案依从：yes=按时吃了 / no=没吃或漏吃 / unknown=提到了但说不清；无则 null
     adherence: Mapped[str | None] = mapped_column(String(12), nullable=True, index=True)
@@ -329,6 +340,50 @@ class KnowledgePushLog(Base):
     knowledge_id: Mapped[int] = mapped_column(ForeignKey("knowledge_item.id"), index=True)
     product_name: Mapped[str] = mapped_column(String(64), default="")
     sent_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class ProfilePending(Base):
+    """主路径安全字段待确认：影子提取的用药/过敏/慢病等，顾问批准后才写入 shadow_data.safety"""
+
+    __tablename__ = "profile_pending"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    staff_userid: Mapped[str] = mapped_column(String(64), default="")
+    field_category: Mapped[str] = mapped_column(String(24), default="safety", index=True)
+    extracted_data: Mapped[dict] = mapped_column(JSON, default=dict)
+    source_msg_id: Mapped[str] = mapped_column(String(64), default="")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
+    # pending / approved / rejected
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ArchiveEventLog(Base):
+    """会话存档回调事件日志（验签解密后原文；真拉消息 SDK 后续接）"""
+
+    __tablename__ = "archive_event_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    plain_xml: Mapped[str] = mapped_column(Text, default="")
+    note: Mapped[str] = mapped_column(String(120), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class ArchiveMessage(Base):
+    """存档/演示摄入的会话消息（开发 ingest 与未来 SDK 拉取共用）"""
+
+    __tablename__ = "archive_message"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    msg_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    staff_userid: Mapped[str] = mapped_column(String(64), default="", index=True)
+    msg_type: Mapped[str] = mapped_column(String(16), default="text")
+    content: Mapped[str] = mapped_column(Text, default="")
+    extracted: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
 
 
 class QualityReview(Base):

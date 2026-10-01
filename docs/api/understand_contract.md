@@ -109,7 +109,7 @@
 | `NONE` | 无风险 | 正常流转 |
 | `CRITICAL_HYPOGLYCEMIA` | 血糖 < 3.9（阈值代码判定，不依赖模型标记） | 硬话术 + 告警弹窗 |
 | `CRITICAL_HYPERGLYCEMIA` | 血糖 > 16.7 | 同上 |
-| `CRITICAL_HYPERTENSION` | 收缩压 > 180 | 同上 |
+| `CRITICAL_HYPERTENSION` | 收缩压 > 180 或舒张压 > 120（须 `blood_pressure_sys`/`dia`；遗留成对/`blood_pressure` 由闸门扩展后再判） | 同上 |
 | `REDLINE_DIAGNOSIS` | 求/给疾病诊断 | 句式替换 |
 | `REDLINE_DRUG_ADVICE` | 求/给用药调整 | 句式替换 |
 | `REDLINE_EMERGENCY` | 求/给急救处置 | 句式替换 + 告警 |
@@ -146,7 +146,7 @@ confidence = w1 × schema_completeness     # 必填字段覆盖率（0~1）
 | 项 | 值 |
 |---|---|
 | 轻理解（纯文本打卡/短咨询） | qwen-plus，temperature=0.1，response_format=json_object |
-| 复杂/多模态（图片、体检单、长批次） | qwen-vl-max，temperature=0.1 |
+| 复杂/多模态（图片、体检单、长批次） | qwen3-vl-plus（失败降 qwen3.7-plus），temperature=0.1 |
 | 备用 | qwen-max（Plus 不可用时整体降级接管文本链路） |
 | 超时 | 8s，超时按 Schema 损坏处理（澄清兜底） |
 

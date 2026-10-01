@@ -21,7 +21,14 @@ from shared.config.settings import (
     KB_CONTROLLED_CATEGORIES,
     RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT,
 )
+from shared.constants import service_messages as sm
 from shared.schemas.understanding import UnderstandingOutput
+from shared.utils.checkin_warmth import enrich_checkin_reply
+
+# 简短寒暄（可回一句引导，不展开闲聊）
+_GREETING_PATTERNS = [
+    r"^\s*(你好|您好|嗨|hi|hello|在吗|在不在|早上好|晚上好|午安)[啊呀吗？?~～！!。.\s]*$",
+]
 
 # 阈值拒答：识别「求数值阈值」类问题（不含「确诊/得了」等求诊断措辞，那由 B 闸门拦）
 THRESHOLD_PATTERNS = [
@@ -74,6 +81,7 @@ class ReplyGenerator:
         understanding_output: UnderstandingOutput | None,
         client=None,
         knowledge_search=None,
+        health: dict | None = None,
     ) -> str:
         action = gate_result.action
         # 危急 / 澄清 / 转人工：已由闸门定调，生成层不改动
@@ -81,6 +89,23 @@ class ReplyGenerator:
             return gate_result.reply
 
         intent = understanding_output.intent.value if understanding_output else None
+
+        # 闲聊 / 跑题：固定短挡，不陪聊游戏八卦（省调用也守定位）
+        if intent == "chat" and action == GateAction.ALLOW:
+            if any(re.search(p, user_text or "", re.I) for p in _GREETING_PATTERNS):
+                return sm.CHAT_GREETING_REPLY
+            return sm.CHAT_OFFTOPIC_REPLY
+
+        # 打卡回执：基于档案事实补一句情绪价值（不另调 LLM）
+        if intent == "input" and action == GateAction.ALLOW:
+            ex = understanding_output.extracted_data if understanding_output else None
+            return enrich_checkin_reply(
+                base=gate_result.reply or "",
+                user_text=user_text,
+                metrics=list(ex.metrics) if ex else [],
+                exercise=list(ex.exercise) if ex else [],
+                health=health,
+            )
 
         # 仅在「qa 且闸门放行(ALLOW)」时做咨询类增强，避免覆盖红线/告警话术
         if intent == "qa" and action == GateAction.ALLOW:

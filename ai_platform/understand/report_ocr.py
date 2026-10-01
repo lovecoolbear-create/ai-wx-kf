@@ -1,4 +1,4 @@
-"""S17 体检报告结构化提取：qwen-vl-max → ReportExtraction
+"""S17 体检报告结构化提取：qwen3-vl-plus → ReportExtraction
 
 职责边界：AI 只做「读和预填」。提取结果存 profile_draft 草稿，
 客户必须在 H5 逐项确认后才落档案——本模块不碰档案。
@@ -15,10 +15,11 @@ from typing import Optional
 import httpx
 from pydantic import BaseModel, Field
 
+from ai_platform.understand.vl_models import VL_EXTRA_BODY, vl_model_chain
+
 logger = logging.getLogger("report_ocr")
 
 DASHSCOPE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-VL_MODEL = "qwen-vl-max"
 PROMPT_PATH = Path(__file__).resolve().parent / "prompt_report_v1.1.md"
 
 
@@ -61,32 +62,37 @@ class ReportExtractor:
             return None
         import base64
         b64 = base64.b64encode(image_bytes).decode()
-        try:
-            resp = self.client.post(
-                DASHSCOPE_URL,
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json={
-                    "model": VL_MODEL,
-                    "messages": [
-                        {"role": "system",
-                         "content": PROMPT_PATH.read_text(encoding="utf-8")},
-                        {"role": "user", "content": [
-                            {"type": "image_url",
-                             "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                            {"type": "text",
-                             "text": "请按系统要求提取这张图片的信息，只输出 JSON。"},
-                        ]},
-                    ],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.1,
-                },
-            )
-            resp.raise_for_status()
-            raw = resp.json()["choices"][0]["message"]["content"]
-        except Exception as e:
-            logger.warning("体检报告提取调用失败: %s", e)
-            return None
-        return self._parse(raw)
+        last_err: Exception | None = None
+        for model in vl_model_chain():
+            try:
+                resp = self.client.post(
+                    DASHSCOPE_URL,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system",
+                             "content": PROMPT_PATH.read_text(encoding="utf-8")},
+                            {"role": "user", "content": [
+                                {"type": "image_url",
+                                 "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                                {"type": "text",
+                                 "text": "请按系统要求提取这张图片的信息，只输出 JSON。"},
+                            ]},
+                        ],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.1,
+                        "extra_body": VL_EXTRA_BODY,
+                    },
+                )
+                resp.raise_for_status()
+                raw = resp.json()["choices"][0]["message"]["content"]
+                return self._parse(raw)
+            except Exception as e:
+                last_err = e
+                logger.warning("体检报告提取调用失败 model=%s: %s", model, e)
+        logger.warning("体检报告提取全部失败: %s", last_err)
+        return None
 
     @staticmethod
     def _parse(raw: str) -> Optional[ReportExtraction]:

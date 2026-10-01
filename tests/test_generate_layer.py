@@ -37,8 +37,55 @@ def test_passthrough_alert_clarify_transfer():
 def test_input_passthrough():
     g = ReplyGenerator()
     gr = _gres("allow", "已记录")
-    assert g.generate(user_text="早上体重65", gate_result=gr,
-                      understanding_output=_out("input")) == "已记录"
+    # 无档案事实时：若无庆祝词，可保持短回执（或仅轻量鼓励）
+    out = g.generate(user_text="早上体重65", gate_result=gr,
+                     understanding_output=_out("input"),
+                     health={"metrics": {}, "checkin_days_7": 0})
+    assert out.startswith("已记录")
+
+
+def test_chat_offtopic_redirect():
+    from shared.constants import service_messages as sm
+    g = ReplyGenerator()
+    gr = _gres("allow", "英雄联盟节奏快很好玩…")
+    res = g.generate(
+        user_text="英雄联盟和DOTA哪个好玩",
+        gate_result=gr,
+        understanding_output=_out("chat"),
+    )
+    assert res == sm.CHAT_OFFTOPIC_REPLY
+    assert "英雄联盟" not in res or "不展开" in res
+
+
+def test_chat_greeting_redirect():
+    from shared.constants import service_messages as sm
+    g = ReplyGenerator()
+    gr = _gres("allow", "嗨～今天想聊什么")
+    res = g.generate(
+        user_text="你好",
+        gate_result=gr,
+        understanding_output=_out("chat"),
+    )
+    assert res == sm.CHAT_GREETING_REPLY
+
+
+def test_input_warmth_from_health():
+    from shared.schemas.understanding import ExtractedData, Metric
+    g = ReplyGenerator()
+    gr = _gres("allow", "已记下体重 65kg。")
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(metrics=[
+            Metric(type="weight", value=65, unit="kg")]),
+        draft_reply="已记下体重 65kg。")
+    res = g.generate(
+        user_text="体重65，恭喜我",
+        gate_result=gr,
+        understanding_output=out,
+        health={"metrics": {"weight": {"latest": "68", "count": 2}},
+                "checkin_days_7": 4},
+    )
+    assert "恭喜" in res and "轻了" in res
 
 
 def test_threshold_refusal_overrides():

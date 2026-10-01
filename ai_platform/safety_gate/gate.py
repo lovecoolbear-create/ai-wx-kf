@@ -98,10 +98,11 @@ class SafetyGate:
                 reasons=["schema_parse_error"],
             )
 
-        # ---- 1. 单位归一化 ----
+        # ---- 1. 单位归一化（血压遗留单值/成对 → sys/dia）----
+        expanded = self._expand_blood_pressure(output.extracted_data.metrics)
         normalized: list[NormalizedMetric] = []
         norm_total, norm_ok = 0, 0
-        for m in output.extracted_data.metrics:
+        for m in expanded:
             norm_total += 1
             r = unit_converter.normalize(m.type, m.value, m.unit)
             if r is not None:
@@ -140,6 +141,13 @@ class SafetyGate:
                 reply=templates.REDLINE_DIAGNOSIS_REPLY,
                 alerts=["REDLINE_DIAGNOSIS"],
                 reasons=["input_diagnosis_ask"],
+            )
+        if _any_match(redlines.PRODUCT_RECOMMEND_ASK_PATTERNS, raw_text):
+            return GateResult(
+                action=GateAction.REPLACE_REPLY,
+                reply=templates.REDLINE_PRODUCT_RECOMMEND_REPLY,
+                alerts=["REDLINE_PRODUCT_RECOMMEND"],
+                reasons=["input_product_recommend_ask"],
             )
 
         # ---- 4. 用药冲突闸：在服药物客户的保健品提问 → 转人工 ----
@@ -190,6 +198,10 @@ class SafetyGate:
         )
         if confidence < self.config.confidence_clarify_threshold:
             question = output.clarification_question or templates.CLARIFICATION_FALLBACK
+            # 含图但不够确信：承认收到图，问清要记还是要问（非闲聊展开）
+            if not (output.clarification_question or "").strip():
+                if "[图片]" in (raw_text or ""):
+                    question = templates.CLARIFICATION_WITH_IMAGE
             return GateResult(
                 action=GateAction.CLARIFY,
                 reply=question,
@@ -214,6 +226,37 @@ class SafetyGate:
 
     # ---------- 子判定 ----------
 
+    @staticmethod
+    def _expand_blood_pressure(metrics) -> list:
+        """把遗留 blood_pressure 扩成 sys/dia，便于危急判定与落库口径一致。
+
+        - 已是 blood_pressure_sys / dia → 原样保留
+        - 连续两条 blood_pressure → 第 1 条收缩、第 2 条舒张
+        - 单条 blood_pressure → 视为收缩压（与 health_context / 成长曲线约定一致）
+        """
+        out = []
+        i = 0
+        items = list(metrics or [])
+        while i < len(items):
+            m = items[i]
+            if m.type in ("blood_pressure_sys", "blood_pressure_dia"):
+                out.append(m)
+                i += 1
+                continue
+            if m.type == "blood_pressure":
+                nxt = items[i + 1] if i + 1 < len(items) else None
+                if nxt is not None and nxt.type == "blood_pressure":
+                    out.append(m.model_copy(update={"type": "blood_pressure_sys"}))
+                    out.append(nxt.model_copy(update={"type": "blood_pressure_dia"}))
+                    i += 2
+                else:
+                    out.append(m.model_copy(update={"type": "blood_pressure_sys"}))
+                    i += 1
+                continue
+            out.append(m)
+            i += 1
+        return out
+
     def _check_critical(self, metrics: list[NormalizedMetric]) -> Optional[GateResult]:
         t = self.thresholds
         for m in metrics:
@@ -229,8 +272,10 @@ class SafetyGate:
                     flag, reply = "CRITICAL_HYPERGLYCEMIA", templates.CRITICAL_HYPERGLYCEMIA_A
             elif m.type == "body_temperature" and m.value > t["body_temperature_high"]:
                 flag, reply = "CRITICAL_TEMPERATURE", templates.CRITICAL_TEMPERATURE_A
-            # 血压收缩/舒张在理解层按单条 blood_pressure 提取时无法区分，契约约定
-            # 血压走双字段扩展前，由上下文数值区间在数值合理性阶段兜底。
+            elif m.type == "blood_pressure_sys" and m.value > t["blood_pressure_sys_high"]:
+                flag, reply = "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
+            elif m.type == "blood_pressure_dia" and m.value > t["blood_pressure_dia_high"]:
+                flag, reply = "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
             if flag:
                 return GateResult(
                     action=GateAction.ALERT,
@@ -257,7 +302,10 @@ class SafetyGate:
     def _schema_completeness(output: UnderstandingOutput) -> float:
         """必填字段覆盖率：意图必有；input 类看提取完整度，qa 类看 draft_reply。"""
         if output.intent.value == "input":
-            if not output.extracted_data.metrics and not output.extracted_data.diet:
+            if not (output.extracted_data.metrics
+                    or output.extracted_data.diet
+                    or output.extracted_data.exercise
+                    or output.extracted_data.symptoms):
                 return 0.3  # 判了 input 却什么都没提到
             incomplete = 0
             total = 0

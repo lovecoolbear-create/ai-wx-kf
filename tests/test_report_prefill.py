@@ -186,5 +186,21 @@ def test_h5_prefill_from_draft_and_confirm_flushes(env, monkeypatch):
         assert by_type["blood_glucose"]["value"] == 6.9        # 客户改过的值生效
         assert by_type["uric_acid"]["name"] == "尿酸"          # 原始项目名保留
         assert DraftRepository(s).get_draft(USER) is None
+        # 影子档案：侧边栏 / 健康本可读
+        shadow = p.shadow_data or {}
+        vitals = shadow.get("vitals") or []
+        assert vitals
+        by_shadow = {}
+        for v in vitals:
+            key = v.get("name") or v.get("type")
+            by_shadow[key] = v
+        assert any(v.get("type") == "blood_sugar" and str(v.get("value")) == "6.9"
+                   for v in vitals)
+        assert any(
+            (v.get("name") == "尿酸" or v.get("type") == "other")
+            and str(v.get("value")) in ("480", "480.0")
+            for v in vitals)
+        assert not any(
+            "白" in str(v.get("name") or "") for v in vitals)  # 未勾选不进影子
     finally:
         s.close()

@@ -5,18 +5,22 @@
 - LLM 失败或 JSON/Schema 校验失败 → parse_error=True，调用方走安全闸门
   Schema 损坏兜底（强制澄清，严禁默认放行）
 - 主力 qwen-max，失败降级 qwen-plus（B2 定稿），均走 DashScope OpenAI 兼容端点
+- 可用性：连接/读超时拆分、同模型一次重试、上游故障与 Schema 损坏区分（failure_kind）
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import httpx
 
+from ai_platform.understand.vl_models import PRIMARY_VL, vl_model_chain, VL_EXTRA_BODY
 from shared.schemas.understanding import UnderstandingOutput
 
 logger = logging.getLogger("understand")
@@ -26,6 +30,25 @@ DASHSCOPE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completi
 PRIMARY_MODEL = "qwen-max"
 FALLBACK_MODEL = "qwen-plus"
 
+# 默认可调：连接短、读超时适中；过长会拖垮微信回执体验
+_DEFAULT_CONNECT_S = 5.0
+_DEFAULT_READ_S = 15.0
+_RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+def _clean_critique_text(raw: str) -> str:
+    """去掉模型偶尔包的代码块/引号；保留分段换行。"""
+    t = (raw or "").strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```(?:\w+)?\s*", "", t)
+        t = re.sub(r"\s*```$", "", t)
+    t = t.strip().strip('"').strip("'")
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    # 允许分段，字数略放宽（换行本身占显示空间）
+    if len(t) > 450:
+        t = t[:447] + "…"
+    return t
+
 
 @dataclass
 class UnderstandResult:
@@ -33,14 +56,29 @@ class UnderstandResult:
     parse_error: bool = False   # True = Schema 损坏/调用失败，闸门强制澄清
     model: str = ""
     raw: str = ""               # 审计用原文（截断保存）
+    # "" | "no_key" | "upstream" | "parse" —— 管道可区分「服务暂不可用」与「没听清」
+    failure_kind: str = ""
 
 
 class Understander:
-    def __init__(self, api_key: Optional[str] = None, timeout: float = 30.0,
-                 prompt_path: Path = _PROMPT_PATH):
-        self.api_key = api_key or os.environ.get("DASHSCOPE_API_KEY", "")
+    def __init__(self, api_key: Optional[str] = None,
+                 timeout: float | httpx.Timeout | None = None,
+                 prompt_path: Path = _PROMPT_PATH,
+                 max_retries: int = 1):
+        self.api_key = (api_key if api_key is not None
+                        else os.environ.get("DASHSCOPE_API_KEY", ""))
         self.system_prompt = prompt_path.read_text(encoding="utf-8")
-        self.client = httpx.Client(timeout=timeout)
+        if isinstance(timeout, httpx.Timeout):
+            self._timeout = timeout
+        elif timeout is None:
+            self._timeout = httpx.Timeout(
+                _DEFAULT_READ_S, connect=_DEFAULT_CONNECT_S)
+        else:
+            # 兼容旧调用：单一 float → 读写同值，连接仍封顶
+            self._timeout = httpx.Timeout(
+                float(timeout), connect=min(_DEFAULT_CONNECT_S, float(timeout)))
+        self.max_retries = max(0, int(max_retries))
+        self.client = httpx.Client(timeout=self._timeout)
 
     @property
     def available(self) -> bool:
@@ -51,7 +89,8 @@ class Understander:
         """单次 LLM 调用理解消息批次。任何失败都不抛异常，以 parse_error 上报。"""
         if not self.available:
             logger.error("DASHSCOPE_API_KEY 未配置")
-            return UnderstandResult(output=None, parse_error=True)
+            return UnderstandResult(
+                output=None, parse_error=True, failure_kind="no_key")
 
         user_payload = json.dumps({
             "client_context": client_context,
@@ -59,68 +98,186 @@ class Understander:
             "message_batch": message_batch,
         }, ensure_ascii=False)
 
+        saw_upstream = False
         for model in (PRIMARY_MODEL, FALLBACK_MODEL):
             try:
-                raw = self._call(model, user_payload)
+                raw = self._call_with_retry(model, user_payload)
             except Exception as e:
+                saw_upstream = True
                 logger.warning("LLM 调用失败 model=%s: %s", model, e)
                 continue
             result = self._parse(raw, model)
             if not result.parse_error:
-                return result
+                return self._guard_metrics_against_utterance(message_batch, result)
             logger.warning("模型输出解析失败 model=%s raw=%s", model, raw[:200])
-        return UnderstandResult(output=None, parse_error=True)
+        kind = "upstream" if saw_upstream else "parse"
+        return UnderstandResult(
+            output=None, parse_error=True, failure_kind=kind)
 
-    # ---------- 图片理解（qwen-vl-max）----------
+    # ---------- 图片理解（qwen3-vl-plus，避开 2026-10-10 下线的 qwen-vl-max）----------
 
-    VL_MODEL = "qwen-vl-max"
-    VL_PROMPT = ("请用 50 字以内描述这张图片，重点提取与健康相关的信息："
-                 "食物种类与分量、体检/指标数值、运动场景等。只输出描述文本。")
+    VL_MODEL = PRIMARY_VL
+    VL_PROMPT = (
+        "请用 60 字以内描述这张图片，重点提取与健康相关的信息："
+        "若是餐食写清菜名、主食/汤、蔬菜与肉类谁更多、是否油腻；"
+        "若是体检写指标数值；若是运动写场景动作。只输出描述文本。"
+    )
+    # 餐食图：多留一点结构信息，供 211 点评（仍控制长度）
+    MEAL_VL_PROMPT = (
+        "这是餐食照片。请用 80 字以内描述：各菜品名称、有无汤/主食（米饭面条等）、"
+        "肉类与蔬菜大致谁更多、是否油炸/肥腻/酱红。只输出描述文本，不要建议。"
+    )
 
-    def describe_image(self, image_bytes: bytes) -> Optional[str]:
+    def describe_image(self, image_bytes: bytes,
+                       *, meal_mode: bool = False) -> Optional[str]:
         """图片 → 文字描述（作为消息批次中的「图片描述」进理解层）。失败返回 None。"""
         if not self.available:
             return None
         import base64
         b64 = base64.b64encode(image_bytes).decode()
-        try:
-            resp = self.client.post(
-                DASHSCOPE_URL,
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json={
-                    "model": self.VL_MODEL,
-                    "messages": [{"role": "user", "content": [
-                        {"type": "image_url",
-                         "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                        {"type": "text", "text": self.VL_PROMPT},
-                    ]}],
-                    "temperature": 0.2,
-                },
-            )
-            resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"].strip()
-        except Exception as e:
-            logger.warning("图片描述失败: %s", e)
+        prompt = self.MEAL_VL_PROMPT if meal_mode else self.VL_PROMPT
+        last_err: Exception | None = None
+        for model in vl_model_chain():
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url",
+                     "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    {"type": "text", "text": prompt},
+                ]}],
+                "temperature": 0.2,
+                "extra_body": VL_EXTRA_BODY,
+            }
+            try:
+                return self._post_content(payload, retries=self.max_retries).strip()
+            except Exception as e:
+                last_err = e
+                logger.warning("图片描述失败 model=%s: %s", model, e)
+        logger.warning("图片描述全部失败: %s", last_err)
+        return None
+
+    def critique_meal(
+        self,
+        meal_desc: str,
+        *,
+        tags: list | None = None,
+        meds: list | None = None,
+        health: dict | None = None,
+        logged: bool = True,
+        scene: str = "meal",
+    ) -> Optional[str]:
+        """图片文字描述 → 顾问语气点评（meal/exercise/other）。失败返回 None。"""
+        return self.critique_photo(
+            meal_desc, tags=tags, meds=meds, health=health,
+            logged=logged, scene=scene)
+
+    def critique_photo(
+        self,
+        image_desc: str,
+        *,
+        tags: list | None = None,
+        meds: list | None = None,
+        health: dict | None = None,
+        logged: bool = True,
+        scene: str = "meal",
+    ) -> Optional[str]:
+        if not self.available or not (image_desc or "").strip():
             return None
+        from shared.utils.meal_critique import (
+            PHOTO_CRITIQUE_SYSTEM, build_critique_user_payload,
+        )
+        payload_obj = build_critique_user_payload(
+            image_desc, tags=tags, meds=meds, health=health,
+            logged=logged, scene=scene)
+        user_payload = json.dumps(payload_obj, ensure_ascii=False)
+        last_err: Exception | None = None
+        for model in (PRIMARY_MODEL, FALLBACK_MODEL):
+            try:
+                raw = self._post_content({
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": PHOTO_CRITIQUE_SYSTEM},
+                        {"role": "user", "content": user_payload},
+                    ],
+                    "temperature": 0.4,
+                }, retries=self.max_retries).strip()
+            except Exception as e:
+                last_err = e
+                logger.warning("图片点评失败 scene=%s model=%s: %s",
+                               scene, model, e)
+                continue
+            text = _clean_critique_text(raw)
+            if text:
+                return text
+        logger.warning("图片点评全部失败 scene=%s: %s", scene, last_err)
+        return None
 
     # ---------- 内部 ----------
 
+    def _call_with_retry(self, model: str, user_payload: str) -> str:
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": user_payload},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.2,
+        }
+        return self._post_content(payload, retries=self.max_retries)
+
+    def _post_content(self, payload: dict, retries: int = 1) -> str:
+        """POST DashScope；超时/429/5xx 同请求重试，退避 0.4s → 0.8s…"""
+        last_exc: Exception | None = None
+        attempts = 1 + max(0, retries)
+        for i in range(attempts):
+            try:
+                resp = self.client.post(
+                    DASHSCOPE_URL,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json=payload,
+                )
+                if resp.status_code in _RETRYABLE_STATUS and i < attempts - 1:
+                    logger.warning(
+                        "LLM HTTP %s，重试 %d/%d model=%s",
+                        resp.status_code, i + 1, attempts - 1,
+                        payload.get("model"))
+                    time.sleep(0.4 * (2 ** i))
+                    continue
+                resp.raise_for_status()
+                return resp.json()["choices"][0]["message"]["content"]
+            except (httpx.TimeoutException, httpx.NetworkError,
+                    httpx.RemoteProtocolError) as e:
+                last_exc = e
+                if i < attempts - 1:
+                    logger.warning(
+                        "LLM 网络/超时，重试 %d/%d: %s",
+                        i + 1, attempts - 1, e)
+                    time.sleep(0.4 * (2 ** i))
+                    continue
+                raise
+            except httpx.HTTPStatusError as e:
+                last_exc = e
+                if (e.response is not None
+                        and e.response.status_code in _RETRYABLE_STATUS
+                        and i < attempts - 1):
+                    time.sleep(0.4 * (2 ** i))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     def _call(self, model: str, user_payload: str) -> str:
-        resp = self.client.post(
-            DASHSCOPE_URL,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": self.system_prompt},
-                    {"role": "user", "content": user_payload},
-                ],
-                "response_format": {"type": "json_object"},
-                "temperature": 0.2,
-            },
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        """兼容旧测试：单次请求（不做重试）。"""
+        return self._post_content({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": user_payload},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.2,
+        }, retries=0)
 
     @staticmethod
     def _parse(raw: str, model: str) -> UnderstandResult:
@@ -133,12 +290,119 @@ class Understander:
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
-            return UnderstandResult(output=None, parse_error=True, model=model, raw=raw[:500])
+            return UnderstandResult(
+                output=None, parse_error=True, model=model, raw=raw[:500],
+                failure_kind="parse")
         try:
             output = UnderstandingOutput.model_validate(Understander._normalize(data))
         except ValueError:
-            return UnderstandResult(output=None, parse_error=True, model=model, raw=raw[:500])
-        return UnderstandResult(output=output, parse_error=False, model=model, raw=raw[:500])
+            return UnderstandResult(
+                output=None, parse_error=True, model=model, raw=raw[:500],
+                failure_kind="parse")
+        return UnderstandResult(
+            output=output, parse_error=False, model=model, raw=raw[:500])
+
+    @staticmethod
+    def _guard_metrics_against_utterance(
+            message_batch: list[str], result: "UnderstandResult") -> "UnderstandResult":
+        """当前句已写明指标名时，禁止被 session 污染成别的指标。
+
+        典型事故：客户说「体重 70 公斤」，模型因摘要里刚有「空腹血糖 6.8」
+        仍抽出 blood_glucose → 触发错误的「今日已记血糖」覆盖问询。
+        """
+        import re
+        from shared.schemas.understanding import Intent, Metric
+
+        if result.output is None or result.parse_error:
+            return result
+        text = "\n".join(message_batch or [])
+        if not text.strip():
+            return result
+
+        # 当前句显式指标 → (type, value, unit)；只认本句原文，不读 session
+        explicit: list[tuple[str, float, str]] = []
+        weight_m = re.search(
+            r"体重[^0-9]{0,8}(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)?",
+            text, re.IGNORECASE)
+        if not weight_m:
+            weight_m = re.search(
+                r"(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)[^。\n]{0,6}体重",
+                text, re.IGNORECASE)
+        if weight_m:
+            val = float(weight_m.group(1))
+            unit = (weight_m.group(2) or "kg").lower()
+            if unit in ("公斤", "千克"):
+                unit = "kg"
+            explicit.append(("weight", val, unit))
+
+        glu_m = re.search(
+            r"(?:空腹|餐后)?血糖[^0-9]{0,8}(\d+(?:\.\d+)?)",
+            text)
+        if not glu_m:
+            glu_m = re.search(
+                r"(\d+(?:\.\d+)?)\s*(?:mmol/?L|mmoll)?[^。\n]{0,6}(?:空腹|餐后)?血糖",
+                text, re.IGNORECASE)
+        if glu_m:
+            explicit.append(("blood_glucose", float(glu_m.group(1)), "mmol/L"))
+
+        bp_m = re.search(
+            r"血压[^0-9]{0,8}(\d{2,3})\s*[/／]\s*(\d{2,3})", text)
+        if bp_m:
+            explicit.append(("blood_pressure_sys", float(bp_m.group(1)), "mmHg"))
+            explicit.append(("blood_pressure_dia", float(bp_m.group(2)), "mmHg"))
+
+        if not explicit:
+            return result
+
+        allowed = {t for t, _, _ in explicit}
+        # 当前句未提及的指标类型：若模型抽了，视为会话串味，丢掉
+        keep = [
+            m for m in (result.output.extracted_data.metrics or [])
+            if m.type in allowed
+        ]
+        have = {m.type for m in keep}
+        for typ, val, unit in explicit:
+            if typ in have:
+                continue
+            ctx = None
+            if typ == "blood_glucose":
+                if "空腹" in text:
+                    ctx = "fasting"
+                elif "餐后" in text:
+                    ctx = "postprandial"
+            keep.append(Metric(type=typ, value=val, unit=unit, context=ctx))
+            have.add(typ)
+
+        ex = result.output.extracted_data.model_copy(update={"metrics": keep})
+        # 回执与指标对齐，避免仍说「已记血糖」
+        labels = {
+            "weight": "体重", "blood_glucose": "血糖",
+            "blood_pressure_sys": "收缩压", "blood_pressure_dia": "舒张压",
+        }
+        bits = []
+        for m in keep:
+            lab = labels.get(m.type, m.type)
+            unit = m.unit or ""
+            bits.append(f"{lab} {m.value:g}{unit}")
+        # 纠偏后：若原草稿已点名正确指标，保留模型温暖措辞；否则用短回执
+        orig = (result.output.draft_reply or "").strip()
+        ok_labels = [labels[t] for t, _, _ in explicit if t in labels]
+        wrong = any(
+            bad in orig and bad not in ok_labels
+            for bad in ("血糖", "血压", "心率")
+        )
+        aligned = bool(orig) and any(lab in orig for lab in ok_labels) and not wrong
+        draft = orig if aligned else (
+            ("已记下" + "、".join(bits) + "。") if bits else orig)
+        result.output = result.output.model_copy(update={
+            "intent": Intent.INPUT,
+            "extracted_data": ex,
+            "draft_reply": draft,
+            "clarification_needed": False,
+            "clarification_question": None,
+        })
+        logger.info("指标纠偏(原文优先) -> %s", bits)
+        return result
 
     @staticmethod
     def _normalize(data: dict) -> dict:
@@ -147,8 +411,9 @@ class Understander:
         - 字符串 "null" → JSON null
         - intent≠qa 时 qa_subtype 强制置空（escalate 的红线由 risk_flags 表达）
         - risk_flags 丢弃注册表外自造词（红线由代码闸门独立复核，宁漏勿冤）
-        - metrics/diet 中被序列化成字符串的对象尝试还原；截断坏串丢弃
-        - diet.meal / metric.context 等字段的字符串 "null" → null
+        - metrics/diet/exercise 中被序列化成字符串的对象尝试还原；截断坏串丢弃
+        - diet.meal / metric.context / exercise 字段的字符串 "null" → null
+        - 血压：name 含收缩/舒张时纠成 sys/dia；连续两条 blood_pressure 成对改写
         """
         if not isinstance(data, dict):
             return data
@@ -170,7 +435,9 @@ class Understander:
         if isinstance(extracted, dict):
             if extracted.get("adherence") in ("null", "None", ""):
                 extracted["adherence"] = None
-            for key in ("metrics", "diet"):
+            if "exercise" not in extracted or extracted.get("exercise") is None:
+                extracted["exercise"] = []
+            for key in ("metrics", "diet", "exercise"):
                 items = extracted.get(key)
                 if not isinstance(items, list):
                     continue
@@ -187,14 +454,21 @@ class Understander:
                     if not isinstance(i, dict):
                         continue
                     for fk in ("meal", "context", "measured_at", "amount_text",
-                               "name", "unit"):
+                               "name", "unit", "duration_text", "distance_text",
+                               "feeling", "activity"):
                         if i.get(fk) in ("null", "None", ""):
                             i[fk] = None
                     if key == "diet" and not (i.get("item") or "").strip():
                         continue
+                    if key == "exercise" and not (i.get("activity") or "").strip():
+                        continue
                     if key == "metrics" and i.get("value") is None:
                         continue
+                    if key == "metrics":
+                        i = Understander._coerce_bp_type(i)
                     fixed.append(i)
+                if key == "metrics":
+                    fixed = Understander._pair_legacy_bp(fixed)
                 extracted[key] = fixed
             symptoms = extracted.get("symptoms")
             if isinstance(symptoms, list):
@@ -202,3 +476,43 @@ class Understander:
                     s for s in symptoms
                     if isinstance(s, str) and s not in ("null", "None", "")]
         return data
+
+    @staticmethod
+    def _coerce_bp_type(item: dict) -> dict:
+        """按 name/type 别名纠成 blood_pressure_sys / dia。"""
+        t = (item.get("type") or "").strip()
+        name = (item.get("name") or "")
+        if t in ("blood_pressure_sys", "systolic", "收缩压"):
+            item["type"] = "blood_pressure_sys"
+            return item
+        if t in ("blood_pressure_dia", "diastolic", "舒张压"):
+            item["type"] = "blood_pressure_dia"
+            return item
+        if t == "blood_pressure":
+            if "舒张" in name or "diastolic" in name.lower():
+                item["type"] = "blood_pressure_dia"
+            elif "收缩" in name or "systolic" in name.lower():
+                item["type"] = "blood_pressure_sys"
+        return item
+
+    @staticmethod
+    def _pair_legacy_bp(items: list) -> list:
+        """连续两条未拆分的 blood_pressure → sys + dia。"""
+        out: list = []
+        i = 0
+        while i < len(items):
+            cur = items[i]
+            nxt = items[i + 1] if i + 1 < len(items) else None
+            if (isinstance(cur, dict) and cur.get("type") == "blood_pressure"
+                    and isinstance(nxt, dict)
+                    and nxt.get("type") == "blood_pressure"):
+                a = dict(cur)
+                b = dict(nxt)
+                a["type"] = "blood_pressure_sys"
+                b["type"] = "blood_pressure_dia"
+                out.extend([a, b])
+                i += 2
+                continue
+            out.append(cur)
+            i += 1
+        return out

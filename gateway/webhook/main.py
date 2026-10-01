@@ -33,15 +33,33 @@ def build_app():
 
     app = create_app(crypt, on_event)
 
+    # 会话存档回调骨架（与 KF 路径分离；真 SDK 拉取后续接）
+    from gateway.archive import create_archive_router
+
+    async def on_archive_event(plain: str) -> None:
+        logger.info("存档回调事件: %s", plain[:300])
+
+    app.include_router(create_archive_router(crypt, on_archive_event))
+
     # 营养师工作台（N1/N2/N3）：token 从 .env 读，缺省随机生成（重启即失效，仅开发期）
     from workbench.routes import create_workbench_router, new_token
     wb_token = os.environ.get("WORKBENCH_TOKEN", "") or new_token()
     logger.info("工作台地址: /workbench/alerts?t=%s", wb_token)
     app.include_router(create_workbench_router(wb_token, kf=pipeline.kf))
 
+    # 主路径侧边栏副驾驶
+    from sidebar import create_sidebar_router
+    app.include_router(create_sidebar_router(wb_token))
+    logger.info("侧边栏地址: /sidebar?t=%s&u=<external_userid>", wb_token)
+
     # 客户侧 H5（S9 画像自填）
     from h5.routes import router as h5_router
     app.include_router(h5_router)
+    from h5.personal import router as h5_personal_router
+    app.include_router(h5_personal_router)
+    from h5.about import router as about_router
+    app.include_router(about_router)
+    logger.info("对外说明: /about")
     return app
 
 

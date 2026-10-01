@@ -1,16 +1,15 @@
 """客户发送策略：哪些回复可以系统直出，哪些只进顾问草稿
 
-对齐 docs/prd/顾问确认分级_v0.1.md + 通识营养短答直发：
-- 打卡回执 / 红线危急固定话术 → 直出
-- 通识营养 / lifestyle 问答 → **短答直发**（理解层已注入档案；草稿备份备查）
-- medical 域试探 → 不直出，草稿备查 + 短承接
-- 档案不完备时的通用科普（闸门已降级）→ 可直发短答
+对齐 ADR-005 + 顾问确认分级 v0.2：
+- service_mode=self：打卡/通识/红线可直出（普通人自记）
+- service_mode=advisor_bound：lifestyle 建议 hold，由顾问发；打卡与红线仍直出
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from ai_platform.safety_gate.gate import GateAction
+from shared.constants.service_mode import MODE_ADVISOR_BOUND, normalize_service_mode
 
 # medical / 仍须顾问接的短承接
 QA_HOLD_ACK = (
@@ -40,17 +39,22 @@ def _shorten(text: str, limit: int = _LIFESTYLE_MAX_CHARS) -> str:
 
 def decide_client_send(*, gate_action: str, intent: str | None,
                        alerts: list[str] | None, reply: str,
-                       qa_subtype: str | None = None) -> SendDecision:
-    """根据闸门动作与意图决定是否对客户直出。"""
+                       qa_subtype: str | None = None,
+                       service_mode: str | None = None) -> SendDecision:
+    """根据闸门动作、意图与服务模式决定是否对客户直出。"""
     alerts = alerts or []
     reply = reply or ""
+    bound = normalize_service_mode(service_mode) == MODE_ADVISOR_BOUND
 
-    # 危急 / 红线固定话术 / 转人工提示 → 必须直出
+    # 危急 / 转人工 → 必须直出
     if gate_action in (GateAction.ALERT.value, GateAction.TRANSFER_HUMAN.value):
         return SendDecision("send", reply, False)
     if gate_action == GateAction.REPLACE_REPLY.value:
-        # 档案不完备：闸门已降级为通用科普 → 短答可直发，草稿备份
+        # 档案不完备科普：自用可直发；已挂顾问 → 建议类 hold（补档链仍可进草稿）
         if "PROFILE_INCOMPLETE" in alerts:
+            if bound:
+                return SendDecision(
+                    "hold", QA_HOLD_ACK, True, draft_text=reply)
             return SendDecision(
                 "send", _shorten(reply), True, draft_text=reply)
         # 其余 REPLACE 为红线话术 → 直出
@@ -62,10 +66,11 @@ def decide_client_send(*, gate_action: str, intent: str | None,
 
     # 放行：按意图
     if intent == "qa":
-        # medical：个性化医疗试探 → 转顾问
         if qa_subtype == "medical":
             return SendDecision("hold", QA_HOLD_ACK, True, draft_text=reply)
-        # lifestyle / 未标 subtype 的通识营养 → 短答直发，草稿备份
+        # lifestyle / 通识
+        if bound:
+            return SendDecision("hold", QA_HOLD_ACK, True, draft_text=reply)
         return SendDecision(
             "send", _shorten(reply), True, draft_text=reply)
     # input / chat / escalate（未走告警的）→ 直出

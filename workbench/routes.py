@@ -33,10 +33,23 @@ from shared.utils.selfquery import _METRIC_LABEL as _METRIC_CN
 
 logger = logging.getLogger("workbench")
 
+# 库内时间按 UTC 存（SQLite naive）；后台展示统一转北京时间，避免比本地慢 8 小时
+_BJ = timezone(timedelta(hours=8))
+
+
+def _fmt_bj(dt, fmt: str = "%m-%d %H:%M") -> str:
+    """UTC（naive 或 aware）→ 北京时间字符串；空值返回 —。"""
+    if dt is None:
+        return "—"
+    if getattr(dt, "tzinfo", None) is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_BJ).strftime(fmt)
+
 _STATUS_LABEL = {"open": "待处理", "acked": "已处理", "closed": "已关闭"}
 _FLAG_LABEL = {
     "CRITICAL_HYPOGLYCEMIA": "低血糖危急",
     "CRITICAL_HYPERGLYCEMIA": "高血糖危急",
+    "CRITICAL_HYPERTENSION": "血压危急",
     "CRITICAL_TEMPERATURE": "高热危急",
     "REDLINE_EMERGENCY": "急救求助",
     "REDLINE_DRUG_ADVICE": "用药红线",
@@ -358,18 +371,29 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             url=f"/workbench/alerts?t={t}&status={back}", status_code=303)
 
     @router.get("/clients", response_class=HTMLResponse)
-    def clients_page(t: str = Query("")):
+    def clients_page(t: str = Query(""), mode: str = Query("all")):
         _check(t)
+        mode_f = (mode or "all").strip().lower()
+        if mode_f not in ("all", "self", "bound"):
+            mode_f = "all"
         session = get_session()
         try:
             # 打开列表时补拉缺失的微信昵称（近 48h 活跃客户才能取到）
             if kf is not None:
                 from shared.utils.wecom_nickname import sync_nicknames
                 sync_nicknames(kf, session, only_missing=True)
+            from shared.constants.service_mode import (
+                MODE_ADVISOR_BOUND, normalize_service_mode,
+            )
             clients = ClientRepository(session).list_all()
             rows = []
             open_total = 0
             for c in clients:
+                smode = normalize_service_mode(getattr(c, "service_mode", None))
+                if mode_f == "self" and smode == MODE_ADVISOR_BOUND:
+                    continue
+                if mode_f == "bound" and smode != MODE_ADVISOR_BOUND:
+                    continue
                 n_records = RecordRepository(session).count_for_client(c.id)
                 n_alerts = AlertRepository(session).count_open_for_client(
                     c.external_userid)
@@ -377,7 +401,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 rows.append((c, n_records, n_alerts))
         finally:
             session.close()
-        return _render_clients(t, rows, open_total)
+        return _render_clients(t, rows, open_total, mode=mode_f)
 
     @router.get("/client", response_class=HTMLResponse)
     def client_page(t: str = Query(""), u: str = Query(""),
@@ -1748,7 +1772,7 @@ def _render_alerts(t: str, status: str, counts: dict, alerts,
                 f'<button class="btn">关闭</button></form>')
         rows.append(
             f'<tr class="{"crit" if critical and a.status == "open" else ""}">'
-            f"<td>{a.id}</td><td>{a.created_at:%m-%d %H:%M}</td>"
+            f"<td>{a.id}</td><td>{_fmt_bj(a.created_at)}</td>"
             f'<td><span class="flag">{esc(flag)}</span>'
             f'{f" <b>×{a.times}</b>" if (a.times or 1) > 1 else ""}</td>'
             f"<td>{uid}</td>"
@@ -2000,7 +2024,7 @@ def _render_products(t, items, drafts=None, err: str = "", ok: str = "") -> str:
             </form>
             <div class="meta" style="margin-top:4px">{esc((d.summary or d.source_text or '')[:100])}</div>
           </td>
-          <td>{d.created_at:%m-%d %H:%M}</td>
+          <td>{_fmt_bj(d.created_at)}</td>
           <td>
             <form method="post" action="/workbench/products/draft/discard?t={esc(t)}" class="inline"
                   onsubmit="return confirm('丢弃这条识别结果？')">
@@ -2099,8 +2123,10 @@ def _render_products(t, items, drafts=None, err: str = "", ok: str = "") -> str:
     return _layout(t, "产品库", "商城商品页模版 · 配方案时勾选", "products", content)
 
 
-def _render_clients(t: str, rows: list, open_total: int) -> str:
+def _render_clients(t: str, rows: list, open_total: int,
+                    mode: str = "all") -> str:
     esc = html.escape
+    from shared.constants.service_mode import MODE_ADVISOR_BOUND, normalize_service_mode
     body_rows = []
     for c, n_records, n_alerts in rows:
         consented = c.consented_at is not None
@@ -2112,9 +2138,18 @@ def _render_clients(t: str, rows: list, open_total: int) -> str:
         sub = ""
         if (c.nickname or "").strip():
             sub = f'<div class="meta">{esc(_mask_uid(c.external_userid))}</div>'
+        smode = normalize_service_mode(getattr(c, "service_mode", None))
+        if smode == MODE_ADVISOR_BOUND:
+            adv = esc((c.bound_advisor_userid or "")[:24])
+            mode_cell = (f'<span class="badge" style="background:#e8f2ec;color:#2c5f4a">'
+                         f'已挂顾问</span>'
+                         f'<div class="meta">{adv or "—"}</div>')
+        else:
+            mode_cell = '<span class="meta">自用</span>'
         body_rows.append(
             f'<tr>'
             f'<td><b>{esc(name)}</b>{sub}</td>'
+            f'<td>{mode_cell}</td>'
             f'<td>{"是" if consented else "否"}</td>'
             f'<td><span class="comp {comp_cls}">{comp}%</span></td>'
             f'<td>{n_records}</td>'
@@ -2122,16 +2157,32 @@ def _render_clients(t: str, rows: list, open_total: int) -> str:
             f'<td><a class="view" href="/workbench/client?t={esc(t)}'
             f'&u={esc(c.external_userid)}">查看 360 →</a></td>'
             f'</tr>')
-    body = "".join(body_rows) or '<tr><td colspan="6" class="empty">暂无客户</td></tr>'
+    body = "".join(body_rows) or '<tr><td colspan="7" class="empty">暂无客户</td></tr>'
+
+    def _tab(key: str, label: str) -> str:
+        active = ' style="font-weight:700;text-decoration:underline"' if mode == key else ""
+        href = f"/workbench/clients?t={esc(t)}"
+        if key != "all":
+            href += f"&mode={key}"
+        return f'<a class="view" href="{href}"{active}>{label}</a>'
+
+    filters = (
+        f'<div class="row" style="gap:16px;margin-bottom:12px">'
+        f'{_tab("all", "全部")}{_tab("self", "仅自用")}{_tab("bound", "仅已挂顾问")}'
+        f'</div>'
+    )
+    labels = {"all": "全部", "self": "仅自用", "bound": "仅已挂顾问"}
     content = f"""
     <div class="card flush">
-      <table><thead><tr><th>客户（微信昵称）</th><th>已授权</th><th>档案完备度</th><th>打卡数</th>
+      {filters}
+      <table><thead><tr><th>客户（微信昵称）</th><th>类型</th><th>已授权</th><th>档案完备度</th><th>打卡数</th>
       <th>未处理告警</th><th>操作</th></tr></thead>
       <tbody>{body}</tbody></table>
     </div>
     """
-    return _layout(t, "客户列表", f"共 {len(rows)} 位客户", "clients",
-                   content, alert_badge=open_total)
+    return _layout(t, "客户列表",
+                   f"{labels.get(mode, '全部')} · 共 {len(rows)} 位客户",
+                   "clients", content, alert_badge=open_total)
 
 
 def _render_client(t: str, c: ClientProfile, records: list,
@@ -2147,8 +2198,14 @@ def _render_client(t: str, c: ClientProfile, records: list,
         or '<span class="meta">（未填）</span>'
     meds = "".join(f'<span class="tag">{esc(x)}</span>' for x in (c.meds or [])) \
         or '<span class="meta">（未填）</span>'
-    consent_str = (c.consented_at.strftime("%Y-%m-%d %H:%M")
+    consent_str = (_fmt_bj(c.consented_at, "%Y-%m-%d %H:%M")
                    if consented else "—")
+    from shared.constants.service_mode import MODE_ADVISOR_BOUND, normalize_service_mode
+    _mode = normalize_service_mode(getattr(c, "service_mode", None))
+    if _mode == MODE_ADVISOR_BOUND:
+        mode_str = f"已挂顾问（{c.bound_advisor_userid or '—'}）"
+    else:
+        mode_str = "自用（普通人记账）"
 
     alert_rows = []
     for a in alerts:
@@ -2156,7 +2213,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
         st = _STATUS_LABEL.get(a.status, a.status)
         cls = ' class="crit"' if a.status == "open" else ""
         alert_rows.append(
-            f'<tr{cls}><td>{a.created_at:%m-%d %H:%M}</td>'
+            f'<tr{cls}><td>{_fmt_bj(a.created_at)}</td>'
             f'<td>{esc(flag)}</td><td>{esc(a.detail[:80])}</td><td>{st}</td></tr>')
     alert_body = "".join(alert_rows) or '<tr><td colspan="4" class="empty">无</td></tr>'
 
@@ -2367,7 +2424,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
             f'前往复核 →</a>' if st == "pending" else "")
         ai_card = f"""<div class="card ai-report"><h2>体检报告 AI 解读 {badge}</h2>
           <div class="rtext">{_nl2p(lab_report.ai_comment)}</div>
-          <div class="when">{esc(note)} · 来源：{esc(lab_report.raw_text)} · {lab_report.created_at:%m-%d %H:%M}
+          <div class="when">{esc(note)} · 来源：{esc(lab_report.raw_text)} · {_fmt_bj(lab_report.created_at)}
           {review_link}</div>
         </div>"""
 
@@ -2403,12 +2460,28 @@ def _render_client(t: str, c: ClientProfile, records: list,
         edited = bool(r.edited_at) and not revoked
         badge = ('<span class="revoke">已撤销</span>' if revoked
                  else '<span class="edited">已更正</span>' if edited else "")
-        mets = " · ".join(_fmt_metrics(r.metrics)) or "（指标已清空）"
+        mets = " · ".join(_fmt_metrics(r.metrics)) or ""
+        diets = " · ".join(
+            (d.get("item") or "") for d in (r.diet or []) if isinstance(d, dict))
+        exs = []
+        for e in (getattr(r, "exercise", None) or []):
+            if not isinstance(e, dict):
+                continue
+            bit = e.get("activity") or ""
+            if e.get("distance_text"):
+                bit = f"{bit} {e['distance_text']}".strip()
+            elif e.get("duration_text"):
+                bit = f"{bit} {e['duration_text']}".strip()
+            if bit:
+                exs.append(bit)
+        ex_txt = " · ".join(exs)
+        parts = [p for p in (mets, diets, ex_txt) if p]
+        mets = " · ".join(parts) or "（指标已清空）"
         adh = {"yes": " · 按时吃了", "no": " · 未吃",
                "unknown": " · 依从不明"}.get(r.adherence or "", "")
         rec_cls = " revoke" if revoked else (" edited" if edited else "")
         return (f'<div class="rec{rec_cls}"><div class="rtop">'
-                f'<span class="rtime">{r.created_at:%m-%d %H:%M}</span>{badge}'
+                f'<span class="rtime">{_fmt_bj(r.created_at)}</span>{badge}'
                 f'<span class="rraw">{esc(r.raw_text)}</span>'
                 f'<span class="rmets">{esc(mets)}{esc(adh)}</span></div></div>')
 
@@ -2423,7 +2496,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
     msg_rows = []
     for m in (messages or []):
         msg_rows.append(
-            f'<tr><td>{m.created_at:%m-%d %H:%M}</td>'
+            f'<tr><td>{_fmt_bj(m.created_at)}</td>'
             f'<td class="rraw">{esc(m.content)}</td>'
             f'<td><a class="view" href="/workbench/manual?t={esc(t)}'
             f'&u={esc(c.external_userid)}&mid={m.id}">补录 →</a></td></tr>')
@@ -2485,6 +2558,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
 
     content = f"""
     <div class="card"><h2>健康画像</h2><div class="kv">
+      <div class="it"><b>服务模式</b><span>{esc(mode_str)}</span></div>
       <div class="it"><b>年龄</b><span>{esc(str(c.age) if c.age is not None else "—")}</span></div>
       <div class="it"><b>性别</b><span>{esc(c.gender or "—")}</span></div>
       <div class="it"><b>授权</b><span>{"是" if consented else "否"}</span></div>
@@ -2559,7 +2633,7 @@ def _render_sessions(t: str, convs: list, handoff: dict, taken_n: int,
             who = "客户" if m.direction == "in" else "顾问/助手"
             bubbles.append(
                 f'<div class="bubble {side}"><b>{who}</b><br>{esc(m.content)}'
-                f'<span class="when">{m.created_at:%m-%d %H:%M}</span></div>')
+                f'<span class="when">{_fmt_bj(m.created_at)}</span></div>')
         body = "".join(bubbles) or '<p class="empty">暂无消息</p>'
         status_badge = ('<span class="badge human">人工接管中 · AI 已静默</span>'
                         if is_human
@@ -2666,7 +2740,7 @@ def _render_manual(t: str, uid: str, msg, err: str = "") -> str:
     <a class="view" href="/workbench/client?t={esc(t)}&u={esc(uid)}">← 返回档案</a>
     <div class="card"><h2>手动补录</h2>
       <div class="rec"><div class="rtop">
-        <span class="rtime">{msg.created_at:%Y-%m-%d %H:%M} (UTC)</span>
+        <span class="rtime">{_fmt_bj(msg.created_at, '%Y-%m-%d %H:%M')}</span>
         <span class="rraw">{esc(msg.content)}</span></div></div>
       {err_html}
       <form method="post" action="/workbench/manual?t={esc(t)}">
@@ -2984,7 +3058,7 @@ def _render_advice(t, drafts, clients) -> str:
                 f"<td style='max-width:220px'>{esc((d.user_text or '')[:80])}</td>"
                 f"<td style='max-width:280px;white-space:pre-wrap'>"
                 f"{esc((d.draft_text or '')[:200])}</td>"
-                f"<td>{d.created_at:%m-%d %H:%M}</td>"
+                f"<td>{_fmt_bj(d.created_at)}</td>"
                 f"<td>"
                 f'<form method="post" action="/workbench/advice/used?t={esc(t)}" '
                 f'style="display:inline">'
@@ -3068,7 +3142,7 @@ def _render_dashboard(t, routine, exceptions, weekly_rows, monthly_rows,
                      else '<span class="badge">例外</span>')
             rows += (
                 f'<tr class="{"crit" if crit else ""}">'
-                f"<td>{a.created_at:%m-%d %H:%M}</td>"
+                f"<td>{_fmt_bj(a.created_at)}</td>"
                 f"<td>{esc(label)}</td>"
                 f"<td>{esc(flag_lbl)} {badge}</td>"
                 f'<td style="max-width:240px">{esc((a.detail or "")[:80])}</td>'
@@ -3207,7 +3281,7 @@ def _render_report_reviews(t, pending, client_map, pending_n, err: str = "") -> 
         cards.append(f"""
         <div class="card">
           <div class="shead"><b>{esc(label)}</b>
-            <span class="meta">{r.created_at:%m-%d %H:%M}</span></div>
+            <span class="meta">{_fmt_bj(r.created_at)}</span></div>
           <div class="meta">{esc(r.raw_text)}</div>
           <form method="post" action="/workbench/report-reviews/confirm?t={esc(t)}">
             <input type="hidden" name="rid" value="{r.id}">
@@ -3256,7 +3330,7 @@ def _render_kb(t, items, err: str = "") -> str:
         cards.append(f"""
         <div class="scard"><div class="shead"><b>{esc(it.title)}</b>
           <span class="tag">{esc(cat_label)}</span>
-          <span class="meta" style="margin-left:auto">{it.created_at:%m-%d %H:%M}</span></div>
+          <span class="meta" style="margin-left:auto">{_fmt_bj(it.created_at)}</span></div>
           <form method="post" action="/workbench/kb/edit?t={esc(t)}" style="margin-top:8px">
             <input type="hidden" name="kid" value="{it.id}">
             <div class="kv">
@@ -3327,9 +3401,7 @@ def _render_outreach(t, rows, err: str = "") -> str:
         if last is None:
             last_str = "无记录"
         else:
-            last_bj = last.replace(tzinfo=timezone.utc).astimezone(
-                timezone(timedelta(hours=8)))
-            last_str = last_bj.strftime("%m-%d %H:%M")
+            last_str = _fmt_bj(last)
         if eligible:
             badge = '<span class="badge human">可主动发</span>'
             form = f"""
@@ -3367,7 +3439,7 @@ def _render_quality(t, pending, resolved, ai_replies, err: str = "") -> str:
         pend_rows.append(
             f'<tr><td>{esc(_mask_uid(q.external_userid))}</td>'
             f'<td>{esc(q.reason)}</td>'
-            f'<td>{q.created_at:%m-%d %H:%M}</td>'
+            f'<td>{_fmt_bj(q.created_at)}</td>'
             f'<td><form method="post" action="/workbench/quality/resolve?t={esc(t)}" class="inline">'
             f'<input type="hidden" name="qid" value="{q.id}">'
             f'<button class="btn primary">已处理</button></form></td></tr>')

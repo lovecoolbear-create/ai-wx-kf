@@ -10,7 +10,7 @@ gateway 输入 → A. understand → B. safety_gate → C. generate → gateway 
 
 | 子模块 | 文件位置 | 模型 / 实现 |
 |---|---|---|
-| A·理解层 | `understand/` | Qwen-Max（轻文本）/ qwen-vl-max（多模态图片/体检单） |
+| A·理解层 | `understand/` | Qwen-Max（轻文本）/ qwen3-vl-plus（多模态图片/体检单） |
 | B·安全闸门 | `safety_gate/` | **纯代码，零 LLM 调用** |
 | C·生成层 | `generate/` | Qwen-Max + RAG（咨询）/ 模板填充（月报）|
 | 周期任务引擎 | `scheduler/` | 定时任务：周保活、30 天月报触发、7 天断录扫描 |

@@ -251,6 +251,9 @@ class Scheduler:
                       id="monthly_report_gen")
         sched.add_job(self._weekly, "cron", day_of_week="mon", hour=3, minute=30,
                       id="weekly_report_gen")
+        # ADR-004：滚动摘要日更（不在用户等待路径上全历史重算）
+        sched.add_job(self._profile_summary, "cron", hour=4, minute=15,
+                      id="profile_summary_refresh")
         # 方案知识不挂定时：开关开时只追踪打卡催办，小知识不自动推
         sched.start()
         self._scheduler = sched
@@ -284,6 +287,14 @@ class Scheduler:
         s = self.session_factory()
         try:
             run_weekly_reports(s)
+        finally:
+            s.close()
+
+    def _profile_summary(self) -> None:
+        from ai_platform.shadow.summary import run_profile_summary_batch
+        s = self.session_factory()
+        try:
+            run_profile_summary_batch(s)
         finally:
             s.close()
 
