@@ -55,6 +55,15 @@ def _bj_date(dt) -> str:
     return naive.replace(tzinfo=timezone.utc).astimezone(_CN).strftime("%Y-%m-%d")
 
 
+REVOKED_MARK = "[已撤销]"
+
+
+def is_revoked_record(record) -> bool:
+    """软删记录：raw_text 带撤销标记。饮食/运动不能只清 metrics 就当还在。"""
+    raw = getattr(record, "raw_text", None) or ""
+    return str(raw).startswith(REVOKED_MARK)
+
+
 def _fmt(v) -> str:
     try:
         f = float(v)
@@ -94,10 +103,13 @@ def build_health_context(profile, records: list, plan=None,
     bp_pairs: list[tuple[datetime, float, float]] = []
     recent_lines: list[str] = []
     diet_items: list[str] = []
+    newest_diet_at = None
     adh_yes = adh_no = 0
     days_with_record: set[str] = set()
 
     for r in recs:
+        if is_revoked_record(r):
+            continue
         created = _as_naive_utc(getattr(r, "created_at", None)) or datetime.utcnow()
         day = _bj_date(created)
         days_with_record.add(day)
@@ -149,6 +161,7 @@ def build_health_context(profile, records: list, plan=None,
                 name = f"{name}（{note}）"
             if name:
                 diet_items.append(name)
+                newest_diet_at = created
                 parts.append(f"饮食:{name}")
         for e in (getattr(r, "exercise", None) or []):
             act = (e.get("activity") or "").strip()
@@ -220,7 +233,13 @@ def build_health_context(profile, records: list, plan=None,
         # 最新在前、去重后最多 12 条。list_since 是升序，dict.fromkeys 会把
         # 最先出现的旧餐留在 [0]；追问「这顿」和模型都把 [0] 当最近一餐。
         "recent_diet": list(dict.fromkeys(reversed(diet_items)))[:12],
-        "recent_timeline": recent_lines[:18],
+        # 最新一条饮食的时间，供追问时和会话餐评比新旧
+        "recent_diet_at": (
+            newest_diet_at.replace(tzinfo=timezone.utc).isoformat()
+            if newest_diet_at is not None else None
+        ),
+        # 最新在前，最多 18 条。旧实现 [:18] 留的是窗口里最早的几天。
+        "recent_timeline": list(reversed(recent_lines[-18:])),
         "plan": {
             "title": plan_title,
             "window": plan_window,
@@ -229,7 +248,7 @@ def build_health_context(profile, records: list, plan=None,
         "note": (
             "以上数字由系统从打卡记录统计，回答客户关于自己数据的问题时"
             "只能引用这里出现的数字；没有的指标就说尚未记录，禁止编造。"
-            "recent_diet 按时间新到旧排列，第一条是最近一餐。"
+            "recent_diet 与 recent_timeline 都按时间新到旧排列，第一条是最近一餐或最近一条记录。"
         ),
     }
     return health

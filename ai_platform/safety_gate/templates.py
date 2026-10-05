@@ -51,6 +51,11 @@ DRUG_CONFLICT_TRANSFER_REPLY = (
     "已为您转交营养师，会尽快为您人工回复。"
 )
 
+# 模型已标 escalate、但不是危急症状时的接手话术（必须告警，不能静默丢掉）
+ESCALATE_HANDOFF_REPLY = (
+    "这个情况需要顾问本人跟进。我已记下并通知对方，请稍候。"
+)
+
 REDLINE_PRODUCT_RECOMMEND_REPLY = (
     "我这边不能推荐具体品牌或某款保健品哈～"
     "你可以跟我说下现在更在意减脂、控糖还是补营养，我先帮你看看日常饮食和作息怎么配合。"

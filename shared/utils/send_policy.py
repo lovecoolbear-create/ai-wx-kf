@@ -40,7 +40,8 @@ def _shorten(text: str, limit: int = _LIFESTYLE_MAX_CHARS) -> str:
 def decide_client_send(*, gate_action: str, intent: str | None,
                        alerts: list[str] | None, reply: str,
                        qa_subtype: str | None = None,
-                       service_mode: str | None = None) -> SendDecision:
+                       service_mode: str | None = None,
+                       preserve_full: bool = False) -> SendDecision:
     """根据闸门动作、意图与服务模式决定是否对客户直出。"""
     alerts = alerts or []
     reply = reply or ""
@@ -63,6 +64,10 @@ def decide_client_send(*, gate_action: str, intent: str | None,
     # 澄清追问：仍直出（保证打卡链路能补全）
     if gate_action == GateAction.CLARIFY.value:
         return SendDecision("send", reply, False)
+
+    # 追问餐评定稿：不截断、不换成顾问短承接
+    if preserve_full and gate_action == GateAction.ALLOW.value and (reply or "").strip():
+        return SendDecision("send", reply.strip(), True, draft_text=reply)
 
     # 放行：按意图
     if intent == "qa":

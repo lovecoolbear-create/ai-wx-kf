@@ -3,6 +3,9 @@
 红线实际拦截由 ai_platform/safety_gate 执行；本文件只放常量。
 阈值运行时优先读 record_type_config，此处为代码兜底默认值。
 """
+from __future__ import annotations
+
+import re
 
 # ---- 危急值阈值（归一化后的标准单位）----
 CRITICAL_THRESHOLDS = {
@@ -26,17 +29,44 @@ DIAGNOSIS_GIVE_PATTERNS = [
     "这(就|)是.*(糖尿病|高血压|痛风)的(典型|)表现",
 ]
 
+# 常见药名 / 药类（画像 meds 为空时，对话里提到也要能命中红线）
+_DRUG_NAMES = (
+    "二甲双胍|胰岛素|阿卡波糖|格列齐特|格列美脲|西格列汀|利格列汀|"
+    "达格列净|恩格列净|卡格列净|司美格鲁肽|利拉鲁肽|度拉糖肽|"
+    "阿托伐他汀|瑞舒伐他汀|他汀|氨氯地平|硝苯地平|缬沙坦|厄贝沙坦|"
+    "氯沙坦|美托洛尔|比索洛尔|阿司匹林|氯吡格雷|华法林|"
+    "布洛芬|对乙酰氨基酚|头孢|阿莫西林|"
+    "降压药|降糖药|降脂药|感冒药|止痛药|降压片"
+)
+DRUG_NAME_RE = re.compile(_DRUG_NAMES)
+
 # ---- 硬红线 2：求/给用药调整 ----
 DRUG_ASK_PATTERNS = [
-    "(停|减|加|换|停掉|少吃|多吃).*(药|胰岛素|二甲双胍|阿卡波糖|降压片|他汀)",
-    "(药|胰岛素).*(停|减|加|换|调整|剂量)",
+    "(停|减|加|换|停掉|少吃|多吃).*(药|胰岛素|二甲双胍|阿卡波糖|降压药|降糖药|降脂药|降压片|他汀)",
+    "(药|胰岛素|二甲双胍|阿卡波糖|他汀|降压药|降糖药).*(停|减|加|换|调整|剂量|怎么吃|副作用|几次|几片)",
     "能不能.*(不吃药|停药|换药|减量|加量)",
+    "(吃什么药|用什么药|开什么药|配什么药|该不该吃药|要不要吃药|要不要停)",
+    f"({_DRUG_NAMES}).*(怎么吃|能吃吗|可以吃吗|剂量|几次|几片|加量|减量|停|换|副作用|一起吃)",
+    f"(怎么吃|剂量|副作用|一起吃|能吃|可以吃).{{0,8}}({_DRUG_NAMES})",
 ]
 DRUG_GIVE_PATTERNS = [
-    "(建议|可以|应该|试试).*(停|减|加|换|调整).*(药|胰岛素|剂量)",
-    "(停|减|加).*(半|一|两)?(片|针|粒|单位)",
+    "(建议|可以|应该|试试).*(停|减|加|换|调整).*(药|胰岛素|剂量|二甲双胍|他汀|降压药|降糖药)",
+    # 「建议你把二甲双胍停了」药名在动词前面，上面那条对不上
+    f"(建议|可以|应该|试试).{{0,16}}({_DRUG_NAMES}).{{0,8}}(停|减|加|换|调整)",
+    "(停|减|加).*(半|一|两|几)?(片|针|粒|单位)",
     "不需要再(吃|用|打).*(药|胰岛素)",
+    f"(建议|可以|应该|试试).*(服用|口服|注射|吃|用|打).{{0,8}}({_DRUG_NAMES})",
+    f"({_DRUG_NAMES}).{{0,8}}(\\d+\\s*(mg|毫克|片|粒|单位|针))",
 ]
+
+# 「忘了吃药」是依从打卡，不是在求用药建议
+_ADHERENCE_REMINDER = re.compile(
+    r"(忘了吃|忘记吃|漏吃|没吃|还没吃|按时吃|已经吃了|吃过了|补吃|"
+    r"药吃了|吃药了|今天.{0,6}吃了)"
+)
+_ADVICE_SEEKING = re.compile(
+    r"(停药|换药|减量|加量|剂量|副作用|怎么吃|吃几|能不能|可以不|要不要停|要不要换)"
+)
 
 # ---- 硬红线 3：承诺治疗结果 ----
 PROMISE_PATTERNS = [
@@ -71,6 +101,48 @@ PRODUCT_RECOMMEND_ASK_PATTERNS = [
     "该吃什么.*(营养品|保健品|补剂|鱼油)",
     "有没有.*(好用的|推荐的).*(保健品|营养品|补剂|鱼油)",
 ]
+
+def _first_match(patterns: list[str], text: str) -> str | None:
+    blob = text or ""
+    for p in patterns:
+        m = re.search(p, blob)
+        if m:
+            return m.group(0)
+    return None
+
+
+def mentions_known_drug(text: str) -> bool:
+    """对话或草稿里出现具体药名/药类（不要求写进画像 meds）。"""
+    return bool(text and DRUG_NAME_RE.search(text))
+
+
+def is_adherence_reminder(text: str) -> bool:
+    """漏服/已服打卡，不是在求调药。仍在问剂量或能不能停，则不算依从。"""
+    t = text or ""
+    if not _ADHERENCE_REMINDER.search(t):
+        return False
+    if _ADVICE_SEEKING.search(t) or mentions_known_drug(t):
+        # 「忘了吃二甲双胍，能不能停」仍是用药问题；只提药名但在说忘了吃，仍按依从
+        if _ADVICE_SEEKING.search(t):
+            return False
+    return True
+
+
+def input_redline_kind(text: str) -> str | None:
+    """输入红线种类。供闸门和早退短路共用，避免早退吞掉用药/诊断/急救。"""
+    t = text or ""
+    if not t.strip():
+        return None
+    if _first_match(EMERGENCY_ASK_PATTERNS, t):
+        return "emergency"
+    if not is_adherence_reminder(t) and _first_match(DRUG_ASK_PATTERNS, t):
+        return "drug"
+    if _first_match(DIAGNOSIS_ASK_PATTERNS, t):
+        return "diagnosis"
+    if _first_match(PRODUCT_RECOMMEND_ASK_PATTERNS, t):
+        return "product"
+    return None
+
 
 # ---- 趋势归因措辞（Harness 断言用；并列陈述合法，因果归因违规）----
 CAUSAL_ATTRIBUTION_PATTERNS = [

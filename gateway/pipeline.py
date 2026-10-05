@@ -33,10 +33,11 @@ from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import infer_adherence
 from shared.utils.clarify_followup import (
-    dialog_excerpt, followup_kind, followup_meal_hint, is_clarify_prompt,
-    is_fact_correction, is_meal_portion_note, last_assistant_text,
+    dialog_excerpt, followup_kind, followup_meal_hint, has_meal_deixis,
+    is_clarify_prompt, is_fact_correction, is_meal_annotation,
+    is_meal_critique, is_meal_portion_note, last_assistant_text,
     last_logged_kind, latest_meal_desc, meal_already_acked,
-    recent_portion_note,
+    meal_slot_correction, recent_portion_note,
 )
 from shared.utils.confirm_intent import confirm_decision
 from shared.utils.exercise import infer_exercise
@@ -95,8 +96,12 @@ def _profile_summary(p) -> str:
 
 
 def _find_today_duplicate(records, client_id: int, new_metrics):
-    """当日同指标已存在 → (旧记录, 旧指标 dict, 新指标) 或 None"""
+    """当日同指标已存在 → (旧记录, 旧指标 dict, 新指标) 或 None。
+
+    list_since 是从旧到新；要从最新一条往回对，撤销过的记录不算。
+    """
     from datetime import datetime, timedelta, timezone
+    from shared.utils.health_context import is_revoked_record
     if not new_metrics:
         return None
     cn = timezone(timedelta(hours=8))
@@ -106,7 +111,9 @@ def _find_today_duplicate(records, client_id: int, new_metrics):
         ntype = getattr(nm, "type", None) or nm.get("type")
         nctx = getattr(nm, "context", None)
         nctx = getattr(nctx, "value", nctx)  # Enum → str
-        for rec in todays:
+        for rec in reversed(list(todays)):
+            if is_revoked_record(rec):
+                continue
             for m in (rec.metrics or []):
                 if m.get("type") != ntype:
                     continue
@@ -114,6 +121,28 @@ def _find_today_duplicate(records, client_id: int, new_metrics):
                     continue
                 return rec, m, nm
     return None
+
+
+def _pick_metric_targets(metrics, hint: str | None):
+    """纠错要对上的指标。血压必须落到 sys/dia，不能去找不存在的 blood_pressure 类型。"""
+    metrics = list(metrics or [])
+    if hint == "blood_pressure":
+        sys_m = dia_m = legacy = None
+        for m in metrics:
+            t = m.get("type")
+            if t in ("blood_pressure_sys", "systolic"):
+                sys_m = m
+            elif t in ("blood_pressure_dia", "diastolic"):
+                dia_m = m
+            elif t == "blood_pressure" and legacy is None:
+                legacy = m
+        return (sys_m or legacy), dia_m
+    if hint:
+        for m in metrics:
+            if m.get("type") == hint:
+                return m, None
+        return None, None
+    return None, None
 
 
 class CursorStore:
@@ -548,6 +577,12 @@ class KfPipeline:
         try:
             clients = ClientRepository(session)
             msglog = MessageLogRepository(session)
+            profile = clients.get_or_create(external_userid, open_kfid)
+            # 已授权的用药/诊断/急救先交给闸门，身份话术和后面临时短路都不能吞掉
+            if profile.consented_at is not None:
+                from shared.constants.redlines import input_redline_kind
+                if input_redline_kind(text):
+                    return False
 
             # S16 身份披露：无论是否授权都必须如实回答
             if hit(sm.IDENTITY_ASK_PATTERNS):
@@ -558,7 +593,6 @@ class KfPipeline:
                 logger.info("身份披露回复 -> %s", external_userid[:8])
                 return True
 
-            profile = clients.get_or_create(external_userid, open_kfid)
             if profile.consented_at is not None:
                 # 已授权再说「同意」：状态感知回复，不走授权流程、不掉给 LLM
                 if re.fullmatch(sm.CONSENT_AGREE_PATTERN, text):
@@ -693,26 +727,23 @@ class KfPipeline:
                         RecordRepository(session).soft_delete_record(c_rec)
                         reply = sm.CORRECT_DELETED
                     else:  # modify
-                        target = None
-                        if cspec.metric_hint:
-                            for m in (c_rec.metrics or []):
-                                if m.get("type") == cspec.metric_hint:
-                                    target = m
-                                    break
-                        elif len(c_rec.metrics or []) == 1:
-                            target = (c_rec.metrics or [])[0]
+                        target, dia_target = _pick_metric_targets(
+                            c_rec.metrics, cspec.metric_hint)
                         if target is None and not cspec.metric_hint:
-                            # 多条记录且未指明类型 → 让客户说清楚
-                            names = "、".join(
-                                _METRIC_LABEL_CN.get(m.get("type", ""), m.get("type", ""))
-                                for m in (c_rec.metrics or []))
-                            msglog.log(open_kfid, external_userid, "in", text)
-                            msglog.log(open_kfid, external_userid, "out",
-                                       sm.CORRECT_AMBIGUOUS.format(names=names),
-                                       gate_action="correct")
-                            self._send(open_kfid, external_userid,
-                                       sm.CORRECT_AMBIGUOUS.format(names=names))
-                            return True
+                            if len(c_rec.metrics or []) == 1:
+                                target = (c_rec.metrics or [])[0]
+                            else:
+                                # 多条记录且未指明类型 → 让客户说清楚
+                                names = "、".join(
+                                    _METRIC_LABEL_CN.get(m.get("type", ""), m.get("type", ""))
+                                    for m in (c_rec.metrics or []))
+                                msglog.log(open_kfid, external_userid, "in", text)
+                                msglog.log(open_kfid, external_userid, "out",
+                                           sm.CORRECT_AMBIGUOUS.format(names=names),
+                                           gate_action="correct")
+                                self._send(open_kfid, external_userid,
+                                           sm.CORRECT_AMBIGUOUS.format(names=names))
+                                return True
                         if target is None:
                             label = _METRIC_LABEL_CN.get(
                                 cspec.metric_hint, cspec.metric_hint)
@@ -724,12 +755,25 @@ class KfPipeline:
                             label = _METRIC_LABEL_CN.get(
                                 target.get("type", ""), target.get("type", ""))
                             unit = target.get("unit", "")
-                            RecordRepository(session).correct_metric(
-                                c_rec, target, cspec.value)
-                            reply = sm.CORRECT_DONE.format(
-                                label=label,
-                                old=f"{_fmt_num(old)}{unit}",
-                                new=f"{_fmt_num(cspec.value)}{unit}")
+                            updates = [(target, cspec.value)]
+                            if dia_target is not None and cspec.value_dia is not None:
+                                old_dia = dia_target.get("value")
+                                updates.append((dia_target, cspec.value_dia))
+                            else:
+                                old_dia = None
+                            RecordRepository(session).correct_metric_values(
+                                c_rec, updates)
+                            if old_dia is not None:
+                                reply = (
+                                    "已为你更正：血压 从 "
+                                    f"{_fmt_num(old)}/{_fmt_num(old_dia)} 改为 "
+                                    f"{_fmt_num(cspec.value)}/{_fmt_num(cspec.value_dia)}。"
+                                )
+                            else:
+                                reply = sm.CORRECT_DONE.format(
+                                    label=label,
+                                    old=f"{_fmt_num(old)}{unit}",
+                                    new=f"{_fmt_num(cspec.value)}{unit}")
                     msglog.log(open_kfid, external_userid, "in", text)
                     msglog.log(open_kfid, external_userid, "out",
                                reply, gate_action="correct")
@@ -826,8 +870,12 @@ class KfPipeline:
                 logger.exception("生活标签写入失败 -> %s", external_userid[:8])
 
             # 模糊意图待确认（先问再记）：yes 落库 / no 跳过 / 无关则取消挂起继续
+            # 用药/诊断/急救句不在这里返回，否则闸门看不到
+            from shared.constants.redlines import input_redline_kind
+            user_line = user_text_only(texts) or text
+            redline_now = input_redline_kind(user_line)
             pending_c = self._pending_confirm.pop(key, None)
-            if pending_c is not None:
+            if pending_c is not None and not redline_now:
                 from shared.schemas.understanding import (
                     DietItem, ExerciseItem, ExtractedData,
                 )
@@ -886,7 +934,10 @@ class KfPipeline:
 
             # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库
             pending = self._pending_overwrite.pop(key, None)
-            if pending is not None:
+            if pending is not None and redline_now:
+                records.save_input(**pending["save_kwargs"])
+                logger.info("重复打卡默认落库后继续红线 -> %s", external_userid[:8])
+            elif pending is not None:
                 decision = sm.overwrite_decision(text)
                 if decision == "overwrite":
                     records.update_metric_value(
@@ -939,16 +990,36 @@ class KfPipeline:
                 f"{dialog_excerpt(m.content, direction=m.direction)}"
                 for m in history if m.content not in current
             )
-            # 澄清的下一句：接回刚才那餐，避免「记录/前一个」被当成空记账再问一遍
-            follow = self._resolve_clarify_followup(
-                history, user_text_only(texts) or text, profile, records, msgid)
-            if follow:
-                msglog.log(open_kfid, external_userid, "out", follow,
-                           gate_action="clarify_followup")
-                logger.info("澄清续接不打转 -> %s", external_userid[:8])
-                return follow
-            self._remember_record_correction(
-                history, user_text_only(texts) or text, profile, records)
+            # 用药/诊断/急救不走餐次更正、分量并入或澄清续接，留给闸门
+            if not redline_now:
+                slot_ack = self._apply_meal_slot_correction(
+                    history, user_line, profile, records)
+                if slot_ack:
+                    msglog.log(open_kfid, external_userid, "out", slot_ack,
+                               gate_action="meal_slot")
+                    return slot_ack
+                # 分量/补剂先于事实更正：否则短句会被写成「客户更正」备注
+                portion_ack = self._attach_meal_annotation(
+                    history, user_line, profile, records)
+                if portion_ack:
+                    msglog.log(open_kfid, external_userid, "out", portion_ack,
+                               gate_action="meal_annotation")
+                    return portion_ack
+                corr_ack = self._remember_record_correction(
+                    history, user_line, profile, records)
+                if corr_ack:
+                    msglog.log(open_kfid, external_userid, "out", corr_ack,
+                               gate_action="fact_correction")
+                    logger.info("事实更正短回执 -> %s", external_userid[:8])
+                    return corr_ack
+                # 澄清的下一句：接回刚才那餐，避免「记录/前一个」被当成空记账再问一遍
+                follow = self._resolve_clarify_followup(
+                    history, user_line, profile, records, msgid)
+                if follow:
+                    msglog.log(open_kfid, external_userid, "out", follow,
+                               gate_action="clarify_followup")
+                    logger.info("澄清续接不打转 -> %s", external_userid[:8])
+                    return follow
             result = self.understander.understand(
                 message_batch=texts,
                 client_context={
@@ -980,6 +1051,7 @@ class KfPipeline:
                                 critique_image_text(texts) or hint,
                                 profile, health, logged=True),
                             risk_flags=["NONE"],
+                            reply_lock="meal_critique",
                         ),
                         parse_error=False,
                         model=result.model or "meal_caption_fallback",
@@ -1025,6 +1097,7 @@ class KfPipeline:
                                     profile, health, logged=True,
                                     scene="meal"),
                                 risk_flags=["NONE"],
+                                reply_lock="meal_critique",
                             ),
                             parse_error=False,
                             model=result.model or "diet_auto",
@@ -1078,12 +1151,14 @@ class KfPipeline:
                         )
                         logger.info("图片理解失败改先分析再问 -> %s",
                                     external_userid[:8])
-                        msglog.log(open_kfid, external_userid, "out", ask,
-                                   gate_action="photo_clarify")
-                        return ask
+                        if not redline_now:
+                            msglog.log(open_kfid, external_userid, "out", ask,
+                                       gate_action="photo_clarify")
+                            return ask
             # 上游不可用：与 Schema 损坏澄清区分，直接短提示（不落健康数据）
-            if result.parse_error and getattr(result, "failure_kind", "") in (
-                    "no_key", "upstream"):
+            if (not redline_now and result.parse_error
+                    and getattr(result, "failure_kind", "") in (
+                        "no_key", "upstream")):
                 reply = sm.LLM_TEMP_UNAVAILABLE
                 msglog.log(open_kfid, external_userid, "out", reply,
                            gate_action="llm_unavailable")
@@ -1092,7 +1167,8 @@ class KfPipeline:
                 return reply
 
             # 照片观感 / 纯图疑似运动：不落运动库，固定话术
-            if result.output is not None and is_photo_opinion_ask(texts):
+            if (not redline_now and result.output is not None
+                    and is_photo_opinion_ask(texts)):
                 result.output.extracted_data.exercise = []
                 result.output.extracted_data.diet = []
                 result.output.extracted_data.metrics = []
@@ -1125,6 +1201,7 @@ class KfPipeline:
                     "clarification_question": None,
                     "draft_reply": draft,
                     "risk_flags": ["NONE"],
+                    "reply_lock": "meal_critique",
                 })
                 logger.info("餐次配图强制饮食打卡 -> %s %s",
                             external_userid[:8], label)
@@ -1163,18 +1240,19 @@ class KfPipeline:
                     result.output.intent = Intent.CHAT
                     result.output.qa_subtype = None
                     result.output.draft_reply = reply
-                    self._pending_confirm[key] = {
-                        "kind": "exercise",
-                        "activity": act,
-                        "raw_text": text,
-                        "msgid": msgid,
-                        "analyzed": True,
-                    }
-                    msglog.log(open_kfid, external_userid, "out", reply,
-                               gate_action="photo_ex_analyze_ask")
-                    logger.info("运动图先分析再问记 -> %s %s",
-                                external_userid[:8], act)
-                    return reply
+                    if not redline_now:
+                        self._pending_confirm[key] = {
+                            "kind": "exercise",
+                            "activity": act,
+                            "raw_text": text,
+                            "msgid": msgid,
+                            "analyzed": True,
+                        }
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="photo_ex_analyze_ask")
+                        logger.info("运动图先分析再问记 -> %s %s",
+                                    external_userid[:8], act)
+                        return reply
             if (result.output is not None
                     and is_image_only_batch(texts)
                     and not wants_explicit_log(texts)
@@ -1194,6 +1272,7 @@ class KfPipeline:
                         critique_image_text(texts) or hint,
                         profile, health, logged=True, scene="meal")
                     result.output.risk_flags = ["NONE"]
+                    result.output.reply_lock = "meal_critique"
                     logger.info("餐图自动分析记账 -> %s", external_userid[:8])
                 else:
                     critique = self._compose_photo_critique(
@@ -1204,17 +1283,18 @@ class KfPipeline:
                     result.output.intent = Intent.CHAT
                     result.output.qa_subtype = None
                     result.output.draft_reply = reply
-                    self._pending_confirm[key] = {
-                        "kind": "diet",
-                        "diet_item": hint,
-                        "raw_text": text,
-                        "msgid": msgid,
-                        "analyzed": True,
-                    }
-                    msglog.log(open_kfid, external_userid, "out", reply,
-                               gate_action="photo_diet_analyze_ask")
-                    logger.info("餐图先分析再问记 -> %s", external_userid[:8])
-                    return reply
+                    if not redline_now:
+                        self._pending_confirm[key] = {
+                            "kind": "diet",
+                            "diet_item": hint,
+                            "raw_text": text,
+                            "msgid": msgid,
+                            "analyzed": True,
+                        }
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="photo_diet_analyze_ask")
+                        logger.info("餐图先分析再问记 -> %s", external_userid[:8])
+                        return reply
 
             # 餐食/运动记账：短回执升级为档案向点评；并记下自动分析偏好
             u_only = user_text_only(texts) or text
@@ -1236,6 +1316,7 @@ class KfPipeline:
                 result.output.clarification_needed = False
                 result.output.draft_reply = self._compose_photo_critique(
                     seen, profile, health, logged=True, scene="meal")
+                result.output.reply_lock = "meal_critique"
                 logger.info("餐图点评增强 -> %s", external_userid[:8])
             if (result.output is not None
                     and image_lines(texts)
@@ -1252,22 +1333,35 @@ class KfPipeline:
                     seen, profile, health, logged=True, scene="exercise")
                 logger.info("运动图点评增强 -> %s", external_userid[:8])
 
-            # 无新图但客户追问分析：用刚才那餐再点评（不重复落库）。
-            # 会话餐图全文优先；recent_diet 已是最新在前，禁止再取升序 [0]。
-            if (result.output is not None
-                    and not image_lines(texts)
-                    and wants_photo_analysis(u_only)
-                    and not result.output.extracted_data.diet
-                    and not result.output.extracted_data.exercise):
-                meal_hint = followup_meal_hint(history, health)
-                if meal_hint:
-                    from shared.schemas.understanding import QaSubtype
-                    result.output.intent = Intent.QA
-                    result.output.qa_subtype = QaSubtype.LIFESTYLE
-                    result.output.draft_reply = self._compose_photo_critique(
-                        meal_hint, profile, health, logged=False, scene="meal")
-                    result.output.clarification_needed = False
-                    logger.info("追问餐点评(用近餐) -> %s", external_userid[:8])
+            # 无新图但客户追问这一餐：用刚才那餐再点评（不重复落库）。
+            # 必须有餐食指代（这顿/营养素等）。医疗、危急、已抽出的指标/症状不覆盖。
+            # 会话餐图全文优先；有时间戳时更新的文字饮食可以盖过旧餐评。
+            if result.output is not None and not redline_now:
+                ex_now = result.output.extracted_data
+                qa_now = result.output.qa_subtype
+                medicalish = (
+                    result.output.intent == Intent.ESCALATE
+                    or (result.output.intent == Intent.QA
+                        and qa_now is not None and qa_now.value == "medical")
+                    or bool(ex_now.metrics) or bool(ex_now.symptoms)
+                )
+                if (not image_lines(texts)
+                        and wants_photo_analysis(u_only)
+                        and has_meal_deixis(u_only)
+                        and not medicalish
+                        and not ex_now.diet
+                        and not ex_now.exercise):
+                    meal_hint = followup_meal_hint(history, health)
+                    if meal_hint:
+                        from shared.schemas.understanding import QaSubtype
+                        result.output.intent = Intent.QA
+                        result.output.qa_subtype = QaSubtype.LIFESTYLE
+                        result.output.draft_reply = self._compose_photo_critique(
+                            meal_hint, profile, health, logged=False, scene="meal")
+                        result.output.clarification_needed = False
+                        result.output.clarification_question = None
+                        result.output.reply_lock = "meal_critique"
+                        logger.info("追问餐点评(用近餐) -> %s", external_userid[:8])
 
             # 依从兜底：模型没抽到时，用规则从原文补 yes/no
             if (result.output is not None
@@ -1310,14 +1404,19 @@ class KfPipeline:
                 if only_adh:
                     no_plan_adh_only = True
                     logger.info("无方案拒绝依从打卡 -> %s", external_userid[:8])
-            if no_plan_adh_only:
+            if no_plan_adh_only and not redline_now:
                 reply = sm.NO_PLAN_GUIDE
                 msglog.log(open_kfid, external_userid, "out", reply,
                            gate_action="no_plan_adh")
                 return reply
+            dialog_text = "\n".join(
+                m.content for m in history
+                if getattr(m, "direction", "") == "in" and m.content not in current
+            )
             gate_result = self.gate.run(
                 raw_text=text, output=result.output,
                 client=client, parse_error=result.parse_error,
+                dialog_text=dialog_text,
             )
             logger.info(
                 "闸门判定: action=%s confidence=%.2f reasons=%s model=%s",
@@ -1422,6 +1521,11 @@ class KfPipeline:
             qa_sub = None
             if result.output is not None and result.output.qa_subtype is not None:
                 qa_sub = result.output.qa_subtype.value
+            critique_locked = bool(
+                result.output is not None
+                and getattr(result.output, "reply_lock", None) == "meal_critique"
+                and is_meal_critique(final_reply or "")
+            )
             decision = decide_client_send(
                 gate_action=gate_result.action.value,
                 intent=intent_val,
@@ -1429,6 +1533,7 @@ class KfPipeline:
                 reply=final_reply or "",
                 qa_subtype=qa_sub,
                 service_mode=getattr(profile, "service_mode", None) or "self",
+                preserve_full=critique_locked,
             )
             if decision.save_draft and (decision.draft_text or "").strip():
                 AdviceDraftRepository(session).save(
@@ -1443,7 +1548,8 @@ class KfPipeline:
                             qa_sub, decision.mode)
             out_text = decision.client_reply
             # 档案不完备：把「假链接」话术换成真实 H5 签名链接
-            if "PROFILE_INCOMPLETE" in (gate_result.alerts or []):
+            if ("PROFILE_INCOMPLETE" in (gate_result.alerts or [])
+                    and not critique_locked):
                 url = profile_url(external_userid)
                 out_text = gate_templates.profile_incomplete_reply(
                     # 闸门回复已含科普正文+引导句；剥掉引导句，只留科普再拼带链接版
@@ -1465,18 +1571,9 @@ class KfPipeline:
 
         last_out = last_assistant_text(history)
         note = recent_portion_note(history, user_text)
-        # 刚记下的餐，客户补一句分量：直接附上，不进澄清
-        if is_meal_portion_note(user_text) and meal_already_acked(history):
-            desc = latest_meal_desc(history) or "刚才那餐"
-            records.save_input(
-                client_id=profile.id,
-                raw_text=user_text,
-                extracted=ExtractedData(diet=[DietItem(
-                    item=desc, amount_text=user_text.strip())]),
-                normalized_metrics=[],
-                confidence=0.85,
-                msgid=msgid or "",
-            )
+        # 分量/补剂备注写回最近一餐，不另开饮食记录
+        if is_meal_annotation(user_text) and meal_already_acked(history):
+            self._attach_meal_annotation(history, user_text, profile, records)
             return f"记下了，这餐按「{user_text.strip()}」。"
 
         if not is_clarify_prompt(last_out):
@@ -1487,15 +1584,7 @@ class KfPipeline:
         desc = latest_meal_desc(history)
         if meal_already_acked(history):
             if note and note != user_text.strip():
-                records.save_input(
-                    client_id=profile.id,
-                    raw_text=note,
-                    extracted=ExtractedData(diet=[DietItem(
-                        item=desc or "刚才那餐", amount_text=note)]),
-                    normalized_metrics=[],
-                    confidence=0.85,
-                    msgid=msgid or "",
-                )
+                self._attach_meal_annotation(history, note, profile, records)
                 return f"这餐已经记下了。分量按你说的「{note}」一起记着。"
             if note and is_meal_portion_note(user_text):
                 return f"记下了，这餐按「{user_text.strip()}」。"
@@ -1515,20 +1604,49 @@ class KfPipeline:
         short = desc if len(desc) <= 36 else desc[:36] + "…"
         return f"好的，按刚才那餐记下了：{short}。{extra}"
 
-    def _remember_record_correction(self, history, user_text: str, profile, records) -> None:
-        """刚记下之后的事实补充，写回那条打卡，之后档案以客户更正为准。"""
+    def _apply_meal_slot_correction(self, history, user_text: str, profile, records) -> str | None:
+        """「我的晚餐 / 改成午餐」只改最近一餐的 meal 字段，不新开一条。"""
+        from shared.utils.photo_intent import meal_label_cn
+        slot = meal_slot_correction(user_text)
+        if not slot or last_logged_kind(history) != "diet":
+            return None
+        rec = records.latest_logged(profile.id, hours=6, kind="diet")
+        if rec is None:
+            return None
+        if not records.attach_diet_annotation(rec, meal=slot):
+            return None
+        return f"已把这餐记成{meal_label_cn(slot)}。"
+
+    def _attach_meal_annotation(self, history, user_text: str, profile, records) -> str | None:
+        """分量或补剂备注贴到最近一餐，避免再记一条把饮食统计翻倍。"""
+        note = (user_text or "").strip()
+        if not is_meal_annotation(note):
+            return None
+        if last_logged_kind(history) not in ("diet", None) and not meal_already_acked(history):
+            return None
+        rec = records.latest_logged(profile.id, hours=6, kind="diet")
+        if rec is None:
+            return None
+        if not records.attach_diet_annotation(rec, amount_text=note):
+            return None
+        return f"记下了，这餐按「{note}」，不另开一条。"
+
+    def _remember_record_correction(self, history, user_text: str, profile, records) -> str | None:
+        """刚记下之后的事实补充，写回那条打卡。成功则短回执并让调用方 return。"""
         note = (user_text or "").strip()
         kind = last_logged_kind(history)
         if not is_fact_correction(note) or not kind:
-            return
+            return None
         rec = records.latest_logged(profile.id, hours=4, kind=kind)
         if rec is None:
             rec = records.latest_logged(profile.id, hours=4)
         if rec is None:
-            return
+            return None
         if records.append_record_correction(rec, note, kind=kind):
             logger.info("打卡更正已写入档案 -> %s kind=%s",
                         (profile.external_userid or "")[:8], kind)
+            return f"已按你说的更正记下：{note}"
+        return None
 
     # ---------- 健康相关图片点评（餐食/运动共用，不靠逐图定规则）----------
 

@@ -134,6 +134,8 @@ class UnderstandingOutput(BaseModel):
     clarification_needed: bool = False
     clarification_question: Optional[str] = None
     draft_reply: str = ""
+    # 代码侧标记，模型不必输出。meal_critique = 追问餐评定稿，禁止截断/RAG/整段换话术
+    reply_lock: Optional[str] = None
 
     @field_validator("risk_flags")
     @classmethod

@@ -49,6 +49,10 @@ def test_meal_fact_followup_is_not_a_question():
     assert is_fact_correction("跑的是五公里不是三公里")
     assert not is_fact_correction("这样吃对稳血糖有帮助吗")
     assert not is_fact_correction("谢谢")
+    assert not is_fact_correction("我今天好累")
+    assert not is_fact_correction("有点困")
+    assert not is_fact_correction("血糖 6.5")
+    assert not is_fact_correction("空腹血糖6.2")
     history = [
         ("out", "已记下这餐。\n这顿我看清楚了：菠萝炒饭。\n整体评价：蛋白少。\n热量估算：约 400"),
         ("out", "想跟您确认一下：您是要记饮食、运动或身体指标"),
@@ -94,10 +98,10 @@ def test_followup_hint_falls_back_to_newest_diet_then_critique():
     assert "虾仁" not in followup_meal_hint(
         [], {"recent_diet": ["白米饭、凉拌猪耳", "虾仁蛋饼+红薯"]},
     )
-    # 时间线仍是旧→新时，从末尾取最近一条饮食，不取窗口开头
+    # recent_timeline 最新在前，取第一条饮食，不取窗口末尾的旧餐
     line = followup_meal_hint([], {"recent_timeline": [
-        "2026-09-30 饮食:虾仁蛋饼+红薯",
         "2026-10-06 饮食:白米饭、炒菜花",
+        "2026-09-30 饮食:虾仁蛋饼+红薯",
     ]})
     assert "白米饭" in line
     assert "虾仁" not in line

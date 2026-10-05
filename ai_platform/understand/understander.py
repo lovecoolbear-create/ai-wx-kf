@@ -38,6 +38,24 @@ _DEFAULT_READ_S = 15.0
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
 
+_TIME_UNIT_TAIL = re.compile(r"\s*(?:个)?(?:月|年|天|日|周|小时|分钟|分)")
+
+
+def _number_is_duration(text: str, match: re.Match, group: int = 1) -> bool:
+    """数字紧挨着「个月/年/天」时是时间，不是血糖或体重读数。"""
+    end = match.end(group)
+    return bool(_TIME_UNIT_TAIL.match(text[end:end + 6]))
+
+
+def _metric_number_match(text: str, *patterns: str) -> re.Match | None:
+    for pat in patterns:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            if _number_is_duration(text, m, 1):
+                continue
+            return m
+    return None
+
+
 def _clean_critique_text(raw: str) -> str:
     """去掉模型偶尔包的代码块/引号；保留分段换行。"""
     t = (raw or "").strip()
@@ -339,15 +357,14 @@ class Understander:
         if not text.strip():
             return result
 
-        # 当前句显式指标 → (type, value, unit)；只认本句原文，不读 session
+        # 当前句显式指标 → (type, value, unit)；只认本句原文，不读 session。
+        # 词和数字必须挨近，且数字后面不能是「个月/年/天」这类时间单位。
         explicit: list[tuple[str, float, str]] = []
-        weight_m = re.search(
-            r"体重[^0-9]{0,8}(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)?",
-            text, re.IGNORECASE)
-        if not weight_m:
-            weight_m = re.search(
-                r"(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)[^。\n]{0,6}体重",
-                text, re.IGNORECASE)
+        weight_m = _metric_number_match(
+            text,
+            r"体重[^0-9]{0,4}(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)?",
+            r"(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)[^。\n]{0,4}体重",
+        )
         if weight_m:
             val = float(weight_m.group(1))
             unit = (weight_m.group(2) or "kg").lower()
@@ -355,18 +372,16 @@ class Understander:
                 unit = "kg"
             explicit.append(("weight", val, unit))
 
-        glu_m = re.search(
-            r"(?:空腹|餐后)?血糖[^0-9]{0,8}(\d+(?:\.\d+)?)",
-            text)
-        if not glu_m:
-            glu_m = re.search(
-                r"(\d+(?:\.\d+)?)\s*(?:mmol/?L|mmoll)?[^。\n]{0,6}(?:空腹|餐后)?血糖",
-                text, re.IGNORECASE)
+        glu_m = _metric_number_match(
+            text,
+            r"(?:空腹|餐后)?血糖[^0-9]{0,4}(\d+(?:\.\d+)?)",
+            r"(\d+(?:\.\d+)?)\s*(?:mmol/?L|mmoll)?[^。\n]{0,4}(?:空腹|餐后)?血糖",
+        )
         if glu_m:
             explicit.append(("blood_glucose", float(glu_m.group(1)), "mmol/L"))
 
-        bp_m = re.search(
-            r"血压[^0-9]{0,8}(\d{2,3})\s*[/／]\s*(\d{2,3})", text)
+        bp_m = _metric_number_match(
+            text, r"血压[^0-9]{0,4}(\d{2,3})\s*[/／]\s*(\d{2,3})")
         if bp_m:
             explicit.append(("blood_pressure_sys", float(bp_m.group(1)), "mmHg"))
             explicit.append(("blood_pressure_dia", float(bp_m.group(2)), "mmHg"))

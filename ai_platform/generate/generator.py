@@ -89,6 +89,11 @@ class ReplyGenerator:
             return gate_result.reply
 
         intent = understanding_output.intent.value if understanding_output else None
+        # 追问餐评是定稿：不注入 RAG，也不被受控话题话术整段换掉
+        if (understanding_output is not None
+                and getattr(understanding_output, "reply_lock", None) == "meal_critique"
+                and action == GateAction.ALLOW):
+            return gate_result.reply
 
         # 闲聊 / 跑题：固定短挡，不陪聊游戏八卦（省调用也守定位）
         if intent == "chat" and action == GateAction.ALLOW:
