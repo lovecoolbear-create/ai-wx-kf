@@ -69,6 +69,30 @@ def test_empty_records_no_invented_metrics():
     assert h["plan"] is None
 
 
+def test_recent_diet_newest_first():
+    """90 天窗口里的饮食按新到旧；[0] 是刚记下的那餐，不是最早一餐。"""
+    records = [
+        rec(60, diet=[{"item": "虾仁蛋饼+红薯"}]),
+        rec(0, diet=[{"item": "白米饭、凉拌猪耳、炒菜花"}]),
+        rec(30, diet=[{"item": "燕麦"}]),
+    ]
+    h = build_health_context(SimpleNamespace(), records)
+    assert h["recent_diet"][0] == "白米饭、凉拌猪耳、炒菜花"
+    assert h["recent_diet"][-1] == "虾仁蛋饼+红薯"
+    assert h["recent_diet"].index("燕麦") > 0
+    assert "最近一餐" in h["note"]
+
+
+def test_recent_diet_dedupes_keeping_newest_slot():
+    records = [
+        rec(10, diet=[{"item": "燕麦"}]),
+        rec(1, diet=[{"item": "白米饭"}]),
+        rec(0, diet=[{"item": "燕麦"}]),
+    ]
+    h = build_health_context(SimpleNamespace(), records)
+    assert h["recent_diet"] == ["燕麦", "白米饭"]
+
+
 def test_does_not_invent_missing_metric():
     records = [rec(1, [{"type": "weight", "value": 70}])]
     h = build_health_context(SimpleNamespace(), records)
