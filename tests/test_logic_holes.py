@@ -227,6 +227,22 @@ def test_meal_critique_keeps_seven_sections_and_is_not_mangled():
 
 # ---------- A18 / R2 ----------
 
+def test_newer_text_meal_beats_older_session_image():
+    old = datetime.now(UTC) - timedelta(hours=3)
+    new = datetime.now(UTC) - timedelta(minutes=5)
+    history = [SimpleNamespace(
+        direction="in",
+        content="[图片] 虾仁蛋饼配红薯",
+        created_at=old,
+    )]
+    hint = followup_meal_hint(history, {
+        "recent_diet": ["白米饭、炒菜花"],
+        "recent_diet_at": new.isoformat(),
+    })
+    assert hint.startswith("白米饭")
+    assert "虾仁" not in hint
+
+
 def test_newer_text_meal_beats_old_critique():
     old = datetime.now(UTC) - timedelta(hours=5)
     new = datetime.now(UTC) - timedelta(minutes=10)
@@ -307,6 +323,12 @@ def test_today_duplicate_matches_newest():
 
 def test_nutrition_powder_is_a_correction_not_a_nutrient_question():
     assert is_fact_correction("营养粉不是奶粉")
+    assert is_fact_correction("那盘其实是鸡胸")
+    assert is_fact_correction("表面橙色的是肉松")
+    assert not is_fact_correction("我今天好累")
+    assert not is_fact_correction("有点困")
+    assert not is_fact_correction("血糖 6.5")
+    assert not is_fact_correction("空腹血糖6.2")
     assert not is_fact_correction("总结营养素")
     assert not is_fact_correction("总结下这顿饭有哪些营养素")
     assert meal_slot_correction("我的晚餐") == "dinner"
@@ -473,6 +495,90 @@ def test_fact_correction_short_ack_and_meal_slot(monkeypatch):
         assert rec.diet[0].get("meal") == "dinner"
         rows = [r for r in RecordRepository(s).list_for_client(pid) if r.diet]
         assert len(rows) == 1
+    finally:
+        s.close()
+
+
+def _seed_acked_meal():
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        RecordRepository(s).save_input(
+            client_id=profile.id, raw_text="菠萝炒饭",
+            extracted=ExtractedData(diet=[DietItem(item="菠萝炒饭", meal="lunch")]),
+            normalized_metrics=[], confidence=0.9, msgid="meal",
+        )
+        MessageLogRepository(s).log(
+            KF, USER, "out",
+            "已记下这餐。\n这顿我看清楚了：菠萝炒饭。\n整体评价：蛋白少。\n热量估算：约 400",
+        )
+        return profile.id
+    finally:
+        s.close()
+
+
+def test_chatter_after_meal_is_not_a_correction(monkeypatch):
+    chat = UnderstandingOutput(intent="chat", extracted_data=ExtractedData(),
+                               draft_reply="先休息一下")
+    pipe, stub = _pipe(monkeypatch, chat)
+    pid = _seed_acked_meal()
+    _say(pipe, "我今天好累", "m-tired")
+    assert stub.calls >= 1
+    assert not any("更正记下" in m for m in pipe.kf.sent)
+    s = db.get_session()
+    try:
+        rec = RecordRepository(s).latest_with_diet(pid)
+        assert "好累" not in (rec.diet[0].get("note") or "")
+        assert "客户更正" not in (rec.diet[0].get("note") or "")
+    finally:
+        s.close()
+
+
+def test_glucose_checkin_after_meal_is_not_a_correction(monkeypatch):
+    out = UnderstandingOutput(
+        intent="input",
+        extracted_data=ExtractedData(metrics=[
+            Metric(type="blood_glucose", value=6.5, unit="mmol/L"),
+        ]),
+        draft_reply="已记下血糖 6.5。",
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    pid = _seed_acked_meal()
+    _say(pipe, "血糖 6.5", "m-glu")
+    assert stub.calls >= 1
+    assert not any("更正记下" in m for m in pipe.kf.sent)
+    s = db.get_session()
+    try:
+        rec = RecordRepository(s).latest_with_diet(pid)
+        assert "客户更正" not in (rec.diet[0].get("note") or "")
+        rows = RecordRepository(s).list_for_client(pid)
+        glucoses = [
+            m for r in rows for m in (r.metrics or [])
+            if m.get("type") == "blood_glucose" and m.get("value") == 6.5
+        ]
+        assert glucoses
+    finally:
+        s.close()
+
+
+def test_real_corrections_still_rewrite_the_meal(monkeypatch):
+    chat = UnderstandingOutput(intent="chat", extracted_data=ExtractedData(),
+                               draft_reply="模型不该再点评")
+    pipe, stub = _pipe(monkeypatch, chat)
+    pid = _seed_acked_meal()
+    _say(pipe, "那盘其实是鸡胸", "m-chicken")
+    _say(pipe, "营养粉不是奶粉", "m-powder")
+    assert stub.calls == 0
+    assert any("更正记下" in m and "鸡胸" in m for m in pipe.kf.sent)
+    assert any("更正记下" in m and "营养粉" in m for m in pipe.kf.sent)
+    s = db.get_session()
+    try:
+        rec = RecordRepository(s).latest_with_diet(pid)
+        note = rec.diet[0].get("note") or ""
+        assert "那盘其实是鸡胸" in note
+        assert "营养粉不是奶粉" in note
+        diets = [r for r in RecordRepository(s).list_for_client(pid) if r.diet]
+        assert len(diets) == 1
     finally:
         s.close()
 

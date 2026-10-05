@@ -49,6 +49,10 @@ def test_meal_fact_followup_is_not_a_question():
     assert is_fact_correction("跑的是五公里不是三公里")
     assert not is_fact_correction("这样吃对稳血糖有帮助吗")
     assert not is_fact_correction("谢谢")
+    assert not is_fact_correction("我今天好累")
+    assert not is_fact_correction("有点困")
+    assert not is_fact_correction("血糖 6.5")
+    assert not is_fact_correction("空腹血糖6.2")
     history = [
         ("out", "已记下这餐。\n这顿我看清楚了：菠萝炒饭。\n整体评价：蛋白少。\n热量估算：约 400"),
         ("out", "想跟您确认一下：您是要记饮食、运动或身体指标"),

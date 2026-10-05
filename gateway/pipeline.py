@@ -1051,6 +1051,7 @@ class KfPipeline:
                                 critique_image_text(texts) or hint,
                                 profile, health, logged=True),
                             risk_flags=["NONE"],
+                            reply_lock="meal_critique",
                         ),
                         parse_error=False,
                         model=result.model or "meal_caption_fallback",
@@ -1096,6 +1097,7 @@ class KfPipeline:
                                     profile, health, logged=True,
                                     scene="meal"),
                                 risk_flags=["NONE"],
+                                reply_lock="meal_critique",
                             ),
                             parse_error=False,
                             model=result.model or "diet_auto",
@@ -1199,6 +1201,7 @@ class KfPipeline:
                     "clarification_question": None,
                     "draft_reply": draft,
                     "risk_flags": ["NONE"],
+                    "reply_lock": "meal_critique",
                 })
                 logger.info("餐次配图强制饮食打卡 -> %s %s",
                             external_userid[:8], label)
@@ -1269,6 +1272,7 @@ class KfPipeline:
                         critique_image_text(texts) or hint,
                         profile, health, logged=True, scene="meal")
                     result.output.risk_flags = ["NONE"]
+                    result.output.reply_lock = "meal_critique"
                     logger.info("餐图自动分析记账 -> %s", external_userid[:8])
                 else:
                     critique = self._compose_photo_critique(
@@ -1312,6 +1316,7 @@ class KfPipeline:
                 result.output.clarification_needed = False
                 result.output.draft_reply = self._compose_photo_critique(
                     seen, profile, health, logged=True, scene="meal")
+                result.output.reply_lock = "meal_critique"
                 logger.info("餐图点评增强 -> %s", external_userid[:8])
             if (result.output is not None
                     and image_lines(texts)

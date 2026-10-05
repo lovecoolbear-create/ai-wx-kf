@@ -95,18 +95,26 @@ _MEAL_SLOT_LABEL = re.compile(
 # 「营养粉不是奶粉」是在改事实；「总结营养素」才是追问
 _NEGATION_FIX = re.compile(r"(不是|并非|其实是|应该是|改成|改为)")
 _NUTRIENT_ASK = re.compile(r"营养素|营养成分|哪些营养")
+# 只认改口/指认。闲聊和打卡不能因为「不是问句」就被写成客户更正。
+_CORRECTION_CUE = re.compile(
+    r"(不是|并非|其实是|应该是|改成|改为|记成|的是)"
+)
 
 
 def is_fact_correction(user_text: str) -> bool:
-    """刚记账之后，客户在补充或改事实。问法、点评、餐次标签不算。"""
+    """刚记账之后的改口。必须命中更正措辞，闲聊和指标打卡不算。"""
     t = (user_text or "").strip()
     if not t or len(t) > 80:
         return False
     if t in {"好的", "谢谢", "嗯", "哦", "收到", "知道了", "是的", "不是"}:
         return False
     # 餐次标签走单独的 meal 字段更新，不写成「客户更正」备注。
-    # 分量/补剂备注贴到 amount，不能被宽泛的事实更正抢走。
+    # 分量/补剂备注贴到 amount，不能被事实更正抢走。
     if meal_slot_correction(t) or is_meal_annotation(t):
+        return False
+    # 「血糖 6.5」是打卡，写进备注会挡住指标链路
+    from shared.utils.selfquery import _has_metric_reading
+    if _has_metric_reading(t):
         return False
     # 总结营养素 / 分析这餐是追问。否定句（营养粉不是奶粉）仍是更正，
     # 不能因为句子里有「营养」就整句丢掉。
@@ -119,7 +127,7 @@ def is_fact_correction(user_text: str) -> bool:
         return False
     if t.endswith(("吗", "？", "?")):
         return False
-    return True
+    return bool(_CORRECTION_CUE.search(t))
 
 
 _SLOT_WORDS = (
