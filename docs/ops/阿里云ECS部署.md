@@ -147,7 +147,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://kf.你的域名.com/docs
 | 误区 | 实情 |
 |---|---|
 | 防抖必须装 Redis | **错。** 管道写死 `InMemoryBackend()`，空 `REDIS_URL` 能跑；Redis 是预留生产后端，MVP 不装 |
-| VL 模型还停在 `qwen-vl-max`、10-10 必爆 | **过时。** 已切 `qwen3-vl-plus`（失败降 `qwen3.7-plus`），见 `understander.PRIMARY_VL`，不用再改 |
+| VL 模型还停在 `qwen-vl-max` 或 `qwen3-vl-plus` | 代码默认已是 `qwen3.8-max`（失败降 `qwen3.7-plus`）。ECS `.env` 若写了 `DASHSCOPE_VL_MODEL=qwen3-vl-plus` 会盖住默认，改成 `qwen3.8-max` 或删掉该行 |
 | 用 gunicorn 跑 | **不是现成骨架。** 当前 `python -m gateway.webhook.main` 单进程 uvicorn；上线先 systemd+uvicorn，gunicorn 后续再考虑 |
 
 ---

@@ -62,6 +62,81 @@ def diet_hint_from_texts(texts: list[str]) -> str:
     return "饮食"
 
 
+def image_descriptions(texts: list[str]) -> str:
+    """完整识图文本（不截成记账短标签），供餐图/运动图点评。"""
+    parts: list[str] = []
+    for line in image_lines(texts):
+        desc = line.replace("[图片]", "", 1).strip()
+        if desc:
+            parts.append(desc)
+    return "\n".join(parts)
+
+
+def critique_image_text(texts: list[str]) -> str:
+    """点评优先用完整描述；没有图时才退回 40 字记账标签。"""
+    return image_descriptions(texts) or diet_hint_from_texts(texts)
+
+
+# 客户原文里的餐次/吃饭，用来在识图前就走餐食细描述
+_MEAL_CONTEXT = re.compile(
+    r"(早餐|早饭|午餐|午饭|晚餐|晚饭|宵夜|夜宵|加餐|"
+    r"这顿|这餐|吃饭|餐食|饭菜|点评这餐|分析这餐)"
+)
+
+# 客户原文里的运动，非餐图继续走短描述
+_EXERCISE_CONTEXT = re.compile(
+    r"(运动|锻炼|健身|跑步|慢跑|骑车|骑行|瑜伽|深蹲|哑铃|"
+    r"举铁|打球|游泳|徒步|跳绳)"
+)
+
+# 短描述里的饭菜信号。单独的「餐食」两个字太容易被「不是餐食」误触发，
+# 所以分诊提示词要求饭菜以「饭菜：」开头，这里同时认外观词。
+_MEAL_DESC = re.compile(
+    r"(饭菜|菜品|食物|食品|吃的|几盘|一盘|一碗|"
+    r"菜|饭|面|肉|鱼|虾|蛋|汤|粥|主食|蔬菜|"
+    r"酱|菇|椒|米饭|面条|包子|馒头|水果|沙拉|牛奶|面包)"
+)
+
+_NON_MEAL_DESC = re.compile(
+    r"(体检|化验单|检验报告|血糖仪|血压计|体重秤|"
+    r"健身房|骑行|跑步|瑜伽|哑铃|游泳|徒步)"
+)
+
+
+def meal_vl_preferred(context: str) -> bool | None:
+    """识图前能否从客户原文判断。
+
+    True：餐食细描述。False：短描述。None：先短描述，再看要不要升级。
+    """
+    t = (context or "").strip()
+    if not t:
+        return None
+    meal = bool(_MEAL_CONTEXT.search(t))
+    exercise = bool(_EXERCISE_CONTEXT.search(t))
+    if meal:
+        return True
+    if exercise:
+        return False
+    return None
+
+
+def description_looks_like_meal(desc: str) -> bool:
+    """短描述是否像饭菜，从而值得再跑一遍餐食细描述。"""
+    d = (desc or "").strip()
+    if not d:
+        return False
+    if re.search(r"不是饭菜|非饭菜|不是餐", d):
+        return False
+    if "饭菜：" in d or d.startswith("饭菜"):
+        return True
+    if _NON_MEAL_DESC.search(d) and not re.search(r"(几盘|一盘|一碗|饭菜)", d):
+        return False
+    if desc_suggests_exercise([f"[图片] {d}"]) and not re.search(
+            r"(盘|碗|菜|饭|汤)", d):
+        return False
+    return bool(_MEAL_DESC.search(d))
+
+
 def user_text_only(texts: list[str]) -> str:
     """去掉 VL 图片描述行，只留客户原文。"""
     return "\n".join(

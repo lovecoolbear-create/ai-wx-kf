@@ -146,7 +146,7 @@ confidence = w1 × schema_completeness     # 必填字段覆盖率（0~1）
 | 项 | 值 |
 |---|---|
 | 轻理解（纯文本打卡/短咨询） | qwen-plus，temperature=0.1，response_format=json_object |
-| 复杂/多模态（图片、体检单、长批次） | qwen3-vl-plus（失败降 qwen3.7-plus），temperature=0.1 |
+| 复杂/多模态（图片、体检单、长批次） | qwen3.8-max（失败降 qwen3.7-plus），餐图细描述 temperature=0.2；体检/产品 JSON temperature=0.1 |
 | 备用 | qwen-max（Plus 不可用时整体降级接管文本链路） |
 | 超时 | 8s，超时按 Schema 损坏处理（澄清兜底） |
 
