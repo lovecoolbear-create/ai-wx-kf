@@ -20,7 +20,9 @@ from typing import Optional
 
 import httpx
 
-from ai_platform.understand.vl_models import PRIMARY_VL, vl_model_chain, VL_EXTRA_BODY
+from ai_platform.understand.vl_models import (
+    PRIMARY_VL, vl_model_chain, with_vl_http_params,
+)
 from shared.schemas.understanding import UnderstandingOutput
 
 logger = logging.getLogger("understand")
@@ -45,8 +47,9 @@ def _clean_critique_text(raw: str) -> str:
     t = t.strip().strip('"').strip("'")
     t = re.sub(r"\n{3,}", "\n\n", t)
     # 允许分段，字数略放宽（换行本身占显示空间）
-    if len(t) > 450:
-        t = t[:447] + "…"
+    # 餐图结构要求约 280～520 字；截太短会切掉末尾「问目标」
+    if len(t) > 640:
+        t = t[:637] + "…"
     return t
 
 
@@ -114,18 +117,28 @@ class Understander:
         return UnderstandResult(
             output=None, parse_error=True, failure_kind=kind)
 
-    # ---------- 图片理解（qwen3-vl-plus，避开 2026-10-10 下线的 qwen-vl-max）----------
+    # ---------- 图片理解（默认 qwen3.8-max，失败降 qwen3.7-plus）----------
 
     VL_MODEL = PRIMARY_VL
+    # 非餐图：体检单、运动、杂图。短、可分诊；不要替餐图起馆子名。
     VL_PROMPT = (
-        "请用 60 字以内描述这张图片，重点提取与健康相关的信息："
-        "若是餐食写清菜名、主食/汤、蔬菜与肉类谁更多、是否油腻；"
-        "若是体检写指标数值；若是运动写场景动作。只输出描述文本。"
+        "请用 60 字以内描述这张图片里看得见的健康相关信息。"
+        "若是饭菜，用「饭菜：」开头，只写大约几盘、有没有汤或主食，不要起菜名。"
+        "若不是饭菜，不要写「饭菜」。"
+        "体检写能看清的指标和数值。运动写场景和动作，不要猜时长、组数或重量。"
+        "看不清就写看不清。只输出描述文本。"
     )
-    # 餐食图：多留一点结构信息，供 211 点评（仍控制长度）
+    # 餐食图：宁可写外观，也不要为了凑菜名去套常见馆子。篇幅给点评留细节。
     MEAL_VL_PROMPT = (
-        "这是餐食照片。请用 80 字以内描述：各菜品名称、有无汤/主食（米饭面条等）、"
-        "肉类与蔬菜大致谁更多、是否油炸/肥腻/酱红。只输出描述文本，不要建议。"
+        "如果画面其实不是饭菜，只输出「不是饭菜：」再加一句看得见的内容，不要编菜。"
+        "如果是饭菜，请按看得见的样子逐盘、逐碗描述，供营养点评认菜。"
+        "篇幅大约 150～250 个汉字；菜很多时可以写到约 400 字，不要为了短而漏掉某一盘。"
+        "每道写外观：汤汁或酱的颜色、是否整条鱼、五花肉的肥瘦层次、有没有叶子垫底、"
+        "菌菇、辣椒、蛋羹表面、面条、豆皮、主食的颜色和形状。"
+        "能确定的日常叫法可以写；不确定就写「像…」，并带上你依据的外观，不要改口成另一种菜。"
+        "禁止为了把清单填满而套用常见馆子的默认菜名。照片里没有的配菜、调料、重量不要编。"
+        "不要按固定菜系或「荤素主食汤」清单来填空，不要给建议，不要评价健不健康。"
+        "只输出描述文本。"
     )
 
     def describe_image(self, image_bytes: bytes,
@@ -138,7 +151,8 @@ class Understander:
         prompt = self.MEAL_VL_PROMPT if meal_mode else self.VL_PROMPT
         last_err: Exception | None = None
         for model in vl_model_chain():
-            payload = {
+            # 餐图描述比 60 字分诊长，给足输出；思考已关，不靠 max_tokens 截推理
+            payload = with_vl_http_params({
                 "model": model,
                 "messages": [{"role": "user", "content": [
                     {"type": "image_url",
@@ -146,10 +160,14 @@ class Understander:
                     {"type": "text", "text": prompt},
                 ]}],
                 "temperature": 0.2,
-                "extra_body": VL_EXTRA_BODY,
-            }
+                "max_tokens": 800,
+            })
             try:
-                return self._post_content(payload, retries=self.max_retries).strip()
+                text = self._post_content(payload, retries=self.max_retries).strip()
+                logger.info(
+                    "图片描述完成 model=%s meal_mode=%s len=%d",
+                    model, meal_mode, len(text))
+                return text
             except Exception as e:
                 last_err = e
                 logger.warning("图片描述失败 model=%s: %s", model, e)
@@ -183,6 +201,8 @@ class Understander:
     ) -> Optional[str]:
         if not self.available or not (image_desc or "").strip():
             return None
+        # 点评仍只吃文字。qwen-max 不看图；把原图再送进点评会多一次多模态，
+        # 也容易改掉固定口吻。原图直送留作后续，且必须沿用 PHOTO_CRITIQUE_SYSTEM。
         from shared.utils.meal_critique import (
             PHOTO_CRITIQUE_SYSTEM, build_critique_user_payload,
         )

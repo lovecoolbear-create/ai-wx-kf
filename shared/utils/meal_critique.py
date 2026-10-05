@@ -320,10 +320,12 @@ def build_critique_user_payload(
         "exercise": "可见活动类型/强度线索 + 恢复与安全（不编造未出现的组数重量）",
         "other": "仅基于可见信息的轻量健康相关反馈",
     }
+    # 餐图细描述大约 150～400 字；多图拼在一起后仍要留给点评，不能卡在 400
+    desc = (meal_desc or "").strip()[:1200]
     return {
         "scene": scene,
-        "image_description": (meal_desc or "").strip()[:400],
-        "meal_description": (meal_desc or "").strip()[:400],  # 兼容旧字段
+        "image_description": desc,
+        "meal_description": desc,  # 兼容旧字段
         "profile_focus": focus,
         "tags": list(tags or []),
         "meds": list(meds or [])[:8],
@@ -396,7 +398,7 @@ PHOTO_CRITIQUE_SYSTEM = """你是「小助」——私域健康助理的图片�
 - 不要用 markdown 标题符号 #，不要表格。
 
 内容要点：
-- meal：每张饮食照片都走同一结构（认菜、总评、大概热量、蛋白质质量、油盐和优点、最多三个小改动、问目标）。内容必须来自这一张的 image_description。211 不是主体。看不到的写「从照片看没有」，不要编造，不要套用示例餐；
+- meal：每张饮食照片都走同一结构（认菜、总评、大概热量、蛋白质质量、油盐和优点、最多三个小改动、问目标）。内容必须来自这一张的 image_description。描述里的外观（酱色、叶子垫底、肉片层次、整条鱼、菌菇辣椒）和「像…」照着写，不要改成更常见的馆子菜名。211 不是主体。看不到的写「从照片看没有」，不要编造，不要套用示例餐；
 - exercise：可见活动与强度线索；看不清姿势就说不评价动作对错；建议侧重恢复/安全；
 - other：一两句 + 引导说明要记饮食还是运动。
 

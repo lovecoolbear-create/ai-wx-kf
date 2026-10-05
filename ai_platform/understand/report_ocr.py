@@ -1,4 +1,4 @@
-"""S17 体检报告结构化提取：qwen3-vl-plus → ReportExtraction
+"""S17 体检报告结构化提取：视觉模型（vl_models）→ ReportExtraction
 
 职责边界：AI 只做「读和预填」。提取结果存 profile_draft 草稿，
 客户必须在 H5 逐项确认后才落档案——本模块不碰档案。
@@ -15,7 +15,7 @@ from typing import Optional
 import httpx
 from pydantic import BaseModel, Field
 
-from ai_platform.understand.vl_models import VL_EXTRA_BODY, vl_model_chain
+from ai_platform.understand.vl_models import vl_model_chain, with_vl_http_params
 
 logger = logging.getLogger("report_ocr")
 
@@ -68,7 +68,7 @@ class ReportExtractor:
                 resp = self.client.post(
                     DASHSCOPE_URL,
                     headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={
+                    json=with_vl_http_params({
                         "model": model,
                         "messages": [
                             {"role": "system",
@@ -82,8 +82,7 @@ class ReportExtractor:
                         ],
                         "response_format": {"type": "json_object"},
                         "temperature": 0.1,
-                        "extra_body": VL_EXTRA_BODY,
-                    },
+                    }),
                 )
                 resp.raise_for_status()
                 raw = resp.json()["choices"][0]["message"]["content"]

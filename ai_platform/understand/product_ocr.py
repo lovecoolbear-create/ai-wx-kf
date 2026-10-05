@@ -1,4 +1,4 @@
-"""产品包装/商城商品页识图：qwen3-vl-plus → 产品库待确认草稿字段
+"""产品包装/商城商品页识图：视觉模型（vl_models）→ 产品库待确认草稿字段
 
 模版对齐商城商品卡：品名、编号、规格、价格、分类、保健功能等。
 识别结果不直接入库，须顾问在工作台确认。
@@ -15,7 +15,7 @@ from typing import Optional
 import httpx
 from pydantic import BaseModel, Field
 
-from ai_platform.understand.vl_models import VL_EXTRA_BODY, vl_model_chain
+from ai_platform.understand.vl_models import vl_model_chain, with_vl_http_params
 
 logger = logging.getLogger("product_ocr")
 
@@ -93,7 +93,7 @@ class ProductExtractor:
                 resp = self.client.post(
                     DASHSCOPE_URL,
                     headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={
+                    json=with_vl_http_params({
                         "model": model,
                         "messages": [
                             {"role": "system",
@@ -107,8 +107,7 @@ class ProductExtractor:
                         ],
                         "response_format": {"type": "json_object"},
                         "temperature": 0.1,
-                        "extra_body": VL_EXTRA_BODY,
-                    },
+                    }),
                 )
                 resp.raise_for_status()
                 raw = resp.json()["choices"][0]["message"]["content"]

@@ -29,5 +29,5 @@
 
 - **数值与危急判定不交给模型** → `ai_platform/safety_gate/`
 - **Schema 损坏强制追问** → `ai_platform/understand/`
-- **境外模型零引入** → Qwen 系（VL：`qwen3-vl-plus` / `qwen3.7-plus`）
+- **境外模型零引入** → Qwen 系（VL：`qwen3.8-max` / `qwen3.7-plus`）
 - **主路径不向客户私聊自动发健康建议/荐品** → 见 ADR-003

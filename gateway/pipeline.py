@@ -3,7 +3,7 @@
 正式链路：Debouncer（同客户 5s 窗口合批）→ Understander（单次 LLM）
 → SafetyGate.run()（纯代码 8 步闸）→ send_msg。
 LLM 不可用 / Schema 损坏 → 闸门兜底强制澄清，严禁默认放行。
-图片消息：get_media 下载 → qwen3-vl-plus 描述 → 以「[图片] 描述」进批次；
+图片消息：get_media 下载 → 视觉模型描述（饭菜走餐食细描述）→ 以「[图片] 描述」进批次；
 语音：get_media → qwen3-asr-flash 转写 → 以 type=voice_asr 进批次（同文字管道）。
 游标按 open_kfid 持久化到项目根 .kf_cursor.json，防重启重复消费。
 """
@@ -44,10 +44,11 @@ from shared.utils.meal_critique import (
     wants_photo_analysis, wants_photo_auto,
 )
 from shared.utils.photo_intent import (
-    desc_suggests_diet, desc_suggests_exercise, diet_hint_from_texts,
+    critique_image_text, desc_suggests_diet, desc_suggests_exercise,
+    description_looks_like_meal, diet_hint_from_texts,
     guess_activity_from_texts, image_lines, is_image_only_batch,
     is_meal_log_caption, is_photo_opinion_ask, meal_label_cn,
-    meal_slot_from_texts, user_text_only, wants_explicit_log,
+    meal_slot_from_texts, meal_vl_preferred, user_text_only, wants_explicit_log,
 )
 
 from .debounce.debouncer import (
@@ -300,13 +301,15 @@ class KfPipeline:
                 if handled:
                     return
             # S6：普通图片走描述 → 防抖 → 理解层
+            # 饭菜用餐食细描述；体检/运动/杂图保持短描述
             desc = None
             try:
-                desc = self.understander.describe_image(image_bytes)
+                desc = self._describe_customer_image(
+                    open_kfid, external_userid, image_bytes)
             except Exception as e:
                 logger.warning("图片识别失败: %s", e)
             if desc:
-                logger.info("图片描述: %s", desc[:80])
+                logger.info("图片描述 len=%d: %s", len(desc), desc[:120])
                 self._log_incoming(open_kfid, external_userid, f"[图片] {desc}", "image")
                 await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
                     type="image", content=f"[图片] {desc}",
@@ -383,6 +386,67 @@ class KfPipeline:
             )
         finally:
             session.close()
+
+    def _nearby_photo_context(self, open_kfid: str, external_userid: str) -> str:
+        """识图前能看到的客户原文：防抖窗口里还没合批的话，加上近半小时入站。"""
+        bits: list[str] = []
+        key = Debouncer.make_key(open_kfid, external_userid)
+        backend = getattr(self.debouncer, "backend", None)
+        bufs = getattr(backend, "_buffers", None)
+        if isinstance(bufs, dict):
+            for msg in bufs.get(key) or []:
+                content = (getattr(msg, "content", "") or "").strip()
+                if content and not content.startswith("[图片]"):
+                    bits.append(content)
+        session = get_session()
+        try:
+            rows = MessageLogRepository(session).recent_dialog(
+                external_userid, minutes=30, limit=8)
+        except Exception as e:
+            logger.warning("读取识图上下文失败: %s", e)
+            rows = []
+        finally:
+            session.close()
+        for row in rows:
+            if getattr(row, "direction", "") != "in":
+                continue
+            content = (getattr(row, "content", "") or "").strip()
+            if (not content or content.startswith("[图片]")
+                    or content.startswith("[体检") or content.startswith("[产品")):
+                continue
+            bits.append(content)
+        # 去重保序，只要最近几句
+        seen: list[str] = []
+        for b in bits:
+            if b not in seen:
+                seen.append(b)
+        return "\n".join(seen[-8:])
+
+    def _describe_customer_image(
+        self, open_kfid: str, external_userid: str, image_bytes: bytes,
+    ) -> Optional[str]:
+        """饭菜走 describe_image(meal_mode=True)；其它图保持短 VL 提示。
+
+        纯图没有餐次说明时，先短描述分诊：像饭菜再升级细描述。
+        非饭菜不会跑第二遍。
+        """
+        context = self._nearby_photo_context(open_kfid, external_userid)
+        mode = meal_vl_preferred(context)
+        if mode is True:
+            logger.info("餐图上下文，走细描述")
+            return self.understander.describe_image(image_bytes, meal_mode=True)
+        if mode is False:
+            logger.info("非餐图上下文，走短描述")
+            return self.understander.describe_image(image_bytes, meal_mode=False)
+        desc = self.understander.describe_image(image_bytes, meal_mode=False)
+        if desc and description_looks_like_meal(desc):
+            logger.info("短描述像餐食，升级细描述")
+            rich = (self.understander.describe_image(
+                image_bytes, meal_mode=True) or "").strip()
+            # 细描述若否认是饭菜，保留短描述，避免按餐食提示词编菜
+            if rich and not rich.startswith("不是饭菜"):
+                return rich
+        return desc
 
     def _want_product_ingest(self, open_kfid: str, external_userid: str) -> bool:
         key = (open_kfid, external_userid)
@@ -912,7 +976,8 @@ class KfPipeline:
                             extracted_data=ExtractedData(
                                 diet=[DietItem(item=hint, meal=slot)]),
                             draft_reply=self._compose_meal_critique(
-                                hint, profile, health, logged=True),
+                                critique_image_text(texts) or hint,
+                                profile, health, logged=True),
                             risk_flags=["NONE"],
                         ),
                         parse_error=False,
@@ -934,7 +999,8 @@ class KfPipeline:
                                 extracted_data=ExtractedData(
                                     exercise=[ExerciseItem(activity=act)]),
                                 draft_reply=self._compose_photo_critique(
-                                    hint, profile, health, logged=True,
+                                    critique_image_text(texts) or hint,
+                                    profile, health, logged=True,
                                     scene="exercise"),
                                 risk_flags=["NONE"],
                             ),
@@ -954,7 +1020,8 @@ class KfPipeline:
                                 extracted_data=ExtractedData(
                                     diet=[DietItem(item=hint)]),
                                 draft_reply=self._compose_photo_critique(
-                                    hint, profile, health, logged=True,
+                                    critique_image_text(texts) or hint,
+                                    profile, health, logged=True,
                                     scene="meal"),
                                 risk_flags=["NONE"],
                             ),
@@ -970,7 +1037,8 @@ class KfPipeline:
                             act = guess_activity_from_texts(texts)
                             hint = diet_hint_from_texts(texts) or act
                             critique = self._compose_photo_critique(
-                                hint, profile, health, logged=False,
+                                critique_image_text(texts) or hint,
+                                profile, health, logged=False,
                                 scene="exercise")
                             ask = (critique.rstrip()
                                    + sm.PHOTO_EXERCISE_ASK_TAIL.format(
@@ -983,7 +1051,8 @@ class KfPipeline:
                         elif desc_suggests_diet(texts):
                             hint = diet_hint_from_texts(texts)
                             critique = self._compose_photo_critique(
-                                hint, profile, health, logged=False,
+                                critique_image_text(texts) or hint,
+                                profile, health, logged=False,
                                 scene="meal")
                             ask = critique.rstrip() + sm.PHOTO_DIET_ASK_TAIL
                             self._pending_confirm[key] = {
@@ -1044,7 +1113,8 @@ class KfPipeline:
                 slot = meal_slot_from_texts(texts)
                 label = meal_label_cn(slot)
                 draft = self._compose_meal_critique(
-                    hint, profile, health, logged=True)
+                    critique_image_text(texts) or hint,
+                    profile, health, logged=True)
                 result.output = result.output.model_copy(update={
                     "intent": Intent.INPUT,
                     "qa_subtype": None,
@@ -1076,14 +1146,16 @@ class KfPipeline:
                     result.output.clarification_needed = False
                     result.output.clarification_question = None
                     result.output.draft_reply = self._compose_photo_critique(
-                        hint, profile, health, logged=True, scene="exercise")
+                        critique_image_text(texts) or hint,
+                        profile, health, logged=True, scene="exercise")
                     result.output.risk_flags = ["NONE"]
                     logger.info("运动图自动分析记账 -> %s %s",
                                 external_userid[:8], act)
                 else:
                     # 默认：先点评，再问是否记账（发图即期望分析）
                     critique = self._compose_photo_critique(
-                        hint, profile, health, logged=False, scene="exercise")
+                        critique_image_text(texts) or hint,
+                        profile, health, logged=False, scene="exercise")
                     ask_tail = sm.PHOTO_EXERCISE_ASK_TAIL.format(activity=act)
                     reply = critique.rstrip() + ask_tail
                     result.output.extracted_data.exercise = []
@@ -1118,12 +1190,14 @@ class KfPipeline:
                     result.output.clarification_needed = False
                     result.output.clarification_question = None
                     result.output.draft_reply = self._compose_photo_critique(
-                        hint, profile, health, logged=True, scene="meal")
+                        critique_image_text(texts) or hint,
+                        profile, health, logged=True, scene="meal")
                     result.output.risk_flags = ["NONE"]
                     logger.info("餐图自动分析记账 -> %s", external_userid[:8])
                 else:
                     critique = self._compose_photo_critique(
-                        hint, profile, health, logged=False, scene="meal")
+                        critique_image_text(texts) or hint,
+                        profile, health, logged=False, scene="meal")
                     reply = critique.rstrip() + sm.PHOTO_DIET_ASK_TAIL
                     result.output.extracted_data.diet = []
                     result.output.intent = Intent.CHAT
@@ -1150,14 +1224,17 @@ class KfPipeline:
                     and result.output.extracted_data.diet
                     and (wants_photo_analysis(u_only)
                          or len((result.output.draft_reply or "").strip()) < 80)):
-                hint = diet_hint_from_texts(texts)
-                item0 = result.output.extracted_data.diet[0]
-                hint = (getattr(item0, "item", None) or hint)
+                # 点评吃完整识图文本。理解层抽出的菜名往往过短，不能拿来覆盖描述。
+                seen = critique_image_text(texts)
+                if not seen:
+                    item0 = result.output.extracted_data.diet[0]
+                    seen = (getattr(item0, "item", None)
+                            or diet_hint_from_texts(texts))
                 result.output.intent = Intent.INPUT
                 result.output.qa_subtype = None
                 result.output.clarification_needed = False
                 result.output.draft_reply = self._compose_photo_critique(
-                    hint, profile, health, logged=True, scene="meal")
+                    seen, profile, health, logged=True, scene="meal")
                 logger.info("餐图点评增强 -> %s", external_userid[:8])
             if (result.output is not None
                     and image_lines(texts)
@@ -1165,13 +1242,13 @@ class KfPipeline:
                     and result.output.extracted_data.exercise
                     and (wants_photo_analysis(u_only)
                          or len((result.output.draft_reply or "").strip()) < 80)):
-                hint = diet_hint_from_texts(texts) or guess_activity_from_texts(
+                seen = critique_image_text(texts) or guess_activity_from_texts(
                     texts)
                 result.output.intent = Intent.INPUT
                 result.output.qa_subtype = None
                 result.output.clarification_needed = False
                 result.output.draft_reply = self._compose_photo_critique(
-                    hint, profile, health, logged=True, scene="exercise")
+                    seen, profile, health, logged=True, scene="exercise")
                 logger.info("运动图点评增强 -> %s", external_userid[:8])
 
             # 无新图但客户追问分析：用近期饮食再点评（不重复落库）
