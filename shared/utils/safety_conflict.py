@@ -214,8 +214,8 @@ def find_safety_conflicts(
                 source="recent",
             ))
 
-    # 3) 已确认用药禁忌出现在草稿里的「停/换药」措辞（顾问自检）
-    if med_list and draft:
+    # 3) 草稿里的停/换药措辞：不依赖画像 meds，对话里提到的药也要拦
+    if draft:
         for pat in redlines.DRUG_GIVE_PATTERNS + redlines.DRUG_ASK_PATTERNS:
             if re.search(pat, draft):
                 add(ConflictFlag(

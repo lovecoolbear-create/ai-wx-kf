@@ -224,20 +224,26 @@ class RecordRepository:
                 HealthRecord.created_at >= start)) or 0
 
     def latest(self, client_id: int, since_days: int = 1) -> Optional[HealthRecord]:
-        """S15 纠错：客户最近一条打卡记录（用于改/删最近一条）。
-        since_days 内无记录返回 None；已撤销（metrics 清空）的记录不再作为目标。"""
+        """S15 纠错：客户最近一条未撤销的打卡（用于改/删最近一条）。"""
         from datetime import datetime, timedelta
+        from shared.utils.health_context import is_revoked_record
         since = datetime.utcnow() - timedelta(days=since_days)
-        return self.s.scalar(
+        rows = self.s.scalars(
             select(HealthRecord)
             .where(HealthRecord.client_id == client_id,
                    HealthRecord.created_at >= since)
             .order_by(HealthRecord.created_at.desc())
-            .limit(1))
+            .limit(8)).all()
+        for rec in rows:
+            if is_revoked_record(rec):
+                continue
+            return rec
+        return None
 
     def latest_logged(self, client_id: int, hours: int = 4, kind: str | None = None):
-        """近几小时内最近一条打卡。kind=diet|exercise|metric 时按内容过滤。"""
+        """近几小时内最近一条未撤销打卡。kind=diet|exercise|metric 时按内容过滤。"""
         from datetime import datetime, timedelta
+        from shared.utils.health_context import is_revoked_record
         since = datetime.utcnow() - timedelta(hours=hours)
         rows = self.s.scalars(
             select(HealthRecord)
@@ -246,6 +252,8 @@ class RecordRepository:
             .order_by(HealthRecord.created_at.desc())
             .limit(8)).all()
         for rec in rows:
+            if is_revoked_record(rec):
+                continue
             if kind == "diet" and rec.diet:
                 return rec
             if kind == "exercise" and rec.exercise:
@@ -306,33 +314,92 @@ class RecordRepository:
     def correct_metric(self, record: HealthRecord, metric: dict,
                        new_value: float) -> None:
         """S15 纠错（改）：首次编辑存原始快照，再替换目标指标数值，留痕可审计"""
+        self.correct_metric_values(record, [(metric, new_value)])
+
+    def correct_metric_values(self, record: HealthRecord,
+                              updates: list[tuple[dict, float]]) -> None:
+        """一次改一个或一对指标（血压收缩/舒张），只提交一次。"""
         import copy
         from sqlalchemy.orm.attributes import flag_modified
         from datetime import datetime
+        if not updates or record is None:
+            return
         if not (record.original_metrics or record.edited_at):
             record.original_metrics = copy.deepcopy(record.metrics or [])
-        for m in (record.metrics or []):
-            if m is metric:  # 按对象身份匹配，避免快照浅拷贝串味
-                m["value"] = new_value
-                break
+        for metric, new_value in updates:
+            hit = False
+            for m in (record.metrics or []):
+                if m is metric:
+                    m["value"] = new_value
+                    hit = True
+                    break
+            if hit:
+                continue
+            want = (metric or {}).get("type")
+            for m in (record.metrics or []):
+                if m.get("type") == want:
+                    m["value"] = new_value
+                    break
         record.edited_at = datetime.utcnow()
         flag_modified(record, "metrics")
         flag_modified(record, "original_metrics")
         self.s.commit()
 
+    def attach_diet_annotation(self, record: HealthRecord, *,
+                               amount_text: str | None = None,
+                               meal: str | None = None,
+                               note: str | None = None) -> bool:
+        """把分量/餐次/备注写回已有饮食记录，不另开一条。"""
+        from datetime import datetime
+        from sqlalchemy.orm.attributes import flag_modified
+        from shared.utils.health_context import is_revoked_record
+        if record is None or is_revoked_record(record) or not record.diet:
+            return False
+        diet = [dict(d) for d in record.diet]
+        first = diet[0]
+        changed = False
+        if amount_text:
+            first["amount_text"] = amount_text.strip()
+            changed = True
+        if meal:
+            first["meal"] = meal
+            changed = True
+        if note:
+            piece = note if note.startswith("客户更正：") else f"客户更正：{note}"
+            existing = (first.get("note") or "").strip()
+            if note not in existing:
+                first["note"] = f"{existing}；{piece}" if existing else piece
+                changed = True
+        if not changed:
+            return False
+        diet[0] = first
+        record.diet = diet
+        flag_modified(record, "diet")
+        raw = (record.raw_text or "").rstrip()
+        extra = amount_text or note or meal or ""
+        if extra and extra not in raw:
+            record.raw_text = f"{raw}\n{extra}" if raw else extra
+        record.edited_at = datetime.utcnow()
+        self.s.commit()
+        return True
+
     def soft_delete_record(self, record: HealthRecord) -> None:
-        """S15 纠错（删/撤销）：不清硬删，存快照并清空当前指标，可审计"""
+        """S15 纠错（删/撤销）：不清硬删。指标、饮食、运动都清掉，避免还出现在近餐里。"""
         import copy
         from sqlalchemy.orm.attributes import flag_modified
         from datetime import datetime
         record.original_metrics = copy.deepcopy(record.metrics or [])
         record.metrics = []
+        record.diet = []
+        record.exercise = []
         prefix = "[已撤销] "
-        if not record.raw_text.startswith(prefix):
-            record.raw_text = prefix + record.raw_text
+        if not (record.raw_text or "").startswith(prefix):
+            record.raw_text = prefix + (record.raw_text or "")
         record.edited_at = datetime.utcnow()
         flag_modified(record, "metrics")
         flag_modified(record, "original_metrics")
+        flag_modified(record, "diet")
+        flag_modified(record, "exercise")
         self.s.commit()
 
     def update_metric_value(self, record_id: int, metric_type: str,

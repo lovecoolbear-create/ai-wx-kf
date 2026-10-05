@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta, timezone
 
 _CLARIFY_MARKERS = (
     "想跟您确认一下",
@@ -80,6 +81,11 @@ _MEAL_SLOT_LABEL = re.compile(
 )
 
 
+# 「营养粉不是奶粉」是在改事实；「总结营养素」才是追问
+_NEGATION_FIX = re.compile(r"(不是|并非|其实是|应该是|改成|改为)")
+_NUTRIENT_ASK = re.compile(r"营养素|营养成分|哪些营养")
+
+
 def is_fact_correction(user_text: str) -> bool:
     """刚记账之后，客户在补充或改事实。问法、点评、餐次标签不算。"""
     t = (user_text or "").strip()
@@ -87,17 +93,50 @@ def is_fact_correction(user_text: str) -> bool:
         return False
     if t in {"好的", "谢谢", "嗯", "哦", "收到", "知道了", "是的", "不是"}:
         return False
-    # 总结营养素 / 分析这餐是追问，不是「客户更正」
+    # 餐次标签走单独的 meal 字段更新，不写成「客户更正」备注
+    if meal_slot_correction(t):
+        return False
+    # 总结营养素 / 分析这餐是追问。否定句（营养粉不是奶粉）仍是更正，
+    # 不能因为句子里有「营养」就整句丢掉。
     from shared.utils.meal_critique import wants_photo_analysis
-    if wants_photo_analysis(t):
+    if wants_photo_analysis(t) and not _NEGATION_FIX.search(t):
         return False
-    if re.search(r"(怎么样|为什么|怎么办|多少|分析|总结|营养|哪些|有帮助吗)", t):
+    if re.search(r"(怎么样|为什么|怎么办|多少|分析|总结|哪些|有帮助吗)", t):
         return False
-    if _MEAL_SLOT_LABEL.match(t):
+    if _NUTRIENT_ASK.search(t) and not _NEGATION_FIX.search(t):
         return False
     if t.endswith(("吗", "？", "?")):
         return False
     return True
+
+
+_SLOT_WORDS = (
+    ("早餐", "breakfast"), ("早饭", "breakfast"),
+    ("午餐", "lunch"), ("午饭", "lunch"),
+    ("晚餐", "dinner"), ("晚饭", "dinner"),
+    ("宵夜", "snack"), ("夜宵", "snack"), ("加餐", "snack"),
+)
+
+
+def meal_slot_correction(text: str) -> str | None:
+    """「我的晚餐 / 改成午餐 / 不是早餐是晚餐」→ meal 枚举。问句不算。"""
+    t = (text or "").strip()
+    if not t or len(t) > 24:
+        return None
+    if re.search(r"(怎么样|为什么|怎么办|分析|营养素|多少)", t):
+        return None
+    labeled = bool(_MEAL_SLOT_LABEL.match(t))
+    switching = bool(re.search(r"(改成|改为|记成|不是)", t))
+    if not (labeled or switching):
+        return None
+    best = None
+    best_i = -1
+    for word, slot in _SLOT_WORDS:
+        i = t.rfind(word)
+        if i > best_i:
+            best_i = i
+            best = slot
+    return best
 
 
 def is_meal_fact_followup(user_text: str) -> bool:
@@ -108,6 +147,11 @@ def preceding_meal_critique(history: list) -> bool:
     return last_logged_kind(history) == "diet"
 
 
+_SUPPLEMENT_NOTE = re.compile(
+    r"(蛋白粉|营养粉|代餐粉|奶粉|益生菌|鱼油|维生素)"
+)
+
+
 def is_meal_portion_note(user_text: str) -> bool:
     t = (user_text or "").strip()
     if not t or len(t) > 24:
@@ -115,6 +159,29 @@ def is_meal_portion_note(user_text: str) -> bool:
     if re.search(r"(怎么样|为什么|怎么办|分析)", t):
         return False
     return bool(_MEAL_NOTE.search(t))
+
+
+def is_meal_annotation(user_text: str) -> bool:
+    """分量或补剂备注。应写回最近一餐，不能再开一条饮食把统计翻倍。"""
+    if is_meal_portion_note(user_text):
+        return True
+    t = (user_text or "").strip()
+    if not t or len(t) > 24:
+        return False
+    if re.search(r"(怎么样|为什么|怎么办|吗|？|\?|分析|不是|其实)", t):
+        return False
+    return bool(_SUPPLEMENT_NOTE.search(t))
+
+
+_MEAL_DEIXIS = re.compile(
+    r"(这顿|这餐|刚才那|刚才的|上一顿|上一餐|那顿|那餐|这桌|"
+    r"营养素|早餐|午饭|午餐|晚饭|晚餐|宵夜|夜宵)"
+)
+
+
+def has_meal_deixis(text: str) -> bool:
+    """追问在指刚才那餐（含「总结营养素」）。光是「怎么样」不算。"""
+    return bool(_MEAL_DEIXIS.search(text or ""))
 
 
 def last_assistant_text(history: list) -> str:
@@ -140,13 +207,52 @@ def _message_direction(m) -> str:
     return direction or ""
 
 
+def _message_time(m) -> datetime | None:
+    ts = getattr(m, "created_at", None)
+    if ts is None and isinstance(m, dict):
+        ts = m.get("created_at")
+    if not isinstance(ts, datetime):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _parse_time(value) -> datetime | None:
+    if isinstance(value, datetime):
+        ts = value
+    elif value:
+        try:
+            ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _is_fresh(ts: datetime | None, *, hours: int = 36) -> bool:
+    """没有时间戳时不判过期（兼容旧调用）。有时间戳则只认近期。"""
+    if ts is None:
+        return True
+    now = datetime.now(timezone.utc)
+    return now - ts <= timedelta(hours=hours)
+
+
 def latest_meal_image_desc(history: list) -> str:
     """最近一条餐图描述全文（去掉 [图片] 前缀，不截断）。"""
+    text, _ts = _latest_meal_image(history)
+    return text
+
+
+def _latest_meal_image(history: list) -> tuple[str, datetime | None]:
     for m in reversed(history or []):
         content = _message_content(m)
         if content.startswith("[图片]") and re.search(r"菜|饭|汤|肉|餐", content):
-            return content.replace("[图片]", "", 1).strip()
-    return ""
+            return content.replace("[图片]", "", 1).strip(), _message_time(m)
+    return "", None
 
 
 def latest_meal_desc(history: list) -> str:
@@ -159,36 +265,71 @@ def latest_meal_desc(history: list) -> str:
 
 def latest_assistant_meal_critique(history: list) -> str:
     """最近一条助手餐评全文。会话里没有餐图时，追问点评退回这里。"""
+    text, _ts = _latest_meal_critique(history)
+    return text
+
+
+def _latest_meal_critique(history: list) -> tuple[str, datetime | None]:
     for m in reversed(history or []):
         if _message_direction(m) != "out":
             continue
         content = _message_content(m)
         if content and is_meal_critique(content):
-            return content
-    return ""
+            return content, _message_time(m)
+    return "", None
+
+
+def _timeline_line_time(line: str) -> datetime | None:
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", str(line or "").strip())
+    if not m:
+        return None
+    try:
+        day = datetime.strptime(m.group(1), "%Y-%m-%d")
+    except ValueError:
+        return None
+    return day.replace(tzinfo=timezone.utc)
 
 
 def followup_meal_hint(history: list, health: dict | None = None) -> str:
     """无新图追问时，要点评的那一餐。
 
-    优先会话里最近一张餐图的完整描述，其次最近一条助手餐评，
-    最后才用 health.recent_diet。该列表约定为最新在前，取 [0]。
-    不要对升序的 90 天饮食取 [0]——那是窗口里最老的一餐。
+    会话餐图全文仍优先于同一次的 recent_diet 菜名。
+    但要比时间：更新的文字饮食记录可以盖过更早的助手餐评。
+    recent_diet 只在 36 小时内才可作回退，避免拿 90 天前的一餐来评。
+    recent_timeline 约定为最新在前。
     """
-    desc = latest_meal_image_desc(history)
-    if desc:
-        return desc
-    critique = latest_assistant_meal_critique(history)
-    if critique:
-        return critique
     health = health or {}
+    image, image_at = _latest_meal_image(history)
+    critique, critique_at = _latest_meal_critique(history)
+    if image:
+        session_text, session_at = image, image_at
+    else:
+        session_text, session_at = critique, critique_at
+
     meals = [str(x).strip() for x in (health.get("recent_diet") or []) if str(x).strip()]
-    if meals:
-        return meals[0]
-    for line in reversed(list(health.get("recent_timeline") or [])):
+    diet = meals[0] if meals else ""
+    diet_at = _parse_time(health.get("recent_diet_at"))
+    diet_fresh = bool(diet) and _is_fresh(diet_at)
+    if diet and diet_at is not None and not diet_fresh:
+        diet = ""
+
+    # 两边都有时间时，更新的文字记录赢过更老的餐评/餐图
+    if session_text and diet and session_at is not None and diet_at is not None:
+        if diet_at > session_at:
+            return diet
+        return session_text
+    if session_text:
+        return session_text
+    if diet:
+        return diet
+    for line in list(health.get("recent_timeline") or []):
         text = str(line)
-        if "饮食" in text:
-            return text
+        if "饮食" not in text:
+            continue
+        line_at = _timeline_line_time(text)
+        if line_at is not None and not _is_fresh(line_at):
+            continue
+        return text
     return ""
 
 

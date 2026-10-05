@@ -23,9 +23,19 @@ _METRIC_MAP = {
     "体温": "body_temperature",
 }
 
-# 查询意图提示词（必须命中其一才判定为查数，避免劫持「今天血糖7.8」这类打卡）
-# 含单字「看」：覆盖「看近7天血糖」等趋势请求（S10）；纯「看电影」类无指标仍返回 None
-_QUERY_HINTS = ["怎么样", "如何", "多少", "情况", "记录", "看看", "看", "查", "统计", "汇总", "平均"]
+# 明确的查数提示。单字「看 / 记录」太宽，单独处理（见 _has_query_hint）
+_QUERY_HINTS = ("怎么样", "如何", "多少", "情况", "统计", "汇总", "平均", "看看", "查看")
+
+# 时段数字（近30天）不是指标读数
+_DURATION_NUM = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:个)?(?:天|日|周|月|年|小时|分钟|分)"
+)
+_METRIC_READING = re.compile(
+    r"(血糖|血压|体重|心率|脉搏|睡眠|体温).{0,6}\d"
+    r"|\d+(?:\.\d+)?\s*(?:mmol/?l|mmhg|公斤|千克|kg|斤|次/?分|℃)"
+    r"|\d{2,3}\s*[/／]\s*\d{2,3}",
+    re.IGNORECASE,
+)
 
 _UNIT_LABEL = {
     "blood_glucose": "mmol/L", "weight": "kg", "heart_rate": "次/分",
@@ -55,9 +65,33 @@ class QuerySpec:
     time_label: str      # 近7天 / 今天 / 上周 ...
 
 
+def _has_metric_reading(text: str) -> bool:
+    """原文里已经有指标数值（去掉「近7天」这类时段后）。打卡交给正常链路。"""
+    stripped = _DURATION_NUM.sub(" ", text or "")
+    return bool(_METRIC_READING.search(stripped))
+
+
+def _has_query_hint(text: str) -> bool:
+    """查数提示。收紧「看 / 记录」，避免「看见血糖」「帮我记录血糖 6.5」被当成查询。"""
+    t = text or ""
+    if any(h in t for h in _QUERY_HINTS):
+        return True
+    if "查" in t:
+        return True
+    # 「血糖记录 / 的记录」是在查档案；「帮我记录 / 记录一下」是记账口吻
+    if "记录" in t and not re.search(r"(帮我记|记下|记录一下|记一下|记上)", t):
+        return True
+    # 「看近7天血糖」「看我的血压」算查询；「看见 / 好看 / 看电影 / 看病」不算
+    if re.search(r"(?<![好观病])看(?!见|病|电影|电视|剧)", t):
+        return True
+    return False
+
+
 def parse_query(text: str) -> QuerySpec | None:
     """识别「我上周血糖怎么样」类查数意图；识别不出返回 None（走正常链路）"""
-    if not any(h in text for h in _QUERY_HINTS):
+    if _has_metric_reading(text):
+        return None
+    if not _has_query_hint(text):
         return None
     metric = metric_label = None
     for kw, m in _METRIC_MAP.items():

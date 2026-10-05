@@ -151,7 +151,7 @@ def test_recent_dialog_keeps_sixteen(env):
 
 
 def test_meal_followup_reaches_model_with_prior_review(env):
-    """纠正上一餐时，把完整点评交给模型，不在代码里改写。"""
+    """事实更正写回档案后短回执返回，不再进模型重开一轮点评。"""
     pipe, kf, u = env
     prior = (
         "已记下这餐。\n\n这顿我看清楚了：菠萝炒饭。\n\n"
@@ -168,11 +168,8 @@ def test_meal_followup_reaches_model_with_prior_review(env):
         s.close()
 
     _say(pipe, "表面橙色的是肉松", "m-fix")
-    assert u.calls
-    summary = u.calls[-1]["summary"]
-    assert "如果橙色粉是调味料" in summary
-    assert "表面橙色的是肉松" in u.calls[-1]["batch"][-1]
-    assert not hasattr(u, "critiques") or not getattr(u, "critiques", None)
+    assert not u.calls
+    assert any("更正记下" in m and "肉松" in m for m in kf.sent)
 
 
 def test_meal_correction_rewrites_diet_record(env):
@@ -211,7 +208,8 @@ def test_meal_correction_rewrites_diet_record(env):
         assert RecordRepository(s).latest(profile.id).id == rec.id
     finally:
         s.close()
-    assert u.calls
+    assert not u.calls
+    assert any("更正记下" in m for m in kf.sent)
 
     _say(pipe, "这样吃对稳血糖有帮助吗", "m-q")
     s = db.get_session()

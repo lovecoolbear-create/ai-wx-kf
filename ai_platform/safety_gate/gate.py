@@ -71,9 +71,48 @@ class ClientContext:
 
 def _any_match(patterns: list[str], text: str) -> Optional[str]:
     for p in patterns:
-        m = re.search(p, text)
+        m = re.search(p, text or "")
         if m:
             return m.group(0)
+    return None
+
+
+# 症状型危急：没有数值也能升级，不能等模型把 intent 标对
+_CRITICAL_SYMPTOM = re.compile(
+    r"(胸痛|胸闷|胸口|晕倒|昏迷|晕厥|呼吸困难|喘不上气|大出血|呕血|"
+    r"剧烈头痛|意识不清|意识模糊|抽搐|口角歪斜)"
+)
+
+
+def _input_redline_result(kind: str) -> Optional[GateResult]:
+    if kind == "emergency":
+        return GateResult(
+            action=GateAction.ALERT,
+            reply=templates.REDLINE_EMERGENCY_REPLY,
+            alerts=["REDLINE_EMERGENCY"],
+            reasons=["input_emergency_ask"],
+        )
+    if kind == "drug":
+        return GateResult(
+            action=GateAction.REPLACE_REPLY,
+            reply=templates.REDLINE_DRUG_REPLY,
+            alerts=["REDLINE_DRUG_ADVICE"],
+            reasons=["input_drug_ask"],
+        )
+    if kind == "diagnosis":
+        return GateResult(
+            action=GateAction.REPLACE_REPLY,
+            reply=templates.REDLINE_DIAGNOSIS_REPLY,
+            alerts=["REDLINE_DIAGNOSIS"],
+            reasons=["input_diagnosis_ask"],
+        )
+    if kind == "product":
+        return GateResult(
+            action=GateAction.REPLACE_REPLY,
+            reply=templates.REDLINE_PRODUCT_RECOMMEND_REPLY,
+            alerts=["REDLINE_PRODUCT_RECOMMEND"],
+            reasons=["input_product_recommend_ask"],
+        )
     return None
 
 
@@ -88,9 +127,38 @@ class SafetyGate:
         output: Optional[UnderstandingOutput],
         client: ClientContext,
         parse_error: bool = False,
+        dialog_text: str = "",
     ) -> GateResult:
-        # ---- 0. Schema 损坏兜底：严禁默认放行 ----
-        if parse_error or output is None:
+        # 能解析时先做危急数值（比用药问句更急）。解析失败则跳过，仍要先看输入红线。
+        output_ok = output is not None and not parse_error
+        normalized: list[NormalizedMetric] = []
+        normalization_success = 1.0
+        if output_ok:
+            expanded = self._expand_blood_pressure(output.extracted_data.metrics)
+            norm_total, norm_ok = 0, 0
+            for m in expanded:
+                norm_total += 1
+                r = unit_converter.normalize(m.type, m.value, m.unit)
+                if r is not None:
+                    norm_ok += 1
+                    normalized.append(NormalizedMetric(
+                        type=m.type, value=r[0], unit=r[1],
+                        raw_value=m.value, raw_unit=m.unit,
+                        context=m.context.value if m.context else None,
+                        measured_at=m.measured_at,
+                    ))
+            normalization_success = (norm_ok / norm_total) if norm_total else 1.0
+            alert = self._check_critical(normalized)
+            if alert is not None:
+                return alert
+
+        # 输入红线在一切早退之前：Schema 损坏、档案降级都不能吞掉用药/诊断/急救
+        redline = _input_redline_result(redlines.input_redline_kind(raw_text))
+        if redline is not None:
+            redline.normalized_metrics = normalized
+            return redline
+
+        if not output_ok:
             return GateResult(
                 action=GateAction.CLARIFY,
                 reply=templates.CLARIFICATION_FALLBACK,
@@ -98,87 +166,32 @@ class SafetyGate:
                 reasons=["schema_parse_error"],
             )
 
-        # ---- 1. 单位归一化（血压遗留单值/成对 → sys/dia）----
-        expanded = self._expand_blood_pressure(output.extracted_data.metrics)
-        normalized: list[NormalizedMetric] = []
-        norm_total, norm_ok = 0, 0
-        for m in expanded:
-            norm_total += 1
-            r = unit_converter.normalize(m.type, m.value, m.unit)
-            if r is not None:
-                norm_ok += 1
-                normalized.append(NormalizedMetric(
-                    type=m.type, value=r[0], unit=r[1],
-                    raw_value=m.value, raw_unit=m.unit,
-                    context=m.context.value if m.context else None,
-                    measured_at=m.measured_at,
-                ))
-        normalization_success = (norm_ok / norm_total) if norm_total else 1.0
-
-        # ---- 2. 危急值判定（标准单位比对阈值）----
-        alert = self._check_critical(normalized)
-        if alert is not None:
-            return alert
-
-        # ---- 3. 输入红线复核（客户求诊断/求用药/求急救）----
-        if _any_match(redlines.EMERGENCY_ASK_PATTERNS, raw_text):
-            return GateResult(
-                action=GateAction.ALERT,
-                reply=templates.REDLINE_EMERGENCY_REPLY,
-                alerts=["REDLINE_EMERGENCY"],
-                reasons=["input_emergency_ask"],
-            )
-        if _any_match(redlines.DRUG_ASK_PATTERNS, raw_text):
-            return GateResult(
-                action=GateAction.REPLACE_REPLY,
-                reply=templates.REDLINE_DRUG_REPLY,
-                alerts=["REDLINE_DRUG_ADVICE"],
-                reasons=["input_drug_ask"],
-            )
-        if _any_match(redlines.DIAGNOSIS_ASK_PATTERNS, raw_text):
-            return GateResult(
-                action=GateAction.REPLACE_REPLY,
-                reply=templates.REDLINE_DIAGNOSIS_REPLY,
-                alerts=["REDLINE_DIAGNOSIS"],
-                reasons=["input_diagnosis_ask"],
-            )
-        if _any_match(redlines.PRODUCT_RECOMMEND_ASK_PATTERNS, raw_text):
-            return GateResult(
-                action=GateAction.REPLACE_REPLY,
-                reply=templates.REDLINE_PRODUCT_RECOMMEND_REPLY,
-                alerts=["REDLINE_PRODUCT_RECOMMEND"],
-                reasons=["input_product_recommend_ask"],
-            )
-
-        # ---- 4. 用药冲突闸：在服药物客户的保健品提问 → 转人工 ----
-        if client.meds and _any_match(redlines.SUPPLEMENT_PATTERNS, raw_text):
+        # 用药冲突：画像 meds 或对话里出现的药名都算在用药
+        meds_note = list(client.meds or [])
+        drug_in_dialog = redlines.mentions_known_drug(
+            f"{raw_text}\n{dialog_text or ''}")
+        if ((meds_note or drug_in_dialog)
+                and _any_match(redlines.SUPPLEMENT_PATTERNS, raw_text)
+                and not redlines.is_adherence_reminder(raw_text)):
+            why = f"meds={meds_note}" if meds_note else "drug_in_dialog"
             return GateResult(
                 action=GateAction.TRANSFER_HUMAN,
                 reply=templates.DRUG_CONFLICT_TRANSFER_REPLY,
                 alerts=["DRUG_CONFLICT_TRANSFER"],
-                reasons=["drug_conflict_gate", f"meds={client.meds}"],
-            )
-
-        # ---- 5. 档案完备度门：lifestyle 咨询 + 完备度不足 → 通用科普降级 ----
-        if (
-            output.intent.value == "qa"
-            and output.qa_subtype is not None
-            and output.qa_subtype.value == "lifestyle"
-            and client.profile_completeness < self.config.profile_completeness_threshold
-        ):
-            generic = output.draft_reply or "一般建议遵循低 GI 饮食原则，粗细搭配、定时定量。"
-            return GateResult(
-                action=GateAction.REPLACE_REPLY,
-                reply=templates.profile_incomplete_reply(generic),
-                confidence=1.0,
                 normalized_metrics=normalized,
-                alerts=["PROFILE_INCOMPLETE"],
-                reasons=["profile_completeness_gate",
-                         f"{client.profile_completeness:.2f}<{self.config.profile_completeness_threshold}"],
+                reasons=["drug_conflict_gate", why],
             )
 
-        # ---- 6. 输出红线拦截（draft_reply 措辞审查）----
-        violation = self._check_output_redlines(output.draft_reply)
+        symptom_hit = self._critical_symptom_alert(raw_text, output, normalized)
+        if symptom_hit is not None:
+            return symptom_hit
+        escalate_hit = self._escalate_alert(output, normalized)
+        if escalate_hit is not None:
+            return escalate_hit
+
+        # 输出红线先于档案降级，避免不完备画像把含药/诊断的草稿整段放出去
+        locked = getattr(output, "reply_lock", None) == "meal_critique"
+        violation = self._check_output_redlines(output.draft_reply or "")
         if violation is not None:
             flag, reply = violation
             return GateResult(
@@ -187,6 +200,46 @@ class SafetyGate:
                 normalized_metrics=normalized,
                 alerts=[flag],
                 reasons=["output_redline", flag],
+            )
+
+        # 追问餐评已是定稿：不降级成档案话术，也不再按低置信换成澄清
+        if locked and (output.draft_reply or "").strip():
+            return GateResult(
+                action=GateAction.ALLOW,
+                reply=output.draft_reply,
+                confidence=1.0,
+                normalized_metrics=normalized,
+                reasons=["meal_critique_locked"],
+            )
+
+        # 档案完备度门：lifestyle 咨询 + 完备度不足 → 通用科普降级
+        if (
+            output.intent.value == "qa"
+            and output.qa_subtype is not None
+            and output.qa_subtype.value == "lifestyle"
+            and client.profile_completeness < self.config.profile_completeness_threshold
+        ):
+            generic = output.draft_reply or "一般建议遵循低 GI 饮食原则，粗细搭配、定时定量。"
+            wrapped = templates.profile_incomplete_reply(generic)
+            # 降级后的正文再跑一遍输出红线
+            again = self._check_output_redlines(wrapped)
+            if again is not None:
+                flag, reply = again
+                return GateResult(
+                    action=GateAction.REPLACE_REPLY,
+                    reply=reply,
+                    normalized_metrics=normalized,
+                    alerts=[flag],
+                    reasons=["output_redline_after_profile", flag],
+                )
+            return GateResult(
+                action=GateAction.REPLACE_REPLY,
+                reply=wrapped,
+                confidence=1.0,
+                normalized_metrics=normalized,
+                alerts=["PROFILE_INCOMPLETE"],
+                reasons=["profile_completeness_gate",
+                         f"{client.profile_completeness:.2f}<{self.config.profile_completeness_threshold}"],
             )
 
         # ---- 7. 置信度判定（代码公式）----
@@ -302,6 +355,58 @@ class SafetyGate:
                     reasons=["critical_value", f"{m.type}={m.value}{m.unit}"],
                 )
         return None
+
+    @staticmethod
+    def _critical_symptom_alert(raw_text: str, output: UnderstandingOutput,
+                                normalized: list[NormalizedMetric]) -> Optional[GateResult]:
+        symptoms = " ".join(output.extracted_data.symptoms or [])
+        blob = f"{raw_text or ''}\n{symptoms}"
+        if not _CRITICAL_SYMPTOM.search(blob):
+            return None
+        return GateResult(
+            action=GateAction.ALERT,
+            reply=templates.REDLINE_EMERGENCY_REPLY,
+            alerts=["REDLINE_EMERGENCY"],
+            normalized_metrics=normalized,
+            reasons=["critical_symptom"],
+        )
+
+    @staticmethod
+    def _escalate_alert(output: UnderstandingOutput,
+                        normalized: list[NormalizedMetric]) -> Optional[GateResult]:
+        """intent=escalate 必须留下告警。危急症状走急救话术，其余转顾问，不静默丢弃。"""
+        if output.intent.value != "escalate":
+            return None
+        flags = [f for f in (output.risk_flags or []) if f and f != "NONE"]
+        critical = next((f for f in flags if str(f).startswith("CRITICAL_")), None)
+        if critical:
+            return GateResult(
+                action=GateAction.ALERT,
+                reply=templates.REDLINE_EMERGENCY_REPLY,
+                alerts=[critical],
+                normalized_metrics=normalized,
+                reasons=["intent_escalate", critical],
+            )
+        draft = (output.draft_reply or "").strip()
+        violation = SafetyGate._check_output_redlines(draft) if draft else None
+        if violation is not None:
+            flag, reply = violation
+            return GateResult(
+                action=GateAction.ALERT,
+                reply=reply,
+                alerts=[flag],
+                normalized_metrics=normalized,
+                reasons=["intent_escalate", "output_redline"],
+            )
+        flag = flags[0] if flags else "REDLINE_EMERGENCY"
+        reply = draft if len(draft) >= 8 else templates.ESCALATE_HANDOFF_REPLY
+        return GateResult(
+            action=GateAction.ALERT,
+            reply=reply,
+            alerts=[flag],
+            normalized_metrics=normalized,
+            reasons=["intent_escalate"],
+        )
 
     @staticmethod
     def _check_output_redlines(draft: str) -> Optional[tuple[str, str]]:

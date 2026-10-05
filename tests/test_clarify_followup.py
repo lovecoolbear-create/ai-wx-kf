@@ -94,10 +94,10 @@ def test_followup_hint_falls_back_to_newest_diet_then_critique():
     assert "虾仁" not in followup_meal_hint(
         [], {"recent_diet": ["白米饭、凉拌猪耳", "虾仁蛋饼+红薯"]},
     )
-    # 时间线仍是旧→新时，从末尾取最近一条饮食，不取窗口开头
+    # recent_timeline 最新在前，取第一条饮食，不取窗口末尾的旧餐
     line = followup_meal_hint([], {"recent_timeline": [
-        "2026-09-30 饮食:虾仁蛋饼+红薯",
         "2026-10-06 饮食:白米饭、炒菜花",
+        "2026-09-30 饮食:虾仁蛋饼+红薯",
     ]})
     assert "白米饭" in line
     assert "虾仁" not in line

@@ -43,6 +43,8 @@ class CorrectionSpec:
     action: str              # delete / modify
     value: Optional[float] = None
     metric_hint: Optional[str] = None
+    # 血压成对：130/85。value 是收缩压，value_dia 是舒张压
+    value_dia: Optional[float] = None
 
 
 def detect_correction(text: str) -> Optional[CorrectionSpec]:
@@ -55,13 +57,20 @@ def detect_correction(text: str) -> Optional[CorrectionSpec]:
         return None
     action = "delete" if is_delete else "modify"
     value: Optional[float] = None
+    value_dia: Optional[float] = None
     if action == "modify":
-        m = _NUMBER.search(t)
-        if m:
-            value = float(m.group(1))
+        pair = re.search(r"(\d{2,3})\s*[/／]\s*(\d{2,3})", t)
+        if pair:
+            value = float(pair.group(1))
+            value_dia = float(pair.group(2))
+        else:
+            m = _NUMBER.search(t)
+            if m:
+                value = float(m.group(1))
     hint = None
     for pat, typ in _METRIC_HINTS:
         if pat.search(t):
             hint = typ
             break
-    return CorrectionSpec(action=action, value=value, metric_hint=hint)
+    return CorrectionSpec(
+        action=action, value=value, metric_hint=hint, value_dia=value_dia)
