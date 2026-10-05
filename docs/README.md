@@ -66,6 +66,8 @@ docs/
 |---|---|
 | [阿里云ECS部署.md](./ops/阿里云ECS部署.md) | 大陆 ECS + Nginx + HTTPS |
 | [Cloudflare固定回调.md](./ops/Cloudflare固定回调.md) | Named Tunnel 固定临时回调（备案/主体未齐时） |
+| [线上运维交接清单_v0.1.md](./ops/线上运维交接清单_v0.1.md) | 交给外部 Agent：仓库/SSH/部署/密钥名/约束 |
+| [线上运维交接清单_v0.1.html](./ops/线上运维交接清单_v0.1.html) | 同上（浏览器可读） |
 
 ---
 
