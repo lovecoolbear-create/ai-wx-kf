@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .models import (
-    AdviceDraft, AlertLog, ArchiveEventLog, ArchiveMessage, ClientProfile,
+    AdviceDraft, AdvisorTask, AlertLog, ArchiveEventLog, ArchiveMessage, ClientProfile,
     HealthRecord, KnowledgeItem, KnowledgePushLog, MessageLog,
     MonthlyReportDraft, ProductCatalog, ProductDraft, ProfileDraft,
     ProfilePending, QualityReview, TreatmentPlan, WeeklyReportDraft)
@@ -235,6 +235,74 @@ class RecordRepository:
             .order_by(HealthRecord.created_at.desc())
             .limit(1))
 
+    def latest_logged(self, client_id: int, hours: int = 4, kind: str | None = None):
+        """近几小时内最近一条打卡。kind=diet|exercise|metric 时按内容过滤。"""
+        from datetime import datetime, timedelta
+        since = datetime.utcnow() - timedelta(hours=hours)
+        rows = self.s.scalars(
+            select(HealthRecord)
+            .where(HealthRecord.client_id == client_id,
+                   HealthRecord.created_at >= since)
+            .order_by(HealthRecord.created_at.desc())
+            .limit(8)).all()
+        for rec in rows:
+            if kind == "diet" and rec.diet:
+                return rec
+            if kind == "exercise" and rec.exercise:
+                return rec
+            if kind == "metric" and rec.metrics:
+                return rec
+            if kind is None:
+                return rec
+        return None
+
+    def latest_with_diet(self, client_id: int, hours: int = 4):
+        return self.latest_logged(client_id, hours=hours, kind="diet")
+
+    def append_record_correction(self, record: HealthRecord, user_text: str,
+                                 kind: str | None = None) -> bool:
+        """把客户原话写回刚才那条打卡，不另开一条。"""
+        from datetime import datetime
+        from sqlalchemy.orm.attributes import flag_modified
+        note = (user_text or "").strip()
+        if not note or record is None:
+            return False
+        piece = f"客户更正：{note}"
+        kind = kind or ("diet" if record.diet else ("exercise" if record.exercise else "metric"))
+        if kind == "diet" and record.diet:
+            diet = [dict(d) for d in record.diet]
+            first = diet[0]
+            existing = (first.get("note") or "").strip()
+            if note in existing:
+                return False
+            first["note"] = f"{existing}；{piece}" if existing else piece
+            diet[0] = first
+            record.diet = diet
+            flag_modified(record, "diet")
+        elif kind == "exercise" and record.exercise:
+            ex = [dict(d) for d in record.exercise]
+            first = ex[0]
+            existing = (first.get("feeling") or "").strip()
+            if note in existing:
+                return False
+            first["feeling"] = f"{existing}；{piece}" if existing else piece
+            ex[0] = first
+            record.exercise = ex
+            flag_modified(record, "exercise")
+        else:
+            raw = (record.raw_text or "")
+            if note in raw:
+                return False
+        raw = (record.raw_text or "").rstrip()
+        if note not in raw:
+            record.raw_text = f"{raw}\n{piece}" if raw else piece
+        record.edited_at = datetime.utcnow()
+        self.s.commit()
+        return True
+
+    def append_diet_correction(self, record: HealthRecord, user_text: str) -> bool:
+        return self.append_record_correction(record, user_text, kind="diet")
+
     def correct_metric(self, record: HealthRecord, metric: dict,
                        new_value: float) -> None:
         """S15 纠错（改）：首次编辑存原始快照，再替换目标指标数值，留痕可审计"""
@@ -301,6 +369,32 @@ class RecordRepository:
             .order_by(HealthRecord.created_at.desc())
             .limit(1))
         return rec.adherence if rec else None
+
+    def recent_adherence_lines(self, client_id: int,
+                               days: int = 7) -> list[str]:
+        """近 N 天依从记录，供沟通策略事实包引用。"""
+        from datetime import timedelta
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
+        rows = list(self.s.scalars(
+            select(HealthRecord)
+            .where(HealthRecord.client_id == client_id,
+                   HealthRecord.created_at >= cutoff,
+                   HealthRecord.adherence.isnot(None))
+            .order_by(HealthRecord.created_at.desc())
+            .limit(20)))
+        lines: list[str] = []
+        for r in rows:
+            day = ""
+            if r.created_at is not None:
+                day = r.created_at.strftime("%Y-%m-%d")
+            label = {"yes": "已服", "no": "未服"}.get(
+                str(r.adherence), str(r.adherence))
+            snippet = (r.raw_text or "").strip().replace("\n", " ")[:40]
+            if snippet:
+                lines.append(f"{day}：{label}（「{snippet}」）")
+            else:
+                lines.append(f"{day}：{label}")
+        return lines
 
     def save_input(self, client_id: int, raw_text: str, extracted,
                    normalized_metrics: Optional[list], confidence: float,
@@ -425,9 +519,9 @@ class MessageLogRepository:
             gate_action=gate_action, confidence=confidence, model=model))
         self.s.commit()
 
-    def recent_dialog(self, external_userid: str, minutes: int = 30,
-                      limit: int = 8) -> list[MessageLog]:
-        """近期对话（升序）：会话上下文数据源，喂给理解层 session_summary"""
+    def recent_dialog(self, external_userid: str, minutes: int = 240,
+                      limit: int = 16) -> list[MessageLog]:
+        """近 4 小时、最多 16 条对话（升序），喂给理解层 session_summary。"""
         from datetime import datetime, timedelta
         since = datetime.utcnow() - timedelta(minutes=minutes)
         rows = self.s.scalars(
@@ -790,7 +884,9 @@ class WeeklyReportRepository:
 
 
 class AdviceDraftRepository:
-    """顾问话术草稿：健康问答备查，不进必须处理待办"""
+    """顾问话术草稿：健康问答 / 沟通策略备查，不进必须处理待办"""
+
+    OPEN_STATUSES = ("pending", "later")
 
     def __init__(self, session: Session):
         self.s = session
@@ -805,10 +901,16 @@ class AdviceDraftRepository:
         self.s.commit()
         return row
 
-    def list_pending(self, limit: int = 100) -> list[AdviceDraft]:
-        return list(self.s.scalars(
-            select(AdviceDraft).where(AdviceDraft.status == "pending")
-            .order_by(AdviceDraft.id.desc()).limit(limit)))
+    def list_pending(self, limit: int = 100,
+                     kind: Optional[str] = None,
+                     include_later: bool = True) -> list[AdviceDraft]:
+        statuses = list(self.OPEN_STATUSES) if include_later else ["pending"]
+        q = (select(AdviceDraft)
+             .where(AdviceDraft.status.in_(statuses))
+             .order_by(AdviceDraft.id.desc()).limit(limit))
+        if kind:
+            q = q.where(AdviceDraft.kind == kind)
+        return list(self.s.scalars(q))
 
     def list_for_client(self, external_userid: str,
                         limit: int = 50) -> list[AdviceDraft]:
@@ -835,6 +937,34 @@ class AdviceDraftRepository:
             .order_by(AdviceDraft.id.desc())
             .limit(1))
 
+    def latest_followup_open(self, external_userid: str) -> Optional[AdviceDraft]:
+        """未处理完的沟通策略草稿（pending/later）。"""
+        return self.s.scalar(
+            select(AdviceDraft)
+            .where(AdviceDraft.external_userid == external_userid,
+                   AdviceDraft.kind == "followup",
+                   AdviceDraft.status.in_(self.OPEN_STATUSES))
+            .order_by(AdviceDraft.id.desc())
+            .limit(1))
+
+    def latest_followup_any(self, external_userid: str) -> Optional[AdviceDraft]:
+        return self.s.scalar(
+            select(AdviceDraft)
+            .where(AdviceDraft.external_userid == external_userid,
+                   AdviceDraft.kind == "followup")
+            .order_by(AdviceDraft.id.desc())
+            .limit(1))
+
+    def days_since_last_followup(self, external_userid: str) -> Optional[int]:
+        row = self.latest_followup_any(external_userid)
+        if row is None or row.created_at is None:
+            return None
+        created = row.created_at
+        if getattr(created, "tzinfo", None) is None:
+            created = created.replace(tzinfo=timezone.utc)
+        delta = datetime.now(timezone.utc) - created.astimezone(timezone.utc)
+        return max(0, delta.days)
+
     def get(self, draft_id: int) -> Optional[AdviceDraft]:
         return self.s.get(AdviceDraft, draft_id)
 
@@ -854,6 +984,104 @@ class AdviceDraftRepository:
         d.status = "discarded"
         self.s.commit()
         return True
+
+    def mark_later(self, draft_id: int) -> bool:
+        """稍后处理：仍可见，定时任务不再重复生成。"""
+        d = self.s.get(AdviceDraft, draft_id)
+        if d is None:
+            return False
+        d.status = "later"
+        self.s.commit()
+        return True
+
+
+class AdvisorTaskRepository:
+    """营养师今日任务：pending/later 给人决定；done/skipped 结束。"""
+
+    OPEN = ("pending", "later")
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def list_open(self, task_date: str, limit: int = 200) -> list[AdvisorTask]:
+        return list(self.s.scalars(
+            select(AdvisorTask)
+            .where(AdvisorTask.task_date == task_date,
+                   AdvisorTask.status.in_(self.OPEN))
+            .order_by(AdvisorTask.priority.asc(), AdvisorTask.id.asc())
+            .limit(limit)))
+
+    def get(self, task_id: int) -> Optional[AdvisorTask]:
+        return self.s.get(AdvisorTask, task_id)
+
+    def find_open(self, task_date: str, client_id: int,
+                  kind: str) -> Optional[AdvisorTask]:
+        return self.s.scalar(
+            select(AdvisorTask)
+            .where(AdvisorTask.task_date == task_date,
+                   AdvisorTask.client_id == client_id,
+                   AdvisorTask.kind == kind,
+                   AdvisorTask.status.in_(self.OPEN))
+            .order_by(AdvisorTask.id.desc())
+            .limit(1))
+
+    def was_resolved_today(self, task_date: str, client_id: int,
+                           kind: str) -> bool:
+        """今日已完成/略过的同类任务不再刷出来（避免点完又冒出来）。"""
+        n = self.s.scalar(
+            select(func.count()).select_from(AdvisorTask).where(
+                AdvisorTask.task_date == task_date,
+                AdvisorTask.client_id == client_id,
+                AdvisorTask.kind == kind,
+                AdvisorTask.status.in_(("done", "skipped")))) or 0
+        return n > 0
+
+    def upsert(self, *, task_date: str, client_id: int, external_userid: str,
+               open_kfid: str, kind: str, priority: int, title: str,
+               detail: str = "", draft_text: str = "", can_nudge: bool = False,
+               ref_type: str = "", ref_id: int | None = None,
+               recreate_if_resolved: bool = False) -> Optional[AdvisorTask]:
+        existing = self.find_open(task_date, client_id, kind)
+        if existing is not None:
+            existing.priority = priority
+            existing.title = title
+            existing.detail = detail or ""
+            existing.draft_text = draft_text or ""
+            existing.can_nudge = bool(can_nudge)
+            existing.ref_type = ref_type or ""
+            existing.ref_id = ref_id
+            existing.open_kfid = open_kfid or existing.open_kfid
+            self.s.commit()
+            return existing
+        if not recreate_if_resolved and self.was_resolved_today(
+                task_date, client_id, kind):
+            return None
+        row = AdvisorTask(
+            task_date=task_date, client_id=client_id,
+            external_userid=external_userid, open_kfid=open_kfid or "",
+            kind=kind, priority=priority, title=title,
+            detail=detail or "", draft_text=draft_text or "",
+            can_nudge=bool(can_nudge), ref_type=ref_type or "",
+            ref_id=ref_id, status="pending")
+        self.s.add(row)
+        self.s.commit()
+        return row
+
+    def set_status(self, task_id: int, status: str) -> bool:
+        row = self.s.get(AdvisorTask, task_id)
+        if row is None:
+            return False
+        row.status = status
+        if status in ("done", "skipped"):
+            row.resolved_at = _now()
+        self.s.commit()
+        return True
+
+    def count_open(self, task_date: str) -> int:
+        return self.s.scalar(
+            select(func.count()).select_from(AdvisorTask).where(
+                AdvisorTask.task_date == task_date,
+                AdvisorTask.status.in_(self.OPEN))) or 0
 
 
 def _now():
@@ -1388,6 +1616,13 @@ class ShadowRepository:
                    ProfilePending.status == status)
             .order_by(ProfilePending.id.desc())
             .limit(50)))
+
+    def list_all_pending(self, limit: int = 200) -> list[ProfilePending]:
+        return list(self.s.scalars(
+            select(ProfilePending)
+            .where(ProfilePending.status == "pending")
+            .order_by(ProfilePending.id.desc())
+            .limit(limit)))
 
     def apply_extraction(
         self,

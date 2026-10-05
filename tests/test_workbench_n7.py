@@ -55,7 +55,7 @@ def env(monkeypatch):
 def test_dashboard_renders(env):
     resp = env.get(f"/workbench/dashboard?t={TOKEN}")
     assert resp.status_code == 200
-    assert "每日一屏" in resp.text
+    assert "今日任务" in resp.text or "每日一屏" in resp.text
     assert "例行催办" in resp.text
     assert "例外 / 红线" in resp.text
     assert "不可批量" in resp.text

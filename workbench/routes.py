@@ -5,6 +5,8 @@
 - GET  /workbench/clients             客户列表
 - GET  /workbench/client?u=           360 档案
 - 访问控制：?t=<WORKBENCH_TOKEN>
+- 营养师隔离：?advisor=<企微userid> 或 Cookie wb_advisor
+  （须在 ADVISOR_USERIDS 白名单内；未绑定客户全员可见）
 
 统一外壳 _layout：顶部品牌栏 + 主导航（当前页高亮、告警红点徽标），
 所有页面共用，营养师在桌面端操作。
@@ -14,6 +16,7 @@ from __future__ import annotations
 import html
 import logging
 import secrets
+from contextvars import ContextVar
 from urllib.parse import quote as _url_escape
 
 from fastapi import APIRouter, File, HTTPException, Query, Form, Request, UploadFile
@@ -23,15 +26,23 @@ from sqlalchemy import select
 from persistence.db import get_session
 from persistence.models import AlertLog, ClientProfile, MessageLog
 from persistence.repositories import (
-    AdviceDraftRepository, AlertRepository, ClientRepository,
+    AdviceDraftRepository, AdvisorTaskRepository, AlertRepository, ClientRepository,
     HandoffRepository, KnowledgeRepository, MessageLogRepository,
     MonthlyReportRepository, PlanRepository, ProductDraftRepository,
     ProductRepository, QualityReviewRepository, RecordRepository,
     WeeklyReportRepository)
 from datetime import datetime, timezone, timedelta
+from shared.utils.advisor_scope import (
+    client_in_advisor_scope, filter_by_client_id, filter_by_external_userid,
+    filter_clients, uid_in_advisor_scope,
+)
 from shared.utils.selfquery import _METRIC_LABEL as _METRIC_CN
 
 logger = logging.getLogger("workbench")
+
+# 当前请求的营养师身份（企微 userid）；空=未隔离
+_wb_advisor: ContextVar[str] = ContextVar("wb_advisor", default="")
+_ADVISOR_COOKIE = "wb_advisor"
 
 # 库内时间按 UTC 存（SQLite naive）；后台展示统一转北京时间，避免比本地慢 8 小时
 _BJ = timezone(timedelta(hours=8))
@@ -60,14 +71,18 @@ _FLAG_LABEL = {
     "PLAN_MISS": "方案未确认吃",
 }
 
-# 工作台主导航
-# 「AI回复库」= 顾问把觉得不对的助手回复收进样本库，供以后改提示词/黄金集；
-# 不会点一下就自动变聪明，但样本要靠日常随手记。
-NAV = [("dashboard", "工作台"), ("alerts", "告警队列"), ("clients", "客户列表"),
-       ("sessions", "会话接管"), ("products", "产品库"),
-       ("report-reviews", "报告建议"), ("reports", "月报草稿"),
-       ("weekly", "周报草稿"), ("advice", "话术草稿"),
-       ("kb", "知识库"), ("quality", "AI回复库"), ("outreach", "主动随访")]
+# 工作台主导航：常用前置，其余进「更多」
+# 「AI回复库」= 顾问把觉得不对的助手回复收进样本库，供以后改提示词/黄金集
+NAV_PRIMARY = [
+    ("dashboard", "今日任务"), ("alerts", "告警"), ("clients", "客户"),
+    ("sessions", "会话"),
+]
+NAV_MORE = [
+    ("products", "产品库"), ("report-reviews", "报告建议"),
+    ("reports", "月报"), ("weekly", "周报"), ("advice", "话术"),
+    ("kb", "知识库"), ("quality", "AI回复库"), ("outreach", "随访"),
+]
+NAV = NAV_PRIMARY + NAV_MORE
 
 
 def new_token() -> str:
@@ -229,9 +244,45 @@ padding:9px 13px;margin-bottom:12px;font-size:13px}
 .st.green{background:#e6f4ea;color:var(--green)}
 .st.amber{background:#fef3e0;color:var(--amber)}
 .st.red{background:#fdecea;color:var(--red)}
+.st.muted{background:#eef1f5;color:#667085}
+.quick-links a{margin-right:10px}
+.quick-links a.on{font-weight:700;color:var(--blue);text-decoration:none}
 @media(max-width:640px){.topbar{padding:0 12px;height:50px}
 .navitem{padding:6px 9px;font-size:13px}.container{padding:0 12px}
 .trend-grid{grid-template-columns:1fr}}
+.nav-more{position:relative}
+.nav-more>summary{list-style:none;cursor:pointer;color:#dceaf6;font-size:13px;
+padding:6px 11px;border-radius:7px;user-select:none}
+.nav-more>summary::-webkit-details-marker{display:none}
+.nav-more>summary:hover,.nav-more[open]>summary{background:rgba(255,255,255,.14);color:#fff}
+.nav-more.hot>summary{background:#fff;color:var(--blue);font-weight:600}
+.nav-more .menu{position:absolute;right:0;top:calc(100% + 6px);min-width:148px;
+background:#fff;border:1px solid var(--line);border-radius:10px;
+box-shadow:0 8px 24px rgba(16,24,40,.14);padding:6px;z-index:30}
+.nav-more .menu a{display:block;padding:8px 12px;border-radius:7px;color:var(--text);
+text-decoration:none;font-size:13px}
+.nav-more .menu a:hover{background:#f3f7fb;color:var(--blue)}
+.nav-more .menu a.on{background:#eaf2f9;color:var(--blue);font-weight:600}
+.jump{position:sticky;top:56px;z-index:15;display:flex;gap:6px;flex-wrap:wrap;
+padding:8px 0 10px;margin:0 0 4px;background:linear-gradient(var(--bg) 72%,transparent)}
+.jump a{font-size:12px;padding:5px 10px;border-radius:999px;background:#fff;
+border:1px solid var(--line);color:#44506a;text-decoration:none}
+.jump a:hover{border-color:var(--blue);color:var(--blue)}
+.hero .facts{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:4px}
+.hero .fact{font-size:12px;color:var(--muted)}
+.hero .fact b{color:var(--text);font-weight:600}
+.backlink{font-size:13px;margin:0 0 8px}
+.backlink a{color:var(--muted);text-decoration:none}
+.backlink a:hover{color:var(--blue)}
+details.settings>summary,details.fold>summary{cursor:pointer;font-weight:600;
+color:var(--blue);font-size:14px;list-style:none;display:flex;align-items:center;gap:8px}
+details.settings>summary::-webkit-details-marker,
+details.fold>summary::-webkit-details-marker{display:none}
+details.settings>summary::before,details.fold>summary::before{
+content:"";width:3px;height:14px;background:var(--blue);border-radius:2px}
+details.settings .body,details.fold .body{margin-top:10px}
+.msg-row .act{opacity:.4}
+.msg-row:hover .act{opacity:1}
 """
 
 
@@ -271,26 +322,56 @@ border-radius:8px;font-size:14px}}
 </body></html>"""
 
 
+def _adv_q(t: str, advisor: str = "", **extra: str) -> str:
+    """拼工作台查询串，自动带上当前营养师。"""
+    adv = (advisor or _wb_advisor.get() or "").strip()
+    parts = [f"t={_url_escape(t)}"]
+    if adv:
+        parts.append(f"advisor={_url_escape(adv)}")
+    for k, v in extra.items():
+        if v is None or v == "":
+            continue
+        parts.append(f"{k}={_url_escape(str(v))}")
+    return "&".join(parts)
+
+
 def _layout(t: str, title: str, sub: str, active: str,
             content: str, alert_badge: int = 0, refresh: int = 0,
             report_badge: int = 0, quality_badge: int = 0,
             review_badge: int = 0) -> str:
     esc = html.escape
-    nav_html = ""
-    for key, label in NAV:
+    adv = (_wb_advisor.get() or "").strip()
+    q = _adv_q(t, adv)
+
+    def _badge_for(key: str) -> str:
         if key == "alerts" and alert_badge > 0:
-            badge = f'<span class="badge">{alert_badge}</span>'
-        elif key == "reports" and report_badge > 0:
-            badge = f'<span class="badge">{report_badge}</span>'
-        elif key == "report-reviews" and review_badge > 0:
-            badge = f'<span class="badge">{review_badge}</span>'
-        elif key == "quality" and quality_badge > 0:
-            badge = f'<span class="badge">{quality_badge}</span>'
-        else:
-            badge = ""
-        nav_html += (f'<a class="navitem{" active" if key == active else ""}" '
-                     f'href="/workbench/{key}?t={esc(t)}">{label}{badge}</a>')
+            return f'<span class="badge">{alert_badge}</span>'
+        if key == "reports" and report_badge > 0:
+            return f'<span class="badge">{report_badge}</span>'
+        if key == "report-reviews" and review_badge > 0:
+            return f'<span class="badge">{review_badge}</span>'
+        if key == "quality" and quality_badge > 0:
+            return f'<span class="badge">{quality_badge}</span>'
+        return ""
+
+    nav_html = ""
+    for key, label in NAV_PRIMARY:
+        nav_html += (
+            f'<a class="navitem{" active" if key == active else ""}" '
+            f'href="/workbench/{key}?{q}">{label}{_badge_for(key)}</a>')
+    more_hot = active in {k for k, _ in NAV_MORE}
+    more_items = "".join(
+        f'<a class="{"on" if key == active else ""}" '
+        f'href="/workbench/{key}?{q}">{label}{_badge_for(key)}</a>'
+        for key, label in NAV_MORE)
+    nav_html += (
+        f'<details class="nav-more{" hot" if more_hot else ""}">'
+        f'<summary>更多 ▾</summary>'
+        f'<div class="menu">{more_items}</div></details>')
     refresh_meta = (f'<meta http-equiv="refresh" content="{refresh}">' if refresh else "")
+    who = (f'<div class="b2">营养师 · {esc(adv)} · '
+           f'<a href="/workbench/whoami?t={esc(t)}">切换</a></div>' if adv
+           else '<div class="b2">营养师工作台</div>')
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 {refresh_meta}<meta name="viewport" content="width=device-width,initial-scale=1">
@@ -300,7 +381,7 @@ def _layout(t: str, title: str, sub: str, active: str,
 <header class="topbar">
   <div class="brand">
     <span class="logo"></span>
-    <div><div class="b1">AI 健康助理</div><div class="b2">营养师工作台</div></div>
+    <div><div class="b1">AI 健康助理</div>{who}</div>
   </div>
   <nav class="nav">{nav_html}</nav>
 </header>
@@ -308,6 +389,42 @@ def _layout(t: str, title: str, sub: str, active: str,
   <h1 class="pagetitle">{esc(title)}<span class="sub">{esc(sub)}</span></h1>
   {content}
 </main>
+</body></html>"""
+
+
+def _render_advisor_pick(t: str, users: list[str], err: str = "") -> str:
+    """令牌通过后选营养师身份（无密码，白名单即权限）。"""
+    esc = html.escape
+    err_box = f'<div class="errbox">{esc(err)}</div>' if err else ""
+    links = "".join(
+        f'<a class="btn primary" style="display:block;text-align:center;'
+        f'margin:8px 0;text-decoration:none" '
+        f'href="/workbench/dashboard?t={esc(t)}&advisor={esc(u)}">{esc(u)}</a>'
+        for u in users)
+    return f"""<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>选择身份 · 营养师工作台</title>
+<style>{_CSS}
+.login-wrap{{max-width:360px;margin:80px auto}}
+.login-wrap .b1{{color:var(--blue);font-size:18px}}
+.login-wrap .b2{{color:var(--muted);font-size:12px}}
+</style></head>
+<body>
+<div class="container login-wrap">
+  <div class="brand" style="justify-content:center;margin-bottom:24px">
+    <span class="logo"></span>
+    <div><div class="b1">AI 健康助理</div>
+      <div class="b2">请选择你的营养师身份</div></div>
+  </div>
+  <div class="card">
+    {err_box}
+    <div class="meta" style="margin-bottom:12px">
+      只看自己绑定的客户；未绑定营养师的普通用户大家都能看到。
+    </div>
+    {links or '<p class="empty">未配置 ADVISOR_USERIDS</p>'}
+  </div>
+</div>
 </body></html>"""
 
 
@@ -333,30 +450,132 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         if not secrets.compare_digest(t, token):
             raise HTTPException(status_code=403, detail="无效访问令牌")
 
-    @router.get("/alerts", response_class=HTMLResponse)
-    def alerts_page(t: str = Query(""), status: str = Query("open")):
+    def _allowed_advisors() -> list[str]:
+        from ai_platform.shadow.advisor_bot import advisor_userids_from_env
+        return advisor_userids_from_env()
+
+    def _resolve_advisor(request: Request, advisor_q: str = "") -> str:
+        """返回已校验的营养师 userid；未配置白名单时返回空（不隔离）。"""
+        allowed = _allowed_advisors()
+        if not allowed:
+            _wb_advisor.set("")
+            return ""
+        cand = (advisor_q or request.cookies.get(_ADVISOR_COOKIE) or "").strip()
+        if cand in allowed:
+            _wb_advisor.set(cand)
+            return cand
+        _wb_advisor.set("")
+        return ""
+
+    def _picker_or_none(t: str, request: Request,
+                        advisor_q: str = "") -> HTMLResponse | None:
+        allowed = _allowed_advisors()
+        if not allowed:
+            _wb_advisor.set("")
+            return None
+        if _resolve_advisor(request, advisor_q):
+            return None
+        return HTMLResponse(_render_advisor_pick(t, allowed))
+
+    def _html(body: str, advisor: str = "",
+              set_cookie: bool = False) -> HTMLResponse:
+        resp = HTMLResponse(body)
+        if set_cookie and advisor:
+            resp.set_cookie(
+                _ADVISOR_COOKIE, advisor,
+                httponly=True, samesite="lax", max_age=90 * 86400)
+        return resp
+
+    def _redir(path: str, t: str, advisor: str = "", **extra) -> "RedirectResponse":
+        from fastapi.responses import RedirectResponse
+        adv = advisor or _wb_advisor.get() or ""
+        q = _adv_q(t, adv, **extra)
+        resp = RedirectResponse(url=f"/workbench/{path}?{q}", status_code=303)
+        if adv:
+            resp.set_cookie(
+                _ADVISOR_COOKIE, adv,
+                httponly=True, samesite="lax", max_age=90 * 86400)
+        return resp
+
+    def _assert_client_scope(client: ClientProfile | None) -> None:
+        adv = (_wb_advisor.get() or "").strip()
+        if not adv or client is None:
+            return
+        if not client_in_advisor_scope(client, adv):
+            raise HTTPException(status_code=403, detail="该客户属于其他营养师")
+
+    def _load_scoped_clients(session):
+        """返回 (scoped_list, by_id_all, by_uid_all)。
+
+        列表/下拉用 scoped；filter_by_* 必须用全量 by_*，
+        否则「别人的客户」不在 map 里会被当成未绑定而误显示。
+        """
+        adv = (_wb_advisor.get() or "").strip()
+        all_clients = ClientRepository(session).list_all()
+        by_id = {c.id: c for c in all_clients}
+        by_uid = {c.external_userid: c for c in all_clients}
+        scoped = filter_clients(all_clients, adv)
+        return scoped, by_id, by_uid
+
+    def _require_uid_scope(session, uid: str) -> ClientProfile | None:
+        """校验 external_userid 在范围内；不存在返回 None，越权抛 403。"""
+        client = session.scalar(
+            select(ClientProfile).where(ClientProfile.external_userid == uid))
+        if client is None:
+            return None
+        _assert_client_scope(client)
+        return client
+
+    def _require_client_id_scope(session, client_id: int) -> ClientProfile | None:
+        client = session.get(ClientProfile, client_id)
+        if client is None:
+            return None
+        _assert_client_scope(client)
+        return client
+
+    @router.get("/whoami", response_class=HTMLResponse)
+    def whoami_page(t: str = Query("")):
         _check(t)
+        allowed = _allowed_advisors()
+        resp = HTMLResponse(_render_advisor_pick(
+            t, allowed, err="请重新选择身份" if allowed else "未配置 ADVISOR_USERIDS"))
+        resp.delete_cookie(_ADVISOR_COOKIE)
+        _wb_advisor.set("")
+        return resp
+
+    @router.get("/alerts", response_class=HTMLResponse)
+    def alerts_page(request: Request, t: str = Query(""),
+                    advisor: str = Query(""), status: str = Query("open")):
+        _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
             repo = AlertRepository(session)
             counts = repo.count_by_status()
             alerts = repo.list_alerts(None if status == "all" else status)
-            uids = list({a.external_userid for a in alerts if a.external_userid})
+            clients = {c.external_userid: c
+                       for c in ClientRepository(session).list_all()}
+            alerts = filter_by_external_userid(alerts, clients, adv)
             nicknames = {}
-            if uids:
-                for c in session.scalars(
-                        select(ClientProfile).where(
-                            ClientProfile.external_userid.in_(uids))).all():
-                    if c.nickname:
-                        nicknames[c.external_userid] = c.nickname
+            for a in alerts:
+                c = clients.get(a.external_userid)
+                if c and c.nickname:
+                    nicknames[a.external_userid] = c.nickname
         finally:
             session.close()
-        return _render_alerts(t, status, counts, alerts, nicknames=nicknames)
+        return _html(
+            _render_alerts(t, status, counts, alerts, nicknames=nicknames),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.post("/alerts/{alert_id}/status")
-    def set_status(alert_id: int, t: str = Query(""),
+    def set_status(request: Request, alert_id: int, t: str = Query(""),
+                   advisor: str = Query(""),
                    status: str = Query(...), back: str = Query("open")):
         _check(t)
+        _resolve_advisor(request, advisor)
         if status not in ("acked", "closed"):
             raise HTTPException(status_code=400, detail="非法状态")
         session = get_session()
@@ -366,13 +585,17 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             session.close()
         if not ok:
             raise HTTPException(status_code=404, detail="告警不存在")
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(
-            url=f"/workbench/alerts?t={t}&status={back}", status_code=303)
+        return _redir("alerts", t, status=back)
 
     @router.get("/clients", response_class=HTMLResponse)
-    def clients_page(t: str = Query(""), mode: str = Query("all")):
+    def clients_page(request: Request, t: str = Query(""),
+                     advisor: str = Query(""), mode: str = Query("all"),
+                     msg: str = Query(""), err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         mode_f = (mode or "all").strip().lower()
         if mode_f not in ("all", "self", "bound"):
             mode_f = "all"
@@ -385,7 +608,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             from shared.constants.service_mode import (
                 MODE_ADVISOR_BOUND, normalize_service_mode,
             )
-            clients = ClientRepository(session).list_all()
+            clients = filter_clients(
+                ClientRepository(session).list_all(), adv)
             rows = []
             open_total = 0
             for c in clients:
@@ -401,18 +625,59 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 rows.append((c, n_records, n_alerts))
         finally:
             session.close()
-        return _render_clients(t, rows, open_total, mode=mode_f)
+        return _html(
+            _render_clients(t, rows, open_total, mode=mode_f, msg=msg, err=err),
+            adv, set_cookie=bool(advisor and adv))
+
+    @router.post("/clients/claim")
+    def clients_claim(request: Request, t: str = Query(""),
+                      advisor: str = Query(""), u: str = Form("")):
+        """未绑定客户 → 挂到当前营养师名下。"""
+        _check(t)
+        _resolve_advisor(request, advisor)
+        adv = (_wb_advisor.get() or "").strip()
+        if not adv:
+            return _redir("clients", t, err="请先选择营养师身份")
+        uid = (u or "").strip()
+        if not uid:
+            return _redir("clients", t, err="未指定客户")
+        session = get_session()
+        try:
+            client = session.scalar(
+                select(ClientProfile).where(ClientProfile.external_userid == uid))
+            if client is None:
+                return _redir("clients", t, err="客户不存在")
+            bound = (client.bound_advisor_userid or "").strip()
+            if bound and bound != adv:
+                return _redir("clients", t, err="该客户已属于其他营养师")
+            if bound == adv:
+                return _redir("clients", t, msg="已在你名下")
+            ClientRepository(session).bind_advisor(
+                uid, client.open_kfid or "", adv)
+        finally:
+            session.close()
+        return _redir("clients", t, msg="已挂到你名下")
 
     @router.get("/client", response_class=HTMLResponse)
-    def client_page(t: str = Query(""), u: str = Query(""),
-                    err: str = Query(""), ok: str = Query("")):
+    def client_page(request: Request, t: str = Query(""),
+                    advisor: str = Query(""), u: str = Query(""),
+                    err: str = Query(""), ok: str = Query(""),
+                    adh_day: str = Query(""), adh_slot: str = Query(""),
+                    adh_st: str = Query(""), adh_plan: str = Query(""),
+                    log_day: str = Query(""), log_type: str = Query(""),
+                    log_span: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
             client = session.scalar(
                 select(ClientProfile).where(ClientProfile.external_userid == u))
             if client is None:
                 raise HTTPException(status_code=404, detail="客户不存在")
+            _assert_client_scope(client)
             records = RecordRepository(session).list_for_client(client.id)
             alerts = AlertRepository(session).list_for_client(client.external_userid)
             messages = MessageLogRepository(session).list_for_client(
@@ -422,20 +687,31 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             products = ProductRepository(session).list_all(include_off=False)
         finally:
             session.close()
-        return _render_client(t, client, records, alerts, messages,
-                              plan=plan, today_adh=today_adh,
-                              products=products, err=err, ok=ok)
+        return _html(
+            _render_client(
+                t, client, records, alerts, messages,
+                plan=plan, today_adh=today_adh, products=products,
+                err=err, ok=ok,
+                filters={
+                    "adh_day": (adh_day or "").strip(),
+                    "adh_slot": (adh_slot or "").strip(),
+                    "adh_st": (adh_st or "").strip(),
+                    "adh_plan": (adh_plan or "").strip() or "all",
+                    "log_day": (log_day or "").strip(),
+                    "log_type": (log_type or "").strip(),
+                    "log_span": (log_span or "").strip(),
+                }),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.post("/client/outreach")
-    def save_client_outreach(t: str = Query(""), u: str = Form(""),
-                             accept: str = Form("1")):
+    def save_client_outreach(request: Request, t: str = Query(""),
+                             u: str = Form(""), accept: str = Form("1")):
         """360：小知识推送开关（不影响方案打卡催办）"""
         _check(t)
-        from fastapi.responses import RedirectResponse
+        _resolve_advisor(request, "")
         session = get_session()
         try:
-            client = session.scalar(
-                select(ClientProfile).where(ClientProfile.external_userid == u))
+            client = _require_uid_scope(session, u)
             if client is None:
                 raise HTTPException(status_code=404, detail="客户不存在")
             on = accept in ("1", "true", "on", "yes")
@@ -444,20 +720,18 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                    else "已关闭小知识推送")
         finally:
             session.close()
-        return RedirectResponse(
-            url=f"/workbench/client?t={t}&u={_url_escape(u)}&ok={_url_escape(tip)}",
-            status_code=303)
+        return _redir("client", t, u=u, ok=tip)
 
     @router.post("/client/advisor")
-    def save_client_advisor(t: str = Query(""), u: str = Form(""),
+    def save_client_advisor(request: Request, t: str = Query(""),
+                            u: str = Form(""),
                             advisor: str = Form("0")):
-        """360：标记顾问账号（微信产品入库识图）"""
+        """360：标记顾问账号（微信产品入库识图）。Form advisor=0/1，身份靠 Cookie。"""
         _check(t)
-        from fastapi.responses import RedirectResponse
+        _resolve_advisor(request, "")
         session = get_session()
         try:
-            client = session.scalar(
-                select(ClientProfile).where(ClientProfile.external_userid == u))
+            client = _require_uid_scope(session, u)
             if client is None:
                 raise HTTPException(status_code=404, detail="客户不存在")
             on = advisor in ("1", "true", "on", "yes")
@@ -466,14 +740,13 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                    else "已取消顾问标记")
         finally:
             session.close()
-        return RedirectResponse(
-            url=f"/workbench/client?t={t}&u={_url_escape(u)}&ok={_url_escape(tip)}",
-            status_code=303)
+        return _redir("client", t, u=u, ok=tip)
 
     @router.post("/client/plan")
     async def save_client_plan(request: Request, t: str = Query("")):
         """保存/暂停补充方案。优先勾选产品库；items_text 为额外手填行。"""
         _check(t)
+        _resolve_advisor(request, "")
         from datetime import date as _date, timedelta as _td, timezone as _tz
         from fastapi.responses import RedirectResponse
         form = await request.form()
@@ -496,8 +769,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
 
         session = get_session()
         try:
-            client = session.scalar(
-                select(ClientProfile).where(ClientProfile.external_userid == u))
+            client = _require_uid_scope(session, u)
             if client is None:
                 raise HTTPException(status_code=404, detail="客户不存在")
             plans = PlanRepository(session)
@@ -823,26 +1095,42 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             url=f"/workbench/products?t={t}&ok=已删除", status_code=303)
 
     @router.get("/sessions", response_class=HTMLResponse)
-    def sessions_page(t: str = Query(""), u: str = Query(""),
+    def sessions_page(request: Request, t: str = Query(""),
+                      advisor: str = Query(""), u: str = Query(""),
                       err: str = Query(""), msg: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            convs = MessageLogRepository(session).recent_conversations(limit=40)
-            handoff = {h.external_userid: h
-                       for h in HandoffRepository(session).list_human()}
+            clients_by_uid = {
+                c.external_userid: c for c in ClientRepository(session).list_all()}
+            convs = [
+                cv for cv in MessageLogRepository(session).recent_conversations(
+                    limit=40)
+                if uid_in_advisor_scope(
+                    cv.get("external_userid") or "", clients_by_uid, adv)
+            ]
+            handoff = {
+                h.external_userid: h
+                for h in HandoffRepository(session).list_human()
+                if uid_in_advisor_scope(h.external_userid, clients_by_uid, adv)
+            }
             uids = list({cv["external_userid"] for cv in convs
                          if cv.get("external_userid")})
             if kf is not None and uids:
                 from shared.utils.wecom_nickname import sync_nicknames
                 sync_nicknames(kf, session, uids, only_missing=True)
-            nick_rows = session.scalars(
-                select(ClientProfile).where(
-                    ClientProfile.external_userid.in_(uids))).all() if uids else []
-            nicknames = {c.external_userid: (c.nickname or "")
-                         for c in nick_rows}
-            # 若未指定会话：优先打开已接管的，否则最新一条
+            nicknames = {
+                uid: (clients_by_uid[uid].nickname or "")
+                for uid in uids if uid in clients_by_uid
+            }
             active_u = u
+            if active_u and not uid_in_advisor_scope(
+                    active_u, clients_by_uid, adv):
+                raise HTTPException(status_code=403, detail="该客户属于其他营养师")
             if not active_u:
                 if handoff:
                     active_u = next(iter(handoff.keys()))
@@ -854,9 +1142,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 dialog = list(reversed(
                     MessageLogRepository(session).list_for_client(
                         active_u, limit=80)))
-                client = session.scalar(
-                    select(ClientProfile).where(
-                        ClientProfile.external_userid == active_u))
+                client = clients_by_uid.get(active_u)
                 if client:
                     active_kf = client.open_kfid or ""
                     if client.nickname:
@@ -869,68 +1155,66 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         finally:
             session.close()
         taken_n = len(handoff)
-        return _render_sessions(
-            t, convs, handoff, taken_n,
-            active_u=active_u or "", active_kf=active_kf,
-            dialog=dialog, err=err, ok=msg, nicknames=nicknames)
+        return _html(
+            _render_sessions(
+                t, convs, handoff, taken_n,
+                active_u=active_u or "", active_kf=active_kf,
+                dialog=dialog, err=err, ok=msg, nicknames=nicknames),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.post("/sessions/take")
-    def take_session(t: str = Query(""), u: str = Form(""),
-                     open_kfid: str = Form("")):
+    def take_session(request: Request, t: str = Query(""),
+                     u: str = Form(""), open_kfid: str = Form("")):
         _check(t)
-        from fastapi.responses import RedirectResponse
+        _resolve_advisor(request, "")
         if not u:
-            return RedirectResponse(
-                url=f"/workbench/sessions?t={t}&err={_url_escape('未指定客户')}",
-                status_code=303)
+            return _redir("sessions", t, err="未指定客户")
         session = get_session()
         try:
+            client = session.scalar(
+                select(ClientProfile).where(ClientProfile.external_userid == u))
+            if client is not None:
+                _assert_client_scope(client)
             HandoffRepository(session).take(u, open_kfid or "")
         finally:
             session.close()
-        return RedirectResponse(
-            url=f"/workbench/sessions?t={t}&u={_url_escape(u)}",
-            status_code=303)
+        return _redir("sessions", t, u=u)
 
     @router.post("/sessions/release")
-    def release_session(t: str = Query(""), u: str = Form("")):
+    def release_session(request: Request, t: str = Query(""),
+                        u: str = Form("")):
         _check(t)
-        from fastapi.responses import RedirectResponse
+        _resolve_advisor(request, "")
         session = get_session()
         try:
             if u:
-                HandoffRepository(session).release(u)
-        finally:
-            session.close()
-        return RedirectResponse(
-            url=f"/workbench/sessions?t={t}&u={_url_escape(u)}" if u
-            else f"/workbench/sessions?t={t}",
-            status_code=303)
-
-    @router.post("/sessions/send")
-    def send_session(t: str = Query(""), u: str = Form(""),
-                     open_kfid: str = Form(""), msg: str = Form("")):
-        _check(t)
-        from fastapi.responses import RedirectResponse
-        if not u:
-            return RedirectResponse(
-                url=f"/workbench/sessions?t={t}&err={_url_escape('未指定客户')}",
-                status_code=303)
-        if not msg or not msg.strip():
-            return RedirectResponse(
-                url=f"/workbench/sessions?t={t}&u={_url_escape(u)}"
-                    f"&err={_url_escape('请输入要发送的内容')}",
-                status_code=303)
-        session = get_session()
-        try:
-            okfid = open_kfid or ""
-            if not okfid:
                 client = session.scalar(
                     select(ClientProfile).where(
                         ClientProfile.external_userid == u))
-                if client:
-                    okfid = client.open_kfid or ""
-            # 发送前确保处于人工接管（点发送即接管，避免漏点）
+                if client is not None:
+                    _assert_client_scope(client)
+                HandoffRepository(session).release(u)
+        finally:
+            session.close()
+        return _redir("sessions", t, u=u) if u else _redir("sessions", t)
+
+    @router.post("/sessions/send")
+    def send_session(request: Request, t: str = Query(""),
+                     u: str = Form(""), open_kfid: str = Form(""),
+                     msg: str = Form("")):
+        _check(t)
+        _resolve_advisor(request, "")
+        if not u:
+            return _redir("sessions", t, err="未指定客户")
+        if not msg or not msg.strip():
+            return _redir("sessions", t, u=u, err="请输入要发送的内容")
+        session = get_session()
+        try:
+            client = session.scalar(
+                select(ClientProfile).where(ClientProfile.external_userid == u))
+            if client is not None:
+                _assert_client_scope(client)
+            okfid = open_kfid or ((client.open_kfid if client else "") or "")
             if not HandoffRepository(session).is_human(u):
                 HandoffRepository(session).take(u, okfid)
             MessageLogRepository(session).log(
@@ -948,22 +1232,22 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 logger.warning("工作台发消息失败 %s: %s", u[:8], e)
         else:
             tip = "已记出发言（当前未接企微客户端，客户侧可能收不到）"
-        q = f"u={_url_escape(u)}"
         if err:
-            q += f"&err={_url_escape(err)}"
-        elif tip:
-            q += f"&msg={_url_escape(tip)}"
-        return RedirectResponse(
-            url=f"/workbench/sessions?t={t}&{q}", status_code=303)
+            return _redir("sessions", t, u=u, err=err)
+        return _redir("sessions", t, u=u, msg=tip)
 
     @router.get("/manual", response_class=HTMLResponse)
-    def manual_page(t: str = Query(""), u: str = Query(""),
+    def manual_page(request: Request, t: str = Query(""),
+                    advisor: str = Query(""), u: str = Query(""),
                     mid: str = Query(""), err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            client = session.scalar(
-                select(ClientProfile).where(ClientProfile.external_userid == u))
+            client = _require_uid_scope(session, u)
             if client is None:
                 raise HTTPException(status_code=404, detail="客户不存在")
             msg = (session.get(MessageLog, int(mid))
@@ -972,19 +1256,21 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             session.close()
         if msg is None:
             raise HTTPException(status_code=404, detail="消息不存在")
-        return _render_manual(t, u, msg, err=err)
+        return _html(_render_manual(t, u, msg, err=err),
+                     adv, set_cookie=bool(advisor and adv))
 
     @router.post("/manual")
-    def manual_submit(t: str = Query(""), u: str = Form(""),
-                      mid: str = Form(""), metric_type: str = Form(""),
+    def manual_submit(request: Request, t: str = Query(""),
+                      u: str = Form(""), mid: str = Form(""),
+                      metric_type: str = Form(""),
                       value1: str = Form(""), value2: str = Form(""),
                       unit: str = Form(""), context: str = Form(""),
                       measured_at: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         session = get_session()
         try:
-            client = session.scalar(
-                select(ClientProfile).where(ClientProfile.external_userid == u))
+            client = _require_uid_scope(session, u)
             if client is None:
                 raise HTTPException(status_code=404, detail="客户不存在")
             msg = (session.get(MessageLog, int(mid))
@@ -994,7 +1280,6 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             if metrics is None:
                 err = "数值无效，请检查后重新填写"
                 if msg is not None:
-                    from fastapi.responses import HTMLResponse
                     return HTMLResponse(_render_manual(t, u, msg, err=err))
                 raise HTTPException(status_code=400, detail=err)
             raw_text = "[手动补录] " + (msg.content if msg else "(无关联消息)")
@@ -1003,29 +1288,36 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 msgid=(f"manual_{mid}" if (mid and mid.isdigit()) else None))
         finally:
             session.close()
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/client?t={t}&u={u}",
-                               status_code=303)
+        return _redir("client", t, u=u)
 
     # ---------- N5 月报草稿审核（HITL） ----------
 
     @router.get("/reports", response_class=HTMLResponse)
-    def reports_page(t: str = Query(""), err: str = Query("")):
+    def reports_page(request: Request, t: str = Query(""),
+                     advisor: str = Query(""), err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            drafts = MonthlyReportRepository(session).list_all()
-            clients = ClientRepository(session).list_all()
-            pending_n = MonthlyReportRepository(session).count_pending()
-            client_map = {c.id: c for c in clients}
+            scoped, by_id, _ = _load_scoped_clients(session)
+            drafts = filter_by_client_id(
+                MonthlyReportRepository(session).list_all(), by_id, adv)
+            pending_n = sum(1 for d in drafts if d.status == "draft")
+            client_map = {c.id: c for c in scoped}
         finally:
             session.close()
-        return _render_reports(t, drafts, client_map, pending_n, err=err)
+        return _html(
+            _render_reports(t, drafts, client_map, pending_n, err=err),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.post("/reports/generate")
-    def reports_generate(t: str = Query(""), client_id: str = Form(""),
-                         period: str = Form("")):
+    def reports_generate(request: Request, t: str = Query(""),
+                         client_id: str = Form(""), period: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             cid = int(client_id)
         except (TypeError, ValueError):
@@ -1034,16 +1326,22 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             raise HTTPException(status_code=400, detail="月份格式应为 YYYY-MM")
         session = get_session()
         try:
+            if _require_client_id_scope(session, cid) is None:
+                raise HTTPException(status_code=404, detail="客户不存在")
             MonthlyReportRepository(session).generate(cid, period, reviewer="wb")
         finally:
             session.close()
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/reports?t={t}", status_code=303)
+        return _redir("reports", t)
 
     @router.get("/report", response_class=HTMLResponse)
-    def report_page(t: str = Query(""), rid: str = Query(""),
+    def report_page(request: Request, t: str = Query(""),
+                    advisor: str = Query(""), rid: str = Query(""),
                     err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         try:
             did = int(rid)
         except (TypeError, ValueError):
@@ -1053,15 +1351,17 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             draft = MonthlyReportRepository(session).get(did)
             if draft is None:
                 raise HTTPException(status_code=404, detail="草稿不存在")
-            client = session.get(ClientProfile, draft.client_id)
+            client = _require_client_id_scope(session, draft.client_id)
         finally:
             session.close()
-        return _render_report(t, draft, client, err=err)
+        return _html(_render_report(t, draft, client, err=err),
+                     adv, set_cookie=bool(advisor and adv))
 
     @router.post("/report/approve")
-    def report_approve(t: str = Query(""), rid: str = Form(""),
-                       summary_text: str = Form("")):
+    def report_approve(request: Request, t: str = Query(""),
+                       rid: str = Form(""), summary_text: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             did = int(rid)
         except (TypeError, ValueError):
@@ -1071,6 +1371,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             draft = MonthlyReportRepository(session).get(did)
             if draft is None:
                 raise HTTPException(status_code=404, detail="草稿不存在")
+            _require_client_id_scope(session, draft.client_id)
             content = dict(draft.content)
             content["summary_text"] = summary_text
             ok = MonthlyReportRepository(session).approve(
@@ -1079,13 +1380,13 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             session.close()
         if not ok:
             raise HTTPException(status_code=404, detail="草稿不存在")
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/reports?t={t}", status_code=303)
+        return _redir("reports", t)
 
     @router.post("/report/reject")
-    def report_reject(t: str = Query(""), rid: str = Form(""),
-                      reason: str = Form("")):
+    def report_reject(request: Request, t: str = Query(""),
+                      rid: str = Form(""), reason: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             did = int(rid)
         except (TypeError, ValueError):
@@ -1094,42 +1395,54 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             session = get_session()
             try:
                 draft = MonthlyReportRepository(session).get(did)
-                client = (session.get(ClientProfile, draft.client_id)
+                client = (_require_client_id_scope(session, draft.client_id)
                           if draft else None)
             finally:
                 session.close()
-            return _render_report(t, draft, client,
-                                  err="驳回需填写原因")
+            return HTMLResponse(_render_report(t, draft, client,
+                                               err="驳回需填写原因"))
         session = get_session()
         try:
+            draft = MonthlyReportRepository(session).get(did)
+            if draft is None:
+                raise HTTPException(status_code=404, detail="草稿不存在")
+            _require_client_id_scope(session, draft.client_id)
             ok = MonthlyReportRepository(session).reject(
                 did, reviewer="wb", reason=reason.strip())
         finally:
             session.close()
         if not ok:
             raise HTTPException(status_code=404, detail="草稿不存在")
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/reports?t={t}", status_code=303)
+        return _redir("reports", t)
 
     # ---------- 周报短草稿（有打卡才生成，扫一眼再发） ----------
 
     @router.get("/weekly", response_class=HTMLResponse)
-    def weekly_page(t: str = Query(""), err: str = Query("")):
+    def weekly_page(request: Request, t: str = Query(""),
+                    advisor: str = Query(""), err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            drafts = WeeklyReportRepository(session).list_all()
-            clients = ClientRepository(session).list_all()
-            pending_n = WeeklyReportRepository(session).count_pending()
-            client_map = {c.id: c for c in clients}
+            scoped, by_id, _ = _load_scoped_clients(session)
+            drafts = filter_by_client_id(
+                WeeklyReportRepository(session).list_all(), by_id, adv)
+            pending_n = sum(1 for d in drafts if d.status == "draft")
+            client_map = {c.id: c for c in scoped}
         finally:
             session.close()
-        return _render_weekly(t, drafts, client_map, pending_n, err=err)
+        return _html(
+            _render_weekly(t, drafts, client_map, pending_n, err=err),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.post("/weekly/generate")
-    def weekly_generate(t: str = Query(""), client_id: str = Form(""),
-                        period: str = Form("")):
+    def weekly_generate(request: Request, t: str = Query(""),
+                        client_id: str = Form(""), period: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             cid = int(client_id)
         except (TypeError, ValueError):
@@ -1138,19 +1451,24 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             raise HTTPException(status_code=400, detail="周期应为周一日期 YYYY-MM-DD")
         session = get_session()
         try:
+            if _require_client_id_scope(session, cid) is None:
+                raise HTTPException(status_code=404, detail="客户不存在")
             draft = WeeklyReportRepository(session).generate(
                 cid, period, reviewer="wb")
             err = "" if draft is not None else "该客户本周无打卡，未生成草稿"
         finally:
             session.close()
-        from fastapi.responses import RedirectResponse
-        q = f"&err={_url_escape(err)}" if err else ""
-        return RedirectResponse(url=f"/workbench/weekly?t={t}{q}", status_code=303)
+        return _redir("weekly", t, err=err) if err else _redir("weekly", t)
 
     @router.get("/weekly/view", response_class=HTMLResponse)
-    def weekly_view(t: str = Query(""), rid: str = Query(""),
+    def weekly_view(request: Request, t: str = Query(""),
+                    advisor: str = Query(""), rid: str = Query(""),
                     err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         try:
             did = int(rid)
         except (TypeError, ValueError):
@@ -1160,34 +1478,40 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             draft = WeeklyReportRepository(session).get(did)
             if draft is None:
                 raise HTTPException(status_code=404, detail="草稿不存在")
-            client = session.get(ClientProfile, draft.client_id)
+            client = _require_client_id_scope(session, draft.client_id)
         finally:
             session.close()
-        return _render_weekly_view(t, draft, client, err=err)
+        return _html(_render_weekly_view(t, draft, client, err=err),
+                     adv, set_cookie=bool(advisor and adv))
 
     @router.post("/weekly/approve")
-    def weekly_approve(t: str = Query(""), rid: str = Form(""),
-                       summary: str = Form("")):
+    def weekly_approve(request: Request, t: str = Query(""),
+                       rid: str = Form(""), summary: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             did = int(rid)
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="草稿参数无效")
         session = get_session()
         try:
+            draft = WeeklyReportRepository(session).get(did)
+            if draft is None:
+                raise HTTPException(status_code=404, detail="草稿不存在")
+            _require_client_id_scope(session, draft.client_id)
             ok = WeeklyReportRepository(session).approve(
                 did, reviewer="wb", edited_summary=summary)
         finally:
             session.close()
         if not ok:
             raise HTTPException(status_code=404, detail="草稿不存在")
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/weekly?t={t}", status_code=303)
+        return _redir("weekly", t)
 
     @router.post("/weekly/reject")
-    def weekly_reject(t: str = Query(""), rid: str = Form(""),
-                      reason: str = Form("")):
+    def weekly_reject(request: Request, t: str = Query(""),
+                      rid: str = Form(""), reason: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             did = int(rid)
         except (TypeError, ValueError):
@@ -1196,141 +1520,288 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             session = get_session()
             try:
                 draft = WeeklyReportRepository(session).get(did)
-                client = (session.get(ClientProfile, draft.client_id)
+                client = (_require_client_id_scope(session, draft.client_id)
                           if draft else None)
             finally:
                 session.close()
-            return _render_weekly_view(t, draft, client, err="驳回需填写原因")
+            return HTMLResponse(
+                _render_weekly_view(t, draft, client, err="驳回需填写原因"))
         session = get_session()
         try:
+            draft = WeeklyReportRepository(session).get(did)
+            if draft is None:
+                raise HTTPException(status_code=404, detail="草稿不存在")
+            _require_client_id_scope(session, draft.client_id)
             ok = WeeklyReportRepository(session).reject(
                 did, reviewer="wb", reason=reason.strip())
         finally:
             session.close()
         if not ok:
             raise HTTPException(status_code=404, detail="草稿不存在")
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/weekly?t={t}", status_code=303)
+        return _redir("weekly", t)
 
-    # ---------- 话术草稿（备查，不进必须处理待办） ----------
+    # ---------- 话术 / 沟通策略草稿（备查，不进必须处理待办；默认不发送） ----------
 
     @router.get("/advice", response_class=HTMLResponse)
-    def advice_page(t: str = Query("")):
+    def advice_page(request: Request, t: str = Query(""),
+                    advisor: str = Query(""), err: str = Query(""),
+                    ok: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            drafts = AdviceDraftRepository(session).list_pending()
-            clients = {c.external_userid: c
-                       for c in ClientRepository(session).list_all()}
+            scoped, by_id, by_uid = _load_scoped_clients(session)
+            drafts = filter_by_client_id(
+                AdviceDraftRepository(session).list_pending(), by_id, adv)
+            client_by_id = {c.id: c for c in scoped}
         finally:
             session.close()
-        return _render_advice(t, drafts, clients)
+        return _html(
+            _render_advice(t, drafts, by_uid, client_by_id, err=err, ok=ok),
+            adv, set_cookie=bool(advisor and adv))
+
+    @router.post("/advice/generate")
+    def advice_generate(request: Request, t: str = Query(""),
+                        client_id: str = Form(""),
+                        trigger: str = Form("manual")):
+        _check(t)
+        _resolve_advisor(request, "")
+        try:
+            cid = int(client_id)
+        except (TypeError, ValueError):
+            return _redir("advice", t, err="请选择客户")
+        allowed = {"manual", "missed_dose", "abnormal_vital", "new_data",
+                   "interval_care", "report_ready"}
+        trig = trigger if trigger in allowed else "manual"
+        session = get_session()
+        try:
+            client = _require_client_id_scope(session, cid)
+            if client is None:
+                return _redir("advice", t, err="客户不存在")
+            from ai_platform.shadow.advice_strategy_run import create_followup_draft
+            out = create_followup_draft(
+                session, client, trigger=trig, force=True)
+        finally:
+            session.close()
+        if out.get("ok"):
+            return _redir(
+                "advice/view", t, rid=str(out["draft_id"]),
+                ok="策略草稿已生成（未发送）")
+        return _redir("advice", t, err=out.get("reason") or "未生成")
+
+    @router.get("/advice/view", response_class=HTMLResponse)
+    def advice_view(request: Request, t: str = Query(""),
+                    advisor: str = Query(""), rid: str = Query(""),
+                    ok: str = Query(""), err: str = Query("")):
+        _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
+        try:
+            did = int(rid)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=404, detail="草稿不存在")
+        session = get_session()
+        try:
+            draft = AdviceDraftRepository(session).get(did)
+            if draft is None:
+                raise HTTPException(status_code=404, detail="草稿不存在")
+            client = _require_client_id_scope(session, draft.client_id)
+        finally:
+            session.close()
+        return _html(
+            _render_advice_view(t, draft, client, ok=ok, err=err),
+            adv, set_cookie=bool(advisor and adv))
+
+    def _advice_draft_scoped(session, did: int):
+        draft = AdviceDraftRepository(session).get(did)
+        if draft is None:
+            raise HTTPException(status_code=404, detail="草稿不存在")
+        _require_client_id_scope(session, draft.client_id)
+        return draft
 
     @router.post("/advice/used")
-    def advice_used(t: str = Query(""), rid: str = Form("")):
+    def advice_used(request: Request, t: str = Query(""), rid: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             did = int(rid)
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="参数无效")
         session = get_session()
         try:
+            _advice_draft_scoped(session, did)
             AdviceDraftRepository(session).mark_used(did)
         finally:
             session.close()
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/advice?t={t}", status_code=303)
+        return _redir("advice", t)
 
     @router.post("/advice/discard")
-    def advice_discard(t: str = Query(""), rid: str = Form("")):
+    def advice_discard(request: Request, t: str = Query(""),
+                       rid: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             did = int(rid)
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="参数无效")
         session = get_session()
         try:
+            _advice_draft_scoped(session, did)
             AdviceDraftRepository(session).discard(did)
         finally:
             session.close()
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/advice?t={t}", status_code=303)
+        return _redir("advice", t)
+
+    @router.post("/advice/later")
+    def advice_later(request: Request, t: str = Query(""), rid: str = Form("")):
+        _check(t)
+        _resolve_advisor(request, "")
+        try:
+            did = int(rid)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="参数无效")
+        session = get_session()
+        try:
+            _advice_draft_scoped(session, did)
+            AdviceDraftRepository(session).mark_later(did)
+        finally:
+            session.close()
+        return _redir("advice", t)
 
     # ---------- 体检报告 AI 建议复核（顾问确认后才算正式落档） ----------
     @router.get("/report-reviews", response_class=HTMLResponse)
-    def report_reviews_page(t: str = Query(""), err: str = Query("")):
+    def report_reviews_page(request: Request, t: str = Query(""),
+                            advisor: str = Query(""), err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            pending = RecordRepository(session).list_pending_ai_comments()
-            client_map = {c.id: c for c in ClientRepository(session).list_all()}
+            scoped, by_id, _ = _load_scoped_clients(session)
+            pending = filter_by_client_id(
+                RecordRepository(session).list_pending_ai_comments(),
+                by_id, adv)
             pending_n = len(pending)
+            client_map = {c.id: c for c in scoped}
         finally:
             session.close()
-        return _render_report_reviews(t, pending, client_map, pending_n, err=err)
+        return _html(
+            _render_report_reviews(t, pending, client_map, pending_n, err=err),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.post("/report-reviews/confirm")
-    def report_review_confirm(t: str = Query(""), rid: str = Form(""),
-                              comment: str = Form("")):
+    def report_review_confirm(request: Request, t: str = Query(""),
+                              rid: str = Form(""), comment: str = Form("")):
         _check(t)
-        from fastapi.responses import RedirectResponse
+        _resolve_advisor(request, "")
         try:
             record_id = int(rid)
         except (TypeError, ValueError):
-            return RedirectResponse(
-                url=f"/workbench/report-reviews?t={t}&err=无效记录", status_code=303)
+            return _redir("report-reviews", t, err="无效记录")
         session = get_session()
         try:
+            from persistence.models import HealthRecord
+            rec = session.get(HealthRecord, record_id)
+            if rec is None:
+                return _redir("report-reviews", t, err="无效记录")
+            _require_client_id_scope(session, rec.client_id)
             ok = RecordRepository(session).confirm_ai_comment(
                 record_id, text=comment)
         finally:
             session.close()
         if ok is None:
-            return RedirectResponse(
-                url=f"/workbench/report-reviews?t={t}&err=确认失败（正文不能为空）",
-                status_code=303)
-        return RedirectResponse(url=f"/workbench/report-reviews?t={t}", status_code=303)
+            return _redir("report-reviews", t, err="确认失败（正文不能为空）")
+        return _redir("report-reviews", t)
 
     @router.post("/report-reviews/reject")
-    def report_review_reject(t: str = Query(""), rid: str = Form("")):
+    def report_review_reject(request: Request, t: str = Query(""),
+                             rid: str = Form("")):
         _check(t)
-        from fastapi.responses import RedirectResponse
+        _resolve_advisor(request, "")
         try:
             record_id = int(rid)
         except (TypeError, ValueError):
-            return RedirectResponse(
-                url=f"/workbench/report-reviews?t={t}&err=无效记录", status_code=303)
+            return _redir("report-reviews", t, err="无效记录")
         session = get_session()
         try:
+            from persistence.models import HealthRecord
+            rec = session.get(HealthRecord, record_id)
+            if rec is None:
+                return _redir("report-reviews", t, err="无效记录")
+            _require_client_id_scope(session, rec.client_id)
             RecordRepository(session).reject_ai_comment(record_id)
         finally:
             session.close()
-        return RedirectResponse(url=f"/workbench/report-reviews?t={t}", status_code=303)
+        return _redir("report-reviews", t)
 
-    # ---------- N7 每日工作面板（聚合首屏 · 例行批量 / 例外逐条） ----------
+    # ---------- 今日任务（AI 汇总 · 营养师只做决定） ----------
     @router.get("/", response_class=HTMLResponse)
     @router.get("/dashboard", response_class=HTMLResponse)
-    def dashboard_page(t: str = Query(""), msg: str = Query(""),
-                       err: str = Query("")):
+    def dashboard_page(request: Request, t: str = Query(""),
+                       advisor: str = Query(""),
+                       msg: str = Query(""), err: str = Query("")):
         if not t or not secrets.compare_digest(t, token):
             return HTMLResponse(
                 _render_login(t, err="请输入访问令牌" if not t else "令牌无效"),
                 status_code=401 if t else 200)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            open_alerts = AlertRepository(session).list_alerts("open")
-            pending_reports = MonthlyReportRepository(session).count_pending()
-            pending_reviews = RecordRepository(session).count_pending_ai_comments()
+            from ai_platform.shadow.daily_tasks import (
+                KIND_LABEL, pick_next, run_daily_advisor_tasks,
+            )
+            stats = run_daily_advisor_tasks(session)
+            task_date = stats["task_date"]
             clients = {c.external_userid: c
                        for c in ClientRepository(session).list_all()}
             clients_by_id = {c.id: c for c in clients.values()}
+            tasks = filter_by_external_userid(
+                AdvisorTaskRepository(session).list_open(task_date),
+                clients, adv)
+            msglog = MessageLogRepository(session)
+            rows = []
+            for task in tasks:
+                c = clients.get(task.external_userid)
+                last = msglog.last_inbound_at(task.external_userid)
+                eligible, reason = _outreach_eligible(last)
+                rows.append((task, c, eligible, reason))
+            now_task, now_why = pick_next(tasks)
+            pending_reports = MonthlyReportRepository(session).count_pending()
+            pending_reviews = RecordRepository(session).count_pending_ai_comments()
+            weekly_rows, monthly_rows = [], []
+            for d in WeeklyReportRepository(session).list_approved():
+                c = clients_by_id.get(d.client_id)
+                if c is not None and not client_in_advisor_scope(c, adv):
+                    continue
+                uid = c.external_userid if c else ""
+                last = msglog.last_inbound_at(uid) if uid else None
+                weekly_rows.append((d, c, *_outreach_eligible(last)))
+            for d in MonthlyReportRepository(session).list_approved():
+                c = clients_by_id.get(d.client_id)
+                if c is not None and not client_in_advisor_scope(c, adv):
+                    continue
+                uid = c.external_userid if c else ""
+                last = msglog.last_inbound_at(uid) if uid else None
+                monthly_rows.append((d, c, *_outreach_eligible(last)))
+            # 兼容旧测：仍算例行/例外（供次要信息）
+            open_alerts = filter_by_external_userid(
+                AlertRepository(session).list_alerts("open"), clients, adv)
             plans = {p.client_id: p
                      for p in PlanRepository(session).list_active_clients()}
             routine, exceptions = [], []
             for a in open_alerts:
                 c = clients.get(a.external_userid)
-                last = MessageLogRepository(session).last_inbound_at(
-                    a.external_userid)
+                last = msglog.last_inbound_at(a.external_userid)
                 eligible, reason = _outreach_eligible(last)
                 if _is_routine_flag(a.flag):
                     script = _DEFAULT_CHECKIN_NUDGE
@@ -1341,30 +1812,160 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                     routine.append((a, c, script, eligible, reason))
                 else:
                     exceptions.append((a, c, eligible, reason))
-            weekly_ready = WeeklyReportRepository(session).list_approved()
-            weekly_rows = []
-            for d in weekly_ready:
-                c = clients_by_id.get(d.client_id)
-                uid = c.external_userid if c else ""
-                last = (MessageLogRepository(session).last_inbound_at(uid)
-                        if uid else None)
-                eligible, reason = _outreach_eligible(last)
-                weekly_rows.append((d, c, eligible, reason))
-            monthly_ready = MonthlyReportRepository(session).list_approved()
-            monthly_rows = []
-            for d in monthly_ready:
-                c = clients_by_id.get(d.client_id)
-                uid = c.external_userid if c else ""
-                last = (MessageLogRepository(session).last_inbound_at(uid)
-                        if uid else None)
-                eligible, reason = _outreach_eligible(last)
-                monthly_rows.append((d, c, eligible, reason))
         finally:
             session.close()
-        return _render_dashboard(
-            t, routine, exceptions, weekly_rows, monthly_rows,
+        body = _render_today_tasks(
+            t, rows, stats, KIND_LABEL,
+            weekly_rows, monthly_rows,
             pending_reports, pending_reviews,
-            msg=msg, err=err)
+            routine, exceptions,
+            msg=msg, err=err,
+            now_task=now_task, now_why=now_why)
+        return _html(body, adv, set_cookie=bool(advisor and adv))
+
+    @router.post("/dashboard/refresh")
+    def dashboard_refresh(request: Request, t: str = Query(""),
+                          advisor: str = Query("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        session = get_session()
+        try:
+            from ai_platform.shadow.daily_tasks import run_daily_advisor_tasks
+            rep = run_daily_advisor_tasks(session)
+        finally:
+            session.close()
+        tip = (f"已刷新：新建 {rep.get('created', 0)}，更新 {rep.get('updated', 0)}，"
+               f"待处理 {rep.get('open', 0)}")
+        return _redir("dashboard", t, msg=tip)
+
+    @router.post("/dashboard/push-bot")
+    def dashboard_push_bot(request: Request, t: str = Query(""),
+                           advisor: str = Query("")):
+        """立刻按营养师分别推今日任务到企微。"""
+        _check(t)
+        _resolve_advisor(request, advisor)
+        session = get_session()
+        try:
+            from ai_platform.scheduler.engine import run_advisor_bot_push
+            rep = run_advisor_bot_push(session)
+        finally:
+            session.close()
+        if rep.get("ok"):
+            n = len(rep.get("per_advisor") or [])
+            tip = f"已分别推送给 {n} 位营养师（合计待处理 {rep.get('open', 0)} 条）"
+            return _redir("dashboard", t, msg=tip)
+        reason = rep.get("reason") or "unknown"
+        if reason in ("no_ADVISOR_USERIDS", "no_app_client"):
+            tip = "未配置 ADVISOR_USERIDS（企微成员账号），无法推送"
+        else:
+            tip = f"推送失败：{reason}"
+        return _redir("dashboard", t, err=tip)
+
+    def _task_in_scope(session, task) -> bool:
+        adv = (_wb_advisor.get() or "").strip()
+        if not adv or task is None:
+            return True
+        c = session.scalar(
+            select(ClientProfile).where(
+                ClientProfile.external_userid == task.external_userid))
+        return client_in_advisor_scope(c, adv) if c else True
+
+    @router.post("/dashboard/task-confirm")
+    def dashboard_task_confirm(request: Request, t: str = Query(""),
+                               advisor: str = Query(""),
+                               rid: str = Form(""), draft: str = Form("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        try:
+            tid = int(rid)
+        except (TypeError, ValueError):
+            return _redir("dashboard", t, err="无效任务")
+        session = get_session()
+        try:
+            trepo = AdvisorTaskRepository(session)
+            task = trepo.get(tid)
+            if task is None or task.status not in ("pending", "later"):
+                return _redir("dashboard", t, err="任务不存在或已处理")
+            if not _task_in_scope(session, task):
+                return _redir("dashboard", t, err="该任务属于其他营养师")
+            script = (draft or task.draft_text or "").strip()
+            tip = "已标记完成"
+            if task.can_nudge and script:
+                last = MessageLogRepository(session).last_inbound_at(
+                    task.external_userid)
+                eligible, reason = _outreach_eligible(last)
+                if not eligible:
+                    return _redir("dashboard", t, err=reason)
+                okfid = task.open_kfid or ""
+                MessageLogRepository(session).log(
+                    okfid, task.external_userid, "out", script,
+                    gate_action="task_nudge")
+                if kf is not None:
+                    try:
+                        kf.send_text(task.external_userid, okfid, script)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("任务催办失败 %s: %s",
+                                       task.external_userid[:8], e)
+                        return _redir("dashboard", t, err=f"发送失败：{e}")
+                tip = "已确认并由客服发出"
+                if task.ref_type == "alert" and task.ref_id:
+                    AlertRepository(session).set_status(task.ref_id, "acked")
+            else:
+                tip = "已标记完成（今日不再提醒）"
+                if task.ref_type == "alert" and task.ref_id:
+                    AlertRepository(session).set_status(task.ref_id, "acked")
+                elif task.ref_type == "advice_draft" and task.ref_id:
+                    AdviceDraftRepository(session).mark_used(task.ref_id)
+                    tip = "已标记完成（沟通策略草稿记为已用）"
+                elif task.kind == "safety_pending":
+                    tip = "已标记完成；请稍后到侧边栏确认安全信息写入档案"
+                elif task.kind == "draft_review":
+                    tip = "已标记完成；报告正文请到周报/月报页继续审核"
+            trepo.set_status(tid, "done")
+        finally:
+            session.close()
+        return _redir("dashboard", t, msg=tip)
+
+    @router.post("/dashboard/task-later")
+    def dashboard_task_later(request: Request, t: str = Query(""),
+                             advisor: str = Query(""), rid: str = Form("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        try:
+            tid = int(rid)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="参数无效")
+        session = get_session()
+        try:
+            task = AdvisorTaskRepository(session).get(tid)
+            if task and not _task_in_scope(session, task):
+                return _redir("dashboard", t, err="该任务属于其他营养师")
+            AdvisorTaskRepository(session).set_status(tid, "later")
+        finally:
+            session.close()
+        return _redir("dashboard", t)
+
+    @router.post("/dashboard/task-skip")
+    def dashboard_task_skip(request: Request, t: str = Query(""),
+                            advisor: str = Query(""), rid: str = Form("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        try:
+            tid = int(rid)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="参数无效")
+        session = get_session()
+        try:
+            trepo = AdvisorTaskRepository(session)
+            task = trepo.get(tid)
+            if task and not _task_in_scope(session, task):
+                return _redir("dashboard", t, err="该任务属于其他营养师")
+            if task and task.ref_type == "alert" and task.ref_id:
+                AlertRepository(session).set_status(task.ref_id, "acked")
+            trepo.set_status(tid, "skipped")
+        finally:
+            session.close()
+        return _redir("dashboard", t, msg="已略过")
 
     @router.post("/dashboard/batch-nudge")
     def dashboard_batch_nudge(t: str = Query(""),
@@ -1634,11 +2235,17 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
 
     # ---------- N8 主动随访（48h 窗口） ----------
     @router.get("/outreach", response_class=HTMLResponse)
-    def outreach_page(t: str = Query(""), err: str = Query("")):
+    def outreach_page(request: Request, t: str = Query(""),
+                      advisor: str = Query(""), err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            clients = ClientRepository(session).list_all()
+            clients = filter_clients(
+                ClientRepository(session).list_all(), adv)
             rows = []
             for c in clients:
                 last = MessageLogRepository(session).last_inbound_at(
@@ -1646,28 +2253,28 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 rows.append((c, last))
         finally:
             session.close()
-        return _render_outreach(t, rows, err=err)
+        return _html(
+            _render_outreach(t, rows, err=err),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.post("/outreach/send")
-    def outreach_send(t: str = Query(""), u: str = Form(""),
-                      open_kfid: str = Form(""), msg: str = Form("")):
+    def outreach_send(request: Request, t: str = Query(""),
+                      u: str = Form(""), open_kfid: str = Form(""),
+                      msg: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         if not msg or not msg.strip():
-            from fastapi.responses import RedirectResponse
-            return RedirectResponse(url=f"/workbench/outreach?t={t}",
-                                   status_code=303)
+            return _redir("outreach", t)
         session = get_session()
         try:
+            client = _require_uid_scope(session, u)
+            if client is None:
+                return _redir("outreach", t, err="客户不存在")
             last = MessageLogRepository(session).last_inbound_at(u)
             eligible, reason = _outreach_eligible(last)
             if not eligible:
-                from fastapi.responses import RedirectResponse
-                return RedirectResponse(
-                    url=f"/workbench/outreach?t={t}&err={_url_escape(reason)}",
-                    status_code=303)
-            client = session.scalar(
-                select(ClientProfile).where(ClientProfile.external_userid == u))
-            okfid = open_kfid or (client.open_kfid if client else "") or ""
+                return _redir("outreach", t, err=reason)
+            okfid = open_kfid or (client.open_kfid or "")
             MessageLogRepository(session).log(
                 okfid, u, "out", msg, gate_action="outreach_send")
         finally:
@@ -1681,63 +2288,80 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 logger.warning("主动随访发送失败 %s: %s", u[:8], e)
         else:
             err = "未配置企微客户端（开发测试环境）"
-        from fastapi.responses import RedirectResponse
-        anchor = f"&err={_url_escape(err)}" if err else ""
-        return RedirectResponse(
-            url=f"/workbench/outreach?t={t}{anchor}", status_code=303)
+        return _redir("outreach", t, err=err) if err else _redir("outreach", t)
 
     # ---------- N9 回复质量标记（回流黄金集） ----------
     @router.get("/quality", response_class=HTMLResponse)
-    def quality_page(t: str = Query(""), err: str = Query("")):
+    def quality_page(request: Request, t: str = Query(""),
+                     advisor: str = Query(""), err: str = Query("")):
         _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = _wb_advisor.get()
         session = get_session()
         try:
-            pending = QualityReviewRepository(session).list_all("draft")
-            resolved = QualityReviewRepository(session).list_all("resolved")
-            ai_replies = list(session.scalars(
-                select(MessageLog).where(MessageLog.direction == "out")
-                .order_by(MessageLog.created_at.desc()).limit(60)))
+            _, _, by_uid = _load_scoped_clients(session)
+            pending = filter_by_external_userid(
+                QualityReviewRepository(session).list_all("draft"),
+                by_uid, adv)
+            resolved = filter_by_external_userid(
+                QualityReviewRepository(session).list_all("resolved"),
+                by_uid, adv)
+            ai_replies = filter_by_external_userid(
+                list(session.scalars(
+                    select(MessageLog).where(MessageLog.direction == "out")
+                    .order_by(MessageLog.created_at.desc()).limit(120))),
+                by_uid, adv)[:60]
         finally:
             session.close()
-        return _render_quality(t, pending, resolved, ai_replies, err=err)
+        return _html(
+            _render_quality(t, pending, resolved, ai_replies, err=err),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.post("/quality/flag")
-    def quality_flag(t: str = Query(""), mid: str = Form(""),
-                     reason: str = Form("")):
+    def quality_flag(request: Request, t: str = Query(""),
+                     mid: str = Form(""), reason: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             mid_i = int(mid)
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="消息参数无效")
         session = get_session()
         try:
+            msg = session.get(MessageLog, mid_i)
+            if msg is not None:
+                _require_uid_scope(session, msg.external_userid or "")
             qr = QualityReviewRepository(session).flag(
                 mid_i, (reason or "未填写原因").strip())
         finally:
             session.close()
         if qr is None:
-            from fastapi.responses import RedirectResponse
-            return RedirectResponse(
-                url=f"/workbench/quality?t={t}&err="
-                f"{_url_escape('该消息不可标记（不存在或非 AI 回复）')}",
-                status_code=303)
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/quality?t={t}", status_code=303)
+            return _redir(
+                "quality", t,
+                err="该消息不可标记（不存在或非 AI 回复）")
+        return _redir("quality", t)
 
     @router.post("/quality/resolve")
-    def quality_resolve(t: str = Query(""), qid: str = Form("")):
+    def quality_resolve(request: Request, t: str = Query(""),
+                        qid: str = Form("")):
         _check(t)
+        _resolve_advisor(request, "")
         try:
             qid_i = int(qid)
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="标记参数无效")
         session = get_session()
         try:
+            from persistence.models import QualityReview
+            qr = session.get(QualityReview, qid_i)
+            if qr is not None:
+                _require_uid_scope(session, qr.external_userid or "")
             QualityReviewRepository(session).resolve(qid_i)
         finally:
             session.close()
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/workbench/quality?t={t}", status_code=303)
+        return _redir("quality", t)
 
     return router
 
@@ -1825,6 +2449,112 @@ def _display_name(c: ClientProfile | None = None, uid: str = "") -> str:
 
 def _comp_color(c: float) -> str:
     return "good" if c >= 0.8 else ("warn" if c >= 0.5 else "bad")
+
+
+def _bj_parts(dt) -> tuple[str, int]:
+    """返回 (YYYY-MM-DD 北京, 小时)。"""
+    if dt is None:
+        return "", 12
+    if getattr(dt, "tzinfo", None) is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local = dt.astimezone(_BJ)
+    return local.strftime("%Y-%m-%d"), local.hour
+
+
+def _record_slot(r) -> str:
+    """早/中/晚/其他：优先三餐 meal 字段，否则按北京时间。"""
+    for d in (getattr(r, "diet", None) or []):
+        if not isinstance(d, dict):
+            continue
+        meal = (d.get("meal") or "").strip().lower()
+        if meal in ("breakfast", "早", "早饭", "早餐", "晨"):
+            return "morning"
+        if meal in ("lunch", "中", "午", "午饭", "午餐"):
+            return "noon"
+        if meal in ("dinner", "晚", "晚饭", "晚餐", "夜"):
+            return "evening"
+        if meal in ("snack", "加餐"):
+            return "other"
+    _, hour = _bj_parts(getattr(r, "created_at", None))
+    if 5 <= hour < 11:
+        return "morning"
+    if 11 <= hour < 14:
+        return "noon"
+    if 14 <= hour < 22:
+        return "evening"
+    return "other"
+
+
+_SLOT_LABEL = {
+    "morning": "早", "noon": "中", "evening": "晚", "other": "其他",
+}
+_ADH_LABEL = {
+    "yes": "已吃", "no": "未吃", "unknown": "不明", "missed": "未打卡",
+}
+_LOG_TYPE_LABEL = {
+    "meal": "三餐", "exercise": "运动", "vital": "指标",
+    "symptom": "症状/心情", "other": "其他",
+}
+_LOG_SPAN_LABEL = {
+    "today": "今天", "week": "本周",
+}
+
+
+def _plan_supervising_day(plan, day) -> bool:
+    """有 active 方案且该北京日在监督窗口内。"""
+    if plan is None:
+        return False
+    return PlanRepository.supervising_on(plan, day)
+
+
+def _missed_checkin_days(plan, day_status: dict[str, str],
+                         today, *, lookback: int = 7) -> list[str]:
+    """近 N 日：方案监督中但无「吃了/没吃」记录 → 未打卡日期列表（新→旧）。"""
+    out: list[str] = []
+    if plan is None:
+        return out
+    for i in range(lookback):
+        d = today - timedelta(days=i)
+        if not _plan_supervising_day(plan, d):
+            continue
+        key = d.isoformat()
+        if key not in day_status:
+            out.append(key)
+    return out
+
+
+def _record_log_types(r) -> list[str]:
+    types: list[str] = []
+    if getattr(r, "diet", None):
+        types.append("meal")
+    if getattr(r, "exercise", None):
+        types.append("exercise")
+    if getattr(r, "metrics", None):
+        types.append("vital")
+    if getattr(r, "symptoms", None):
+        types.append("symptom")
+    raw = (getattr(r, "raw_text", None) or "")
+    if any(k in raw for k in ("心情", "情绪", "焦虑", "开心", "郁闷", "压力")):
+        if "symptom" not in types:
+            types.append("symptom")
+    return types or (["other"] if raw and not getattr(r, "adherence", None) else [])
+
+
+def _in_plan_window(r, plan) -> bool:
+    if plan is None:
+        return False
+    day, _ = _bj_parts(getattr(r, "created_at", None))
+    if not day:
+        return False
+    try:
+        d = datetime.strptime(day, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    if plan.starts_on and d < plan.starts_on:
+        return False
+    if plan.ends_on and d > plan.ends_on:
+        return False
+    return True
 
 
 def _fmt_metrics(metrics) -> list[str]:
@@ -2124,9 +2854,14 @@ def _render_products(t, items, drafts=None, err: str = "", ok: str = "") -> str:
 
 
 def _render_clients(t: str, rows: list, open_total: int,
-                    mode: str = "all") -> str:
+                    mode: str = "all", msg: str = "", err: str = "") -> str:
     esc = html.escape
     from shared.constants.service_mode import MODE_ADVISOR_BOUND, normalize_service_mode
+    me = (_wb_advisor.get() or "").strip()
+    msg_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
+                f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(msg)}</div>'
+                if msg else "")
+    err_html = f'<div class="errbox">{esc(err)}</div>' if err else ""
     body_rows = []
     for c, n_records, n_alerts in rows:
         consented = c.consented_at is not None
@@ -2139,13 +2874,23 @@ def _render_clients(t: str, rows: list, open_total: int,
         if (c.nickname or "").strip():
             sub = f'<div class="meta">{esc(_mask_uid(c.external_userid))}</div>'
         smode = normalize_service_mode(getattr(c, "service_mode", None))
+        bound = (c.bound_advisor_userid or "").strip()
         if smode == MODE_ADVISOR_BOUND:
-            adv = esc((c.bound_advisor_userid or "")[:24])
+            adv = esc(bound[:24])
             mode_cell = (f'<span class="badge" style="background:#e8f2ec;color:#2c5f4a">'
                          f'已挂顾问</span>'
                          f'<div class="meta">{adv or "—"}</div>')
         else:
             mode_cell = '<span class="meta">自用</span>'
+        claim = ""
+        if me and not bound:
+            claim = (
+                f'<form method="post" action="/workbench/clients/claim?{_adv_q(t)}" '
+                f'style="display:inline;margin-left:8px">'
+                f'<input type="hidden" name="u" value="{esc(c.external_userid)}">'
+                f'<button class="btn" type="submit">认领</button></form>')
+        elif me and bound == me:
+            claim = '<span class="meta" style="margin-left:8px">已在你名下</span>'
         body_rows.append(
             f'<tr>'
             f'<td><b>{esc(name)}</b>{sub}</td>'
@@ -2154,16 +2899,15 @@ def _render_clients(t: str, rows: list, open_total: int,
             f'<td><span class="comp {comp_cls}">{comp}%</span></td>'
             f'<td>{n_records}</td>'
             f'<td>{alert_badge}</td>'
-            f'<td><a class="view" href="/workbench/client?t={esc(t)}'
-            f'&u={esc(c.external_userid)}">查看 360 →</a></td>'
+            f'<td><a class="view" href="/workbench/client?{_adv_q(t, u=c.external_userid)}">'
+            f'查看 360 →</a>{claim}</td>'
             f'</tr>')
     body = "".join(body_rows) or '<tr><td colspan="7" class="empty">暂无客户</td></tr>'
 
     def _tab(key: str, label: str) -> str:
         active = ' style="font-weight:700;text-decoration:underline"' if mode == key else ""
-        href = f"/workbench/clients?t={esc(t)}"
-        if key != "all":
-            href += f"&mode={key}"
+        extra = {} if key == "all" else {"mode": key}
+        href = f"/workbench/clients?{_adv_q(t, **extra)}"
         return f'<a class="view" href="{href}"{active}>{label}</a>'
 
     filters = (
@@ -2173,6 +2917,7 @@ def _render_clients(t: str, rows: list, open_total: int,
     )
     labels = {"all": "全部", "self": "仅自用", "bound": "仅已挂顾问"}
     content = f"""
+    {msg_html}{err_html}
     <div class="card flush">
       {filters}
       <table><thead><tr><th>客户（微信昵称）</th><th>类型</th><th>已授权</th><th>档案完备度</th><th>打卡数</th>
@@ -2189,7 +2934,8 @@ def _render_client(t: str, c: ClientProfile, records: list,
                    alerts: list, messages: list | None = None,
                    plan=None, today_adh: str | None = None,
                    products: list | None = None,
-                   err: str = "", ok: str = "") -> str:
+                   err: str = "", ok: str = "",
+                   filters: dict | None = None) -> str:
     esc = html.escape
     consented = c.consented_at is not None
     comp = int(c.profile_completeness * 100)
@@ -2260,12 +3006,12 @@ def _render_client(t: str, c: ClientProfile, records: list,
             f'<tr><th></th><th>产品</th><th>剂量</th><th>时段</th><th>备注</th></tr>'
             f'{"".join(prod_rows)}</table>'
             f'<div class="meta">可改剂量/时段后再保存。'
-            f'<a class="view" href="/workbench/products?t={esc(t)}">管理产品库 →</a></div>')
+            f'<a class="view" href="/workbench/products?{_adv_q(t)}">管理产品库 →</a></div>')
     else:
         catalog_html = (
             f'<div class="meta" style="margin:8px 0">'
             f'产品库为空，请先 '
-            f'<a class="view" href="/workbench/products?t={esc(t)}">录入产品</a>，'
+            f'<a class="view" href="/workbench/products?{_adv_q(t)}">录入产品</a>，'
             f'或下方临时手填。</div>')
 
     items_text = "\n".join(custom_lines)
@@ -2305,7 +3051,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
         if plan.status == "active":
             status_badge = '<span class="badge green">已启用</span>'
             toggle_btn = f"""
-            <form method="post" action="/workbench/client/plan?t={esc(t)}"
+            <form method="post" action="/workbench/client/plan?{_adv_q(t)}"
                   style="display:inline" onsubmit="return confirm('暂停当前方案？')">
               <input type="hidden" name="u" value="{esc(c.external_userid)}">
               <input type="hidden" name="action" value="pause">
@@ -2314,7 +3060,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
         else:
             status_badge = '<span class="badge">已暂停</span>'
             toggle_btn = f"""
-            <form method="post" action="/workbench/client/plan?t={esc(t)}"
+            <form method="post" action="/workbench/client/plan?{_adv_q(t)}"
                   style="display:inline">
               <input type="hidden" name="u" value="{esc(c.external_userid)}">
               <input type="hidden" name="action" value="resume">
@@ -2323,7 +3069,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
         action_btns = f"""
             <a class="btn primary" href="#plan-edit">编辑</a>
             {toggle_btn}
-            <form method="post" action="/workbench/client/plan?t={esc(t)}"
+            <form method="post" action="/workbench/client/plan?{_adv_q(t)}"
                   style="display:inline"
                   onsubmit="return confirm('确定删除该方案？删除后不可恢复，监督与催办将停止。')">
               <input type="hidden" name="u" value="{esc(c.external_userid)}">
@@ -2364,15 +3110,8 @@ def _render_client(t: str, c: ClientProfile, records: list,
     ok_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
                f'padding:8px 12px;border-radius:6px;margin-bottom:10px">{esc(ok)}</div>'
                if ok else "")
-    plan_card = f"""
-    <div class="card"><h2>营养素补充方案
-      {status_badge or '<span class="badge">未建方案</span>'}</h2>
-      {err_html}{ok_html}
-      {summary_html}
-      <h3 id="plan-edit" style="margin:16px 0 6px;font-size:15px">{esc(edit_heading)}</h3>
-      <div class="meta">改标题、日期、产品后点「{esc(save_label)}」。
-        从产品库勾选，或手填「名称|剂量|时段|备注」。{esc(window_tip)}</div>
-      <form method="post" action="/workbench/client/plan?t={esc(t)}">
+    plan_form = f"""
+      <form method="post" action="/workbench/client/plan?{_adv_q(t)}">
         <input type="hidden" name="u" value="{esc(c.external_userid)}">
         <input type="hidden" name="action" value="save">
         <label class="f">方案标题</label>
@@ -2401,7 +3140,28 @@ def _render_client(t: str, c: ClientProfile, records: list,
         <div style="display:flex;gap:8px;margin-top:8px">
           <button class="btn primary" type="submit">{esc(save_label)}</button>
         </div>
-      </form>
+      </form>"""
+    # 有方案时默认收起编辑；无方案时展开新建
+    if plan:
+        edit_block = f"""
+      <details class="fold" id="plan-edit">
+        <summary>{esc(edit_heading)}</summary>
+        <div class="body">
+          <div class="meta" style="margin-bottom:8px">{esc(window_tip)}</div>
+          {plan_form}
+        </div>
+      </details>"""
+    else:
+        edit_block = f"""
+      <h3 id="plan-edit" style="margin:8px 0 6px;font-size:14px">{esc(edit_heading)}</h3>
+      <div class="meta" style="margin-bottom:8px">{esc(window_tip)}</div>
+      {plan_form}"""
+    plan_card = f"""
+    <div class="card" id="sec-plan"><h2>营养素补充方案
+      {status_badge or '<span class="badge">未建方案</span>'}</h2>
+      {err_html}{ok_html}
+      {summary_html}
+      {edit_block}
     </div>"""
 
     # 体检报告 AI 解读（仅 confirmed 为正式；pending 提示待复核）
@@ -2446,23 +3206,40 @@ def _render_client(t: str, c: ClientProfile, records: list,
         adh_line = "依从：尚无「吃了/没吃」记录"
     growth_link = growth_url(c.external_userid, "plan" if plan else "30d")
     growth_card = f"""
-    <div class="card"><h2>健康成长曲线</h2>
-      <div class="meta">{esc(adh_line)} · 只展示记录到的变化，不做原因解释</div>
-      <div style="margin:8px 0 12px">
-        <a class="view" href="{esc(growth_link)}" target="_blank">打开客户成长曲线页 →</a>
-      </div>
+    <div class="card" id="sec-growth"><h2>健康成长曲线</h2>
+      <div class="meta">{esc(adh_line)} · 只展示记录到的变化，不做原因解释
+        · <a class="view" href="{esc(growth_link)}" target="_blank">打开客户成长曲线页 →</a></div>
       {trend_body}
     </div>"""
 
-    # 打卡明细：默认展示最新 3 条，其余折叠；单条紧凑
-    def _rec_item(r):
-        revoked = r.raw_text.startswith("[已撤销]")
-        edited = bool(r.edited_at) and not revoked
-        badge = ('<span class="revoke">已撤销</span>' if revoked
-                 else '<span class="edited">已更正</span>' if edited else "")
-        mets = " · ".join(_fmt_metrics(r.metrics)) or ""
+    # —— 方案打卡（主线） vs 生活记录（辅线）——
+    filt = filters or {}
+    adh_day = filt.get("adh_day") or ""
+    adh_slot = filt.get("adh_slot") or ""
+    adh_st = filt.get("adh_st") or ""
+    adh_plan = filt.get("adh_plan") or "all"
+    log_day = filt.get("log_day") or ""
+    log_type = filt.get("log_type") or ""
+    log_span = filt.get("log_span") or ""
+    if log_span not in _LOG_SPAN_LABEL:
+        log_span = ""
+
+    def _rec_summary(r, *, for_adh: bool) -> str:
+        revoked = (r.raw_text or "").startswith("[已撤销]")
+        if revoked:
+            return "已撤销"
+        parts = []
+        if for_adh and r.adherence:
+            parts.append(_ADH_LABEL.get(r.adherence, r.adherence))
+        mets = " · ".join(_fmt_metrics(r.metrics))
+        if mets and not for_adh:
+            parts.append(mets)
         diets = " · ".join(
             (d.get("item") or "") for d in (r.diet or []) if isinstance(d, dict))
+        if diets and not for_adh:
+            parts.append(diets)
+        if for_adh and diets:
+            parts.append(diets)
         exs = []
         for e in (getattr(r, "exercise", None) or []):
             if not isinstance(e, dict):
@@ -2474,109 +3251,376 @@ def _render_client(t: str, c: ClientProfile, records: list,
                 bit = f"{bit} {e['duration_text']}".strip()
             if bit:
                 exs.append(bit)
-        ex_txt = " · ".join(exs)
-        parts = [p for p in (mets, diets, ex_txt) if p]
-        mets = " · ".join(parts) or "（指标已清空）"
-        adh = {"yes": " · 按时吃了", "no": " · 未吃",
-               "unknown": " · 依从不明"}.get(r.adherence or "", "")
-        rec_cls = " revoke" if revoked else (" edited" if edited else "")
-        return (f'<div class="rec{rec_cls}"><div class="rtop">'
-                f'<span class="rtime">{_fmt_bj(r.created_at)}</span>{badge}'
-                f'<span class="rraw">{esc(r.raw_text)}</span>'
-                f'<span class="rmets">{esc(mets)}{esc(adh)}</span></div></div>')
+        if exs and not for_adh:
+            parts.append(" · ".join(exs))
+        sym = " · ".join(
+            (str(x) if not isinstance(x, dict) else (x.get("text") or x.get("name") or ""))
+            for x in (getattr(r, "symptoms", None) or []))
+        if sym and not for_adh:
+            parts.append(sym)
+        raw = (r.raw_text or "").strip()
+        if not parts and raw:
+            parts.append(raw[:80])
+        elif raw and for_adh:
+            parts.append(raw[:60])
+        return " · ".join(p for p in parts if p) or "—"
 
-    detail_items = [_rec_item(r) for r in records]
-    top3 = "".join(detail_items[:3])
-    rest = "".join(detail_items[3:])
-    more = (f'<details class="more-recs"><summary>展开全部 {len(records)} 条打卡明细'
-            f'</summary>{rest}</details>' if len(records) > 3 else "")
-    detail_body = top3 + more or '<p class="empty">暂无打卡记录</p>'
+    # 近 7 日依从条（按日聚合，方便扫一眼）
+    day_status: dict[str, str] = {}
+    for r in records:
+        if not r.adherence:
+            continue
+        day, _ = _bj_parts(r.created_at)
+        if not day:
+            continue
+        cur = day_status.get(day)
+        if r.adherence == "yes":
+            day_status[day] = "yes"
+        elif r.adherence == "no" and cur != "yes":
+            day_status[day] = "no"
+        elif r.adherence == "unknown" and cur not in ("yes", "no"):
+            day_status[day] = "unknown"
+    strip_bits = []
+    today_bj = datetime.now(_BJ).date()
+    for i in range(6, -1, -1):
+        d = (today_bj - timedelta(days=i)).isoformat()
+        st = day_status.get(d)
+        day_obj = today_bj - timedelta(days=i)
+        if st == "yes":
+            cls, mark = "green", "✓"
+        elif st == "no":
+            cls, mark = "red", "×"
+        elif st == "unknown":
+            cls, mark = "amber", "?"
+        elif _plan_supervising_day(plan, day_obj):
+            cls, mark = "muted", "未"
+        else:
+            cls, mark = "", "·"
+        short = d[5:]  # MM-DD
+        strip_bits.append(
+            f'<span class="st {cls}" title="{esc(d)}" style="min-width:42px;'
+            f'text-align:center;margin:0 2px">{esc(short)} {mark}</span>')
+    adh_strip = "".join(strip_bits)
 
-    # 消息记录（N4 手动补录入口）：仅客户来消息，每条可手工标提取结果
+    missed_days = _missed_checkin_days(plan, day_status, today_bj, lookback=7)
+    if adh_day:
+        missed_days = [d for d in missed_days if d == adh_day]
+    if adh_plan == "in_window" and plan is None:
+        missed_days = []
+    # 时段筛选时不合成未打卡行（未打卡无时段）
+    if adh_slot in _SLOT_LABEL:
+        missed_days = []
+
+    adh_records = [r for r in records if r.adherence]
+    if adh_day:
+        adh_records = [r for r in adh_records
+                       if _bj_parts(r.created_at)[0] == adh_day]
+    if adh_slot in _SLOT_LABEL:
+        adh_records = [r for r in adh_records if _record_slot(r) == adh_slot]
+    if adh_st == "missed":
+        adh_records = []
+    elif adh_st in ("yes", "no", "unknown"):
+        adh_records = [r for r in adh_records if r.adherence == adh_st]
+        missed_days = []
+    if adh_plan == "in_window" and plan is not None:
+        adh_records = [r for r in adh_records if _in_plan_window(r, plan)]
+
+    def _sel(name: str, cur: str, options: list[tuple[str, str]]) -> str:
+        opts = "".join(
+            f'<option value="{esc(v)}"{" selected" if v == cur else ""}>'
+            f'{esc(lab)}</option>'
+            for v, lab in options)
+        return (f'<select name="{esc(name)}" style="padding:5px 8px;'
+                f'border:1px solid var(--line);border-radius:6px;font-size:12px">'
+                f'{opts}</select>')
+
+    base_q = _adv_q(t, u=c.external_userid)
+    adh_filter_form = f"""
+      <form method="get" action="/workbench/client" class="filters"
+            style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;
+                   margin:0 0 10px;padding:8px 10px;background:#f6f9fc;
+                   border-radius:8px">
+        <input type="hidden" name="t" value="{esc(t)}">
+        <input type="hidden" name="u" value="{esc(c.external_userid)}">
+        <input type="hidden" name="advisor" value="{esc(_wb_advisor.get() or '')}">
+        <input type="hidden" name="log_day" value="{esc(log_day)}">
+        <input type="hidden" name="log_type" value="{esc(log_type)}">
+        <input type="hidden" name="log_span" value="{esc(log_span)}">
+        <label class="meta" style="margin:0">日期
+          <input type="date" name="adh_day" value="{esc(adh_day)}"
+                 style="padding:4px 6px;border:1px solid var(--line);border-radius:6px">
+        </label>
+        {_sel("adh_plan", adh_plan, [
+            ("all", "全部方案期"), ("in_window", "当前方案期内")])}
+        {_sel("adh_slot", adh_slot, [
+            ("", "全部时段"), ("morning", "早"), ("noon", "中"),
+            ("evening", "晚"), ("other", "其他")])}
+        {_sel("adh_st", adh_st, [
+            ("", "全部状态"), ("yes", "已吃"), ("no", "未吃"),
+            ("unknown", "不明"), ("missed", "未打卡")])}
+        <button class="btn" type="submit">筛选</button>
+        <a class="view" href="/workbench/client?{base_q}#sec-adh">清除</a>
+      </form>"""
+
+    adh_rows = []
+    # 未打卡行优先（新→旧），再接真实打卡记录
+    for day in missed_days:
+        adh_rows.append(
+            f'<tr><td>{esc(day)}</td>'
+            f'<td>—</td>'
+            f'<td><span class="st muted">未打卡</span></td>'
+            f'<td style="max-width:420px">方案监督中，当日未说吃了/没吃</td></tr>')
+    for r in adh_records[:40]:
+        day, _ = _bj_parts(r.created_at)
+        slot = _record_slot(r)
+        st = r.adherence or ""
+        st_cls = {"yes": "green", "no": "red", "unknown": "amber"}.get(st, "")
+        adh_rows.append(
+            f'<tr><td>{esc(day)}</td>'
+            f'<td>{_SLOT_LABEL.get(slot, slot)}</td>'
+            f'<td><span class="st {st_cls}">{_ADH_LABEL.get(st, st)}</span></td>'
+            f'<td style="max-width:420px">{esc(_rec_summary(r, for_adh=True))}</td></tr>')
+    adh_rows = adh_rows[:40]
+    adh_count = len(missed_days) + len(adh_records)
+    adh_body = "".join(adh_rows) or (
+        '<tr><td colspan="4" class="empty">暂无方案打卡'
+        '（有方案时未说话会标「未打卡」；说「吃了/没吃」记入依从）</td></tr>')
+    today_supervising = _plan_supervising_day(plan, today_bj)
+    if today_adh:
+        today_tip = {
+            "yes": '<span class="st green">今日已确认按时吃</span>',
+            "no": '<span class="st red">今日反馈未吃</span>',
+            "unknown": '<span class="st amber">今日依从不明</span>',
+        }.get(today_adh, '<span class="st">今日尚未打卡</span>')
+    elif today_supervising:
+        today_tip = '<span class="st muted">今日尚未打卡</span>'
+    else:
+        today_tip = '<span class="st">今日尚无依从记录</span>'
+    plan_name = esc(plan.title) if plan else "未建方案"
+    adh_card = f"""
+    <div class="card" id="sec-adh"><h2>方案打卡
+      <span class="badge">{adh_count}</span></h2>
+      <div class="meta" style="margin-bottom:8px">盯「吃了没」· 当前方案：{plan_name}
+        · {today_tip}</div>
+      <div style="margin-bottom:10px;display:flex;flex-wrap:wrap;align-items:center">
+        <span class="meta" style="margin:0 8px 0 0">近7日</span>{adh_strip}
+      </div>
+      {adh_filter_form}
+      <table><thead><tr><th>日期</th><th>时段</th><th>状态</th><th>摘要</th></tr></thead>
+      <tbody>{adh_body}</tbody></table>
+    </div>"""
+
+    # 生活记录：三餐 / 运动 / 指标 / 症状心情（不含纯方案依从）
+    log_records = []
+    for r in records:
+        types = _record_log_types(r)
+        if not types:
+            continue
+        # 若仅有依从、无生活内容，不进此表
+        if types == ["other"] and r.adherence and not (
+                r.diet or r.exercise or r.metrics or r.symptoms):
+            continue
+        log_records.append(r)
+    week_start = (today_bj - timedelta(days=today_bj.weekday())).isoformat()
+    today_s = today_bj.isoformat()
+    if log_span == "today":
+        log_records = [r for r in log_records
+                       if _bj_parts(r.created_at)[0] == today_s]
+    elif log_span == "week":
+        log_records = [r for r in log_records
+                       if (_bj_parts(r.created_at)[0] or "") >= week_start]
+    elif log_day:
+        log_records = [r for r in log_records
+                       if _bj_parts(r.created_at)[0] == log_day]
+    if log_type in _LOG_TYPE_LABEL:
+        log_records = [r for r in log_records
+                       if log_type in _record_log_types(r)]
+
+    def _log_span_link(span: str, label: str) -> str:
+        on = " on" if log_span == span else ""
+        q = _adv_q(
+            t, u=c.external_userid,
+            adh_day=adh_day, adh_slot=adh_slot, adh_st=adh_st, adh_plan=adh_plan,
+            log_type=log_type, log_span=span)
+        return f'<a class="view{on}" href="/workbench/client?{q}#sec-log">{esc(label)}</a>'
+
+    log_all_q = _adv_q(
+        t, u=c.external_userid,
+        adh_day=adh_day, adh_slot=adh_slot, adh_st=adh_st, adh_plan=adh_plan,
+        log_type=log_type)
+    log_quick = (
+        f'<div class="quick-links meta" style="margin:0 0 8px">'
+        f'{_log_span_link("today", "今天")} '
+        f'{_log_span_link("week", "本周")} '
+        f'<a class="view{"" if log_span else " on"}" '
+        f'href="/workbench/client?{log_all_q}#sec-log">全部</a>'
+        f'</div>')
+
+    log_filter_form = f"""
+      {log_quick}
+      <form method="get" action="/workbench/client" class="filters"
+            style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;
+                   margin:0 0 10px;padding:8px 10px;background:#f6f9fc;
+                   border-radius:8px">
+        <input type="hidden" name="t" value="{esc(t)}">
+        <input type="hidden" name="u" value="{esc(c.external_userid)}">
+        <input type="hidden" name="advisor" value="{esc(_wb_advisor.get() or '')}">
+        <input type="hidden" name="adh_day" value="{esc(adh_day)}">
+        <input type="hidden" name="adh_slot" value="{esc(adh_slot)}">
+        <input type="hidden" name="adh_st" value="{esc(adh_st)}">
+        <input type="hidden" name="adh_plan" value="{esc(adh_plan)}">
+        <input type="hidden" name="log_span" value="">
+        <label class="meta" style="margin:0">日期
+          <input type="date" name="log_day" value="{esc(log_day if not log_span else '')}"
+                 style="padding:4px 6px;border:1px solid var(--line);border-radius:6px">
+        </label>
+        {_sel("log_type", log_type, [
+            ("", "全部类型"), ("meal", "三餐"), ("exercise", "运动"),
+            ("vital", "指标"), ("symptom", "症状/心情"), ("other", "其他")])}
+        <button class="btn" type="submit">筛选</button>
+        <a class="view" href="/workbench/client?{base_q}#sec-log">清除</a>
+      </form>"""
+
+    log_rows = []
+    for r in log_records[:50]:
+        day, _ = _bj_parts(r.created_at)
+        types = _record_log_types(r)
+        type_lab = "、".join(_LOG_TYPE_LABEL.get(x, x) for x in types)
+        log_rows.append(
+            f'<tr><td>{esc(day)}</td>'
+            f'<td>{esc(type_lab)}</td>'
+            f'<td style="max-width:460px">{esc(_rec_summary(r, for_adh=False))}</td></tr>')
+    log_body = "".join(log_rows) or (
+        '<tr><td colspan="3" class="empty">暂无生活记录（三餐/运动/指标等）</td></tr>')
+    log_card = f"""
+    <div class="card" id="sec-log"><h2>生活记录
+      <span class="badge">{len(log_records)}</span></h2>
+      <div class="meta" style="margin-bottom:8px">三餐、运动、指标、症状/心情 · 与方案打卡分开看</div>
+      {log_filter_form}
+      <table><thead><tr><th>日期</th><th>类型</th><th>摘要</th></tr></thead>
+      <tbody>{log_body}</tbody></table>
+    </div>"""
+
+    # 消息：默认最近 8 条，补录按钮默认淡化
     msg_rows = []
-    for m in (messages or []):
+    msgs = list(messages or [])
+    for m in msgs[:8]:
         msg_rows.append(
-            f'<tr><td>{_fmt_bj(m.created_at)}</td>'
+            f'<tr class="msg-row"><td>{_fmt_bj(m.created_at)}</td>'
             f'<td class="rraw">{esc(m.content)}</td>'
-            f'<td><a class="view" href="/workbench/manual?t={esc(t)}'
-            f'&u={esc(c.external_userid)}&mid={m.id}">补录 →</a></td></tr>')
+            f'<td class="act"><a class="view" href="/workbench/manual?{_adv_q(t, u=c.external_userid, mid=str(m.id))}">'
+            f'补录</a></td></tr>')
+    more_msgs = ""
+    if len(msgs) > 8:
+        more_body = "".join(
+            f'<tr class="msg-row"><td>{_fmt_bj(m.created_at)}</td>'
+            f'<td class="rraw">{esc(m.content)}</td>'
+            f'<td class="act"><a class="view" href="/workbench/manual?{_adv_q(t, u=c.external_userid, mid=str(m.id))}">'
+            f'补录</a></td></tr>'
+            for m in msgs[8:])
+        more_msgs = (f'<details class="more-recs"><summary>更早的 {len(msgs) - 8} 条消息'
+                     f'</summary><table><tbody>{more_body}</tbody></table></details>')
     msg_body = "".join(msg_rows) or (
         '<tr><td colspan="3" class="empty">暂无客户消息</td></tr>')
-    msg_card = f"""<div class="card"><h2>消息记录（{len(messages or [])}）</h2>
-      <table><thead><tr><th>时间</th><th>客户消息</th><th>操作</th></tr></thead>
+    msg_card = f"""<div class="card" id="sec-msg"><h2>消息记录（{len(msgs)}）</h2>
+      <table><thead><tr><th style="width:110px">时间</th><th>客户消息</th>
+      <th style="width:56px">操作</th></tr></thead>
       <tbody>{msg_body}</tbody></table>
-      <div class="meta">AI 漏记或记错的消息，可点「补录」由营养师手工标提取结果，落库标记 source=manual（与 AI 自动提取区分、可审计）</div>
+      {more_msgs}
+      <div class="meta">AI 漏记时可点「补录」手工落库（source=manual）</div>
     </div>"""
 
     accept_on = ClientRepository.accepts_outreach(c)
     outreach_badge = ('<span class="badge green">开</span>' if accept_on
                       else '<span class="badge">关</span>')
-    outreach_card = f"""
-    <div class="card"><h2>小知识推送开关 {outreach_badge}</h2>
-      <div class="meta" style="margin-bottom:10px">
-        控制是否允许向该客户推送方案相关小知识（<b>当前不自动直发</b>）。
-        与方案打卡追踪 / 例行催办无关，关开关也不会停催办。
-      </div>
-      <form method="post" action="/workbench/client/outreach?t={esc(t)}"
-            style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <input type="hidden" name="u" value="{esc(c.external_userid)}">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-          <input type="radio" name="accept" value="1"
-            {"checked" if accept_on else ""}> 开启
-        </label>
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-          <input type="radio" name="accept" value="0"
-            {"" if accept_on else "checked"}> 关闭
-        </label>
-        <button class="btn primary" type="submit">保存</button>
-      </form>
-    </div>"""
-
     is_adv = bool(getattr(c, "is_advisor", False))
     adv_badge = ('<span class="badge green">顾问</span>' if is_adv
                  else '<span class="badge">客户</span>')
-    advisor_card = f"""
-    <div class="card"><h2>账号角色 {adv_badge}</h2>
-      <div class="meta" style="margin-bottom:10px">
-        标记为顾问后，在微信客服发补充剂包装照可走「产品入库待确认」；
-        也可随时发口令「产品入库」再拍照。
-      </div>
-      <form method="post" action="/workbench/client/advisor?t={esc(t)}"
-            style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <input type="hidden" name="u" value="{esc(c.external_userid)}">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-          <input type="radio" name="advisor" value="1"
-            {"checked" if is_adv else ""}> 顾问账号
-        </label>
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-          <input type="radio" name="advisor" value="0"
-            {"" if is_adv else "checked"}> 普通客户
-        </label>
-        <button class="btn primary" type="submit">保存</button>
-      </form>
+    settings_card = f"""
+    <div class="card" id="sec-settings">
+      <details class="settings">
+        <summary>高级设置 {adv_badge} · 小知识{outreach_badge}</summary>
+        <div class="body">
+          <div class="meta" style="margin-bottom:8px">账号角色：顾问可在微信发包装照入库；
+            小知识开关不自动直发，也不影响方案催办。</div>
+          <form method="post" action="/workbench/client/advisor?{_adv_q(t)}"
+                style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+            <input type="hidden" name="u" value="{esc(c.external_userid)}">
+            <b style="font-size:12px;color:var(--muted)">角色</b>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="radio" name="advisor" value="1"
+                {"checked" if is_adv else ""}> 顾问账号
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="radio" name="advisor" value="0"
+                {"" if is_adv else "checked"}> 普通客户
+            </label>
+            <button class="btn" type="submit">保存角色</button>
+          </form>
+          <form method="post" action="/workbench/client/outreach?{_adv_q(t)}"
+                style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input type="hidden" name="u" value="{esc(c.external_userid)}">
+            <b style="font-size:12px;color:var(--muted)">小知识</b>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="radio" name="accept" value="1"
+                {"checked" if accept_on else ""}> 开启
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="radio" name="accept" value="0"
+                {"" if accept_on else "checked"}> 关闭
+            </label>
+            <button class="btn" type="submit">保存开关</button>
+          </form>
+        </div>
+      </details>
     </div>"""
 
+    open_alerts = sum(1 for a in alerts if a.status == "open")
+    jump = f"""
+    <div class="backlink"><a href="/workbench/clients?{_adv_q(t)}">← 客户列表</a></div>
+    <nav class="jump">
+      <a href="#sec-profile">画像</a>
+      <a href="#sec-plan">方案</a>
+      <a href="#sec-adh">方案打卡</a>
+      <a href="#sec-log">生活记录</a>
+      <a href="#sec-growth">曲线</a>
+      <a href="#sec-alert">告警{f'·{open_alerts}' if open_alerts else ''}</a>
+      <a href="#sec-msg">消息</a>
+      <a href="#sec-settings">设置</a>
+    </nav>"""
+
     content = f"""
-    <div class="card"><h2>健康画像</h2><div class="kv">
-      <div class="it"><b>服务模式</b><span>{esc(mode_str)}</span></div>
-      <div class="it"><b>年龄</b><span>{esc(str(c.age) if c.age is not None else "—")}</span></div>
-      <div class="it"><b>性别</b><span>{esc(c.gender or "—")}</span></div>
-      <div class="it"><b>授权</b><span>{"是" if consented else "否"}</span></div>
-      <div class="it"><b>完备度</b><span class="comp {comp_cls}">{comp}%</span></div>
-      <div class="it" style="min-width:100%"><b>慢病标签</b><span>{tags}</span></div>
-      <div class="it" style="min-width:100%"><b>用药</b><span>{meds}</span></div>
-      <div class="it" style="min-width:100%"><b>授权时间</b><span>{esc(consent_str)}</span></div>
-    </div></div>
-    {advisor_card}
-    {outreach_card}
+    {jump}
+    <div class="card" id="sec-profile">
+      <div class="hero">
+        <div>
+          <h2 style="margin:0 0 4px">健康画像</h2>
+          <div class="facts">
+            <span class="fact">模式 <b>{esc(mode_str)}</b></span>
+            <span class="fact">年龄 <b>{esc(str(c.age) if c.age is not None else "—")}</b></span>
+            <span class="fact">性别 <b>{esc(c.gender or "—")}</b></span>
+            <span class="fact">授权 <b>{"是" if consented else "否"}</b></span>
+            <span class="fact">完备度 <b class="comp {comp_cls}">{comp}%</b></span>
+            <span class="fact">授权时间 <b>{esc(consent_str)}</b></span>
+          </div>
+        </div>
+      </div>
+      <div class="kv" style="margin-top:10px">
+        <div class="it" style="min-width:100%"><b>慢病标签</b><span>{tags}</span></div>
+        <div class="it" style="min-width:100%"><b>用药</b><span>{meds}</span></div>
+      </div>
+    </div>
     {plan_card}
+    {adh_card}
+    {log_card}
     {ai_card}
     {growth_card}
-    <div class="card"><h2>告警历史（{len(alerts)}）</h2>
+    <div class="card" id="sec-alert"><h2>告警历史（{len(alerts)}）
+      {f'<span class="badge red">{open_alerts} 未处理</span>' if open_alerts else ''}</h2>
       <table><thead><tr><th>时间</th><th>类型</th><th>原因</th><th>状态</th></tr></thead>
       <tbody>{alert_body}</tbody></table></div>
     {msg_card}
-    <div class="card"><h2>打卡明细（{len(records)}）</h2>{detail_body}</div>
+    {settings_card}
     """
     title = _display_name(c)
     title_sub = (f' · {esc(_mask_uid(c.external_userid))}'
@@ -3044,59 +4088,221 @@ def _render_weekly_view(t, draft, client, err: str = "") -> str:
                    content, alert_badge=0)
 
 
-def _render_advice(t, drafts, clients) -> str:
+def _render_advice(t, drafts, clients, client_by_id=None,
+                   err: str = "", ok: str = "") -> str:
     esc = html.escape
+    client_by_id = client_by_id or {}
+    kind_lbl = {
+        "followup": "沟通策略", "qa": "问答备查", "howami": "最近怎么样",
+        "howami_self": "个人摘要",
+    }
+    st_lbl = {"pending": "待阅", "later": "稍后"}
+    clients_list = list(clients.values())
+    opts = "".join(
+        f'<option value="{c.id}">{esc(_display_name(c))}</option>'
+        for c in clients_list) or '<option value="">（无客户）</option>'
+    err_html = (f'<div class="errbox">{esc(err)}</div>' if err else "")
+    ok_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
+               f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(ok)}</div>'
+               if ok else "")
+    gen_form = f"""
+    <div class="card"><h2>生成沟通策略草稿</h2>
+      <form method="post" action="/workbench/advice/generate?t={esc(t)}" class="kv">
+        <div class="it"><b>客户</b><select name="client_id">{opts}</select></div>
+        <div class="it"><b>触发</b>
+          <select name="trigger">
+            <option value="manual">手动</option>
+            <option value="new_data">有新数据</option>
+            <option value="missed_dose">漏服/依从</option>
+            <option value="abnormal_vital">异常反馈</option>
+            <option value="interval_care">间隔关怀</option>
+            <option value="report_ready">报告待审（不自动发）</option>
+          </select>
+        </div>
+        <div class="it"><button class="btn primary" type="submit">生成草稿</button></div>
+      </form>
+      <div class="meta">基于近窗真实档案；<b>默认不发送</b>。报告类只提示，由营养师决定是否发、何时发。
+        可「已用 / 稍后 / 忽略」。定时任务每日 10:00 也会按优先级补生成。</div>
+    </div>"""
     if drafts:
         rows = ""
         for d in drafts:
             c = clients.get(d.external_userid)
             label = _display_name(c, d.external_userid)
+            k = kind_lbl.get(d.kind, d.kind)
+            st = st_lbl.get(d.status, d.status)
+            preview = (d.draft_text or "")[:180]
             rows += (
                 f"<tr>"
                 f"<td>{esc(label)}</td>"
-                f"<td>{esc(d.kind)}</td>"
-                f"<td style='max-width:220px'>{esc((d.user_text or '')[:80])}</td>"
-                f"<td style='max-width:280px;white-space:pre-wrap'>"
-                f"{esc((d.draft_text or '')[:200])}</td>"
+                f"<td>{esc(k)}</td>"
+                f"<td>{esc(st)}</td>"
+                f"<td style='max-width:200px'>{esc((d.user_text or '')[:60])}</td>"
+                f"<td style='max-width:280px;white-space:pre-wrap'>{esc(preview)}</td>"
                 f"<td>{_fmt_bj(d.created_at)}</td>"
                 f"<td>"
+                f'<a class="view" href="/workbench/advice/view?t={esc(t)}&rid={d.id}">查看</a> '
                 f'<form method="post" action="/workbench/advice/used?t={esc(t)}" '
                 f'style="display:inline">'
                 f'<input type="hidden" name="rid" value="{d.id}">'
                 f'<button class="btn" type="submit">已用</button></form> '
+                f'<form method="post" action="/workbench/advice/later?t={esc(t)}" '
+                f'style="display:inline">'
+                f'<input type="hidden" name="rid" value="{d.id}">'
+                f'<button class="btn" type="submit">稍后</button></form> '
                 f'<form method="post" action="/workbench/advice/discard?t={esc(t)}" '
                 f'style="display:inline">'
                 f'<input type="hidden" name="rid" value="{d.id}">'
-                f'<button class="btn danger" type="submit">丢弃</button></form>'
+                f'<button class="btn danger" type="submit">忽略</button></form>'
                 f"</td></tr>")
-        table = (f'<table><thead><tr><th>客户</th><th>类型</th><th>客户原话</th>'
-                 f'<th>参考草稿</th><th>时间</th><th>操作</th></tr></thead>'
-                 f'<tbody>{rows}</tbody></table>')
+        table = (f'<table><thead><tr><th>客户</th><th>类型</th><th>状态</th>'
+                 f'<th>触发/原话</th><th>草稿摘要</th><th>时间</th><th>操作</th>'
+                 f'</tr></thead><tbody>{rows}</tbody></table>')
     else:
-        table = '<p class="empty">暂无待查阅的话术草稿</p>'
+        table = '<p class="empty">暂无待查阅的话术/策略草稿</p>'
     content = f"""
-    <div class="meta">健康问答等不直发内容，仅后台备查；<b>不进必须处理待办</b>。
-      客户问题仍在微信里，顾问照常回；需要时再调草稿。</div>
+    <div class="meta">问答备查 + 沟通策略；<b>不进必须处理待办</b>，也不自动发给客户。
+      顾问在微信里照常回；需要时打开草稿改完自己发。</div>
+    {err_html}{ok_html}
+    {gen_form}
     <div class="card"><h2>待查阅（{len(drafts)}）</h2>{table}</div>
     """
-    return _layout(t, "话术草稿", "备查 · 不制造待办压力", "advice",
+    return _layout(t, "话术草稿", "策略 + 备查 · 默认不发送", "advice",
                    content, alert_badge=0)
 
 
-# ---------- N7 每日工作面板渲染 ----------
+def _render_advice_view(t, draft, client, ok: str = "", err: str = "") -> str:
+    esc = html.escape
+    label = _display_name(client) if client else str(draft.client_id)
+    kind_lbl = {
+        "followup": "沟通策略", "qa": "问答备查", "howami": "最近怎么样",
+        "howami_self": "个人摘要",
+    }.get(draft.kind, draft.kind)
+    st_lbl = {
+        "pending": "待阅", "later": "稍后", "used": "已用", "discarded": "已忽略",
+    }.get(draft.status, draft.status)
+    err_html = (f'<div class="errbox">{esc(err)}</div>' if err else "")
+    ok_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
+               f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(ok)}</div>'
+               if ok else "")
+    open_actions = ""
+    if draft.status in ("pending", "later"):
+        open_actions = f"""
+        <form method="post" action="/workbench/advice/used?t={esc(t)}" style="display:inline">
+          <input type="hidden" name="rid" value="{draft.id}">
+          <button class="btn primary" type="submit">已用（改完已发/已参考）</button>
+        </form>
+        <form method="post" action="/workbench/advice/later?t={esc(t)}" style="display:inline;margin-left:8px">
+          <input type="hidden" name="rid" value="{draft.id}">
+          <button class="btn" type="submit">稍后</button>
+        </form>
+        <form method="post" action="/workbench/advice/discard?t={esc(t)}" style="display:inline;margin-left:8px">
+          <input type="hidden" name="rid" value="{draft.id}">
+          <button class="btn danger" type="submit">忽略</button>
+        </form>"""
+    content = f"""
+    <a class="view" href="/workbench/advice?t={esc(t)}">← 返回列表</a>
+    {err_html}{ok_html}
+    <div class="card"><h2>{esc(kind_lbl)} · {esc(label)}</h2>
+      <div class="kv">
+        <div class="it"><b>状态</b><span>{esc(st_lbl)}</span></div>
+        <div class="it"><b>触发</b><span>{esc(draft.user_text or '')}</span></div>
+        <div class="it"><b>时间</b><span>{_fmt_bj(draft.created_at)}</span></div>
+      </div>
+      <div class="meta" style="margin:10px 0">默认不发送；报告相关由营养师决定是否发、何时发。</div>
+      <pre id="advice-draft" style="white-space:pre-wrap;background:#f7f7f8;padding:12px;
+        border-radius:6px">{esc(draft.draft_text or "")}</pre>
+      <div style="margin-top:12px">
+        <button class="btn" type="button"
+          onclick="navigator.clipboard.writeText(document.getElementById('advice-draft').innerText)">复制全文</button>
+        {open_actions}
+      </div>
+    </div>
+    """
+    return _layout(t, "草稿详情", f"{esc(kind_lbl)} · {esc(label)}", "advice",
+                   content, alert_badge=0)
 
-def _render_dashboard(t, routine, exceptions, weekly_rows, monthly_rows,
-                      pending_reports, pending_reviews,
-                      msg: str = "", err: str = "") -> str:
+
+# ---------- 今日任务首屏 ----------
+
+def _render_today_tasks(t, rows, stats, kind_label,
+                        weekly_rows, monthly_rows,
+                        pending_reports, pending_reviews,
+                        routine, exceptions,
+                        msg: str = "", err: str = "",
+                        now_task=None, now_why: str = "") -> str:
     esc = html.escape
     msg_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
                 f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(msg)}</div>'
                 if msg else "")
     err_html = (f'<div class="errbox">{esc(err)}</div>' if err else "")
+    date_s = esc(stats.get("task_date") or "")
+    open_n = len(rows)
 
-    # —— 例行催办（可批量）——
+    # —— 主区：现在先做一条，其余折叠 ——
+    def _task_card(task, c, eligible, reason, *, hero: bool) -> str:
+        label = _display_name(c, task.external_userid)
+        k_lbl = kind_label.get(task.kind, task.kind)
+        st = "稍后" if task.status == "later" else "待决"
+        win = ('<span class="st green">可催</span>' if (task.can_nudge and eligible)
+               else ('<span class="st amber">窗口外</span>' if task.can_nudge
+                     else '<span class="st">仅审批</span>'))
+        draft = task.draft_text or ""
+        confirm_lbl = "确认催促" if task.can_nudge else "确认已处理"
+        disabled = " disabled" if (task.can_nudge and not eligible) else ""
+        title_attr = esc(reason) if (task.can_nudge and not eligible) else ""
+        head = ""
+        if hero:
+            head = (f'<h2 style="margin-top:0">现在先做这条</h2>'
+                    f'<div class="meta" style="margin-bottom:8px">{esc(now_why)}</div>')
+        return f"""
+            <div class="card" id="{"now-task" if hero else ""}" style="margin-bottom:10px">
+              {head}
+              <div class="kv">
+                <div class="it"><b>{esc(label)}</b>
+                  <span class="badge">{esc(k_lbl)}</span>
+                  <span class="meta">{esc(st)}</span> {win}</div>
+              </div>
+              <div style="margin:6px 0;font-weight:600">{esc(task.title)}</div>
+              <div class="meta" style="white-space:pre-wrap">{esc((task.detail or '')[:240])}</div>
+              <form method="post" action="/workbench/dashboard/task-confirm?{_adv_q(t)}"
+                    style="margin-top:10px">
+                <input type="hidden" name="rid" value="{task.id}">
+                <textarea name="draft" rows="3" style="width:100%"
+                  placeholder="参考话术（可改）">{esc(draft)}</textarea>
+                <div style="margin-top:8px">
+                  <button class="btn primary" type="submit"{disabled}
+                    title="{title_attr}">{confirm_lbl}</button>
+                  <button class="btn" type="submit"
+                    formaction="/workbench/dashboard/task-later?{_adv_q(t)}">稍后</button>
+                  <button class="btn danger" type="submit"
+                    formaction="/workbench/dashboard/task-skip?{_adv_q(t)}">略过</button>
+                </div>
+              </form>
+            </div>"""
+
+    now_id = getattr(now_task, "id", None)
+    now_row = next((r for r in rows if r[0].id == now_id), None) if now_id else None
+    rest_rows = [r for r in rows if r[0].id != now_id]
+    if rows and now_row:
+        task_block = _task_card(*now_row, hero=True)
+        if rest_rows:
+            rest_html = "".join(_task_card(*r, hero=False) for r in rest_rows)
+            task_block += (
+                f'<details class="more-recs"><summary>还有 {len(rest_rows)} 条'
+                f'</summary>{rest_html}</details>')
+    elif rows:
+        # 只剩报告类：不占「现在先做」催办位
+        task_block = (
+            '<div class="card"><p class="meta">今天没有要先催的事。'
+            '下面是待你决定是否发、何时发的材料。</p></div>'
+            + "".join(_task_card(*r, hero=False) for r in rows))
+    else:
+        task_block = '<div class="card"><p class="empty">今日暂无待决任务</p></div>'
+
+    # —— 兼容旧例行/例外（折叠区，满足原验收文案）——
     if routine:
-        rows = ""
+        rrows = ""
         for a, c, script, eligible, reason in routine:
             label = _display_name(c, a.external_userid)
             flag_lbl = _FLAG_LABEL.get(a.flag, a.flag)
@@ -3104,23 +4310,18 @@ def _render_dashboard(t, routine, exceptions, weekly_rows, monthly_rows,
                    else f'<span class="st amber" title="{esc(reason)}">窗口外</span>')
             checked = " checked" if eligible else ""
             disabled = "" if eligible else " disabled"
-            rows += (
-                f"<tr>"
-                f'<td><input type="checkbox" name="aid" value="{a.id}"'
-                f'{checked}{disabled}></td>'
-                f"<td>{esc(label)}</td>"
-                f"<td>{esc(flag_lbl)}</td>"
-                f"<td>{win}</td>"
-                f'<td style="max-width:280px;white-space:pre-wrap;font-size:13px">'
-                f"{esc(script[:120])}</td>"
-                f"</tr>")
+            rrows += (
+                f"<tr><td><input type='checkbox' name='aid' value='{a.id}'"
+                f"{checked}{disabled}></td>"
+                f"<td>{esc(label)}</td><td>{esc(flag_lbl)}</td><td>{win}</td>"
+                f"<td style='max-width:240px;font-size:13px'>{esc(script[:100])}</td></tr>")
         routine_block = f"""
-        <form method="post" action="/workbench/dashboard/batch-nudge?t={esc(t)}">
+        <form method="post" action="/workbench/dashboard/batch-nudge?{_adv_q(t)}">
           <div class="card flush"><h2>例行催办（勾掉不想发的，其余一次发送）
             <span class="badge">{len(routine)}</span></h2>
-            <div class="meta">仅「方案未吃 / 当日未打卡」。话术来自客户方案里的催办文案；红线不可进本列表。</div>
+            <div class="meta">仅「方案未吃 / 当日未打卡」。优先用上方「今日任务」逐条确认。</div>
             <table><thead><tr><th></th><th>客户</th><th>类型</th><th>窗口</th>
-            <th>将发送</th></tr></thead><tbody>{rows}</tbody></table>
+            <th>将发送</th></tr></thead><tbody>{rrows}</tbody></table>
             <div style="padding:12px 16px">
               <button class="btn primary" type="submit">发送所选催办</button>
             </div>
@@ -3131,143 +4332,82 @@ def _render_dashboard(t, routine, exceptions, weekly_rows, monthly_rows,
         <div class="card"><h2>例行催办</h2>
           <p class="empty">今日无需例行催办</p></div>"""
 
-    # —— 例外 / 红线（不可批量）——
     if exceptions:
-        rows = ""
+        erows = ""
         for a, c, eligible, reason in exceptions:
             label = _display_name(c, a.external_userid)
             flag_lbl = _FLAG_LABEL.get(a.flag, a.flag)
             crit = _is_redline_or_critical(a.flag)
             badge = ('<span class="badge red">须本人处理</span>' if crit
                      else '<span class="badge">例外</span>')
-            rows += (
+            erows += (
                 f'<tr class="{"crit" if crit else ""}">'
-                f"<td>{_fmt_bj(a.created_at)}</td>"
-                f"<td>{esc(label)}</td>"
+                f"<td>{_fmt_bj(a.created_at)}</td><td>{esc(label)}</td>"
                 f"<td>{esc(flag_lbl)} {badge}</td>"
                 f'<td style="max-width:240px">{esc((a.detail or "")[:80])}</td>'
-                f'<td><a class="view" href="/workbench/alerts?t={esc(t)}&status=open">'
+                f'<td><a class="view" href="/workbench/alerts?{_adv_q(t, status="open")}">'
                 f"逐条处理 →</a></td></tr>")
         except_block = f"""
         <div class="card flush"><h2>例外 / 红线（不可批量）
           <span class="badge red">{len(exceptions)}</span></h2>
           <div class="meta">危急值与红线必须本人逐条看；不得勾选群发。</div>
           <table><thead><tr><th>时间</th><th>客户</th><th>类型</th><th>摘要</th>
-          <th>操作</th></tr></thead><tbody>{rows}</tbody></table></div>"""
+          <th>操作</th></tr></thead><tbody>{erows}</tbody></table></div>"""
     else:
         except_block = """
         <div class="card"><h2>例外 / 红线</h2>
           <p class="empty">当前无待处理例外</p></div>"""
 
-    # —— 周报待发 ——
-    if weekly_rows:
-        rows = ""
-        for d, c, eligible, reason in weekly_rows:
-            label = _display_name(c) if c else str(d.client_id)
-            win = ('<span class="st green">可发</span>' if eligible
-                   else f'<span class="st amber" title="{esc(reason)}">窗口外</span>')
-            checked = " checked" if eligible else ""
-            disabled = "" if eligible else " disabled"
-            rows += (
-                f"<tr>"
-                f'<td><input type="checkbox" name="rid" value="{d.id}"'
-                f'{checked}{disabled}></td>'
-                f"<td>{esc(label)}</td>"
-                f"<td>{esc(d.period)}</td>"
-                f"<td>{win}</td>"
-                f'<td style="max-width:260px;white-space:pre-wrap;font-size:13px">'
-                f"{esc((d.summary or '')[:100])}</td>"
-                f"</tr>")
-        weekly_block = f"""
-        <form method="post" action="/workbench/dashboard/batch-weekly?t={esc(t)}">
-          <div class="card flush"><h2>周报待发（已确认）
-            <span class="badge">{len(weekly_rows)}</span></h2>
-            <div class="meta">扫一眼确认过的短草稿；勾掉不想发的，其余一次发送。</div>
-            <table><thead><tr><th></th><th>客户</th><th>周一</th><th>窗口</th>
-            <th>摘要</th></tr></thead><tbody>{rows}</tbody></table>
-            <div style="padding:12px 16px">
-              <button class="btn primary" type="submit">发送所选周报</button>
-            </div>
+    # 材料待发（已确认周/月报）— 次要
+    materials = ""
+    if weekly_rows or monthly_rows:
+        materials = f"""
+        <div class="card"><h2>材料待发（可选）</h2>
+          <div class="meta">周报 {len(weekly_rows)} · 月报 {len(monthly_rows)} ·
+            月报草稿队列 {pending_reports} · 报告建议 {pending_reviews}。
+            报告不会自动发，由你决定是否发、何时发。
+            <a class="view" href="/workbench/weekly?{_adv_q(t)}">周报</a> ·
+            <a class="view" href="/workbench/reports?{_adv_q(t)}">月报</a>
           </div>
-        </form>"""
-    else:
-        weekly_block = """
-        <div class="card"><h2>周报待发</h2>
-          <p class="empty">暂无已确认待发的周报
-            · <a class="view" href="#">请先在「周报草稿」确认</a></p></div>"""
-        weekly_block = weekly_block.replace(
-            'href="#"', f'href="/workbench/weekly?t={esc(t)}"')
-
-    # —— 月报待发 ——
-    if monthly_rows:
-        rows = ""
-        for d, c, eligible, reason in monthly_rows:
-            label = _display_name(c) if c else str(d.client_id)
-            win = ('<span class="st green">可发</span>' if eligible
-                   else f'<span class="st amber" title="{esc(reason)}">窗口外</span>')
-            checked = " checked" if eligible else ""
-            disabled = "" if eligible else " disabled"
-            summary = ((d.content or {}).get("summary_text") or "")[:100]
-            rows += (
-                f"<tr>"
-                f'<td><input type="checkbox" name="rid" value="{d.id}"'
-                f'{checked}{disabled}></td>'
-                f"<td>{esc(label)}</td>"
-                f"<td>{esc(d.period)}</td>"
-                f"<td>{win}</td>"
-                f'<td style="max-width:260px;white-space:pre-wrap;font-size:13px">'
-                f"{esc(summary)}</td>"
-                f"</tr>")
-        monthly_block = f"""
-        <form method="post" action="/workbench/dashboard/batch-monthly?t={esc(t)}">
-          <div class="card flush"><h2>月报待发（已确认）
-            <span class="badge">{len(monthly_rows)}</span></h2>
-          <div class="meta">顾问确认过的月报摘要；勾掉不想发的，其余一次发送。</div>
-            <table><thead><tr><th></th><th>客户</th><th>月份</th><th>窗口</th>
-            <th>摘要</th></tr></thead><tbody>{rows}</tbody></table>
-            <div style="padding:12px 16px">
-              <button class="btn primary" type="submit">发送所选月报</button>
-            </div>
-          </div>
-        </form>"""
-    else:
-        monthly_block = f"""
-        <div class="card"><h2>月报待发</h2>
-          <p class="empty">暂无已确认待发的月报
-            · <a class="view" href="/workbench/reports?t={esc(t)}">前往月报草稿</a></p></div>"""
+        </div>"""
 
     content = f"""
     {msg_html}{err_html}
-    <div class="scards">
-      <div class="scard"><div class="shead"><b>例行催办</b>
-        <span class="badge">{len(routine)}</span></div>
-        <div class="meta">方案未吃 / 断录 · 可批量</div></div>
-      <div class="scard"><div class="shead"><b>例外 / 红线</b>
-        <span class="badge red">{len(exceptions)}</span></div>
-        <div class="meta">须逐条 · 不可批量</div></div>
-      <div class="scard"><div class="shead"><b>周报待发</b>
-        <span class="badge">{len(weekly_rows)}</span></div>
-        <div class="meta">已确认 · 勾选发送</div></div>
-      <div class="scard"><div class="shead"><b>月报待发</b>
-        <span class="badge">{len(monthly_rows)}</span></div>
-        <div class="meta">已确认 · 勾选发送</div></div>
-      <div class="scard"><div class="shead"><b>报告建议待复核</b>
-        <span class="badge red">{pending_reviews}</span></div>
-        <a class="view" href="/workbench/report-reviews?t={esc(t)}">前往复核 →</a></div>
-      <div class="scard"><div class="shead"><b>月报待审</b>
-        <span class="badge red">{pending_reports}</span></div>
-        <a class="view" href="/workbench/reports?t={esc(t)}">前往月报 →</a></div>
+    <div class="scard" style="margin-bottom:12px">
+      <div class="shead"><b>今日任务</b> <span class="badge">{open_n}</span>
+        · {date_s}</div>
+      <div class="meta">AI 读档案后给出要做什么；你只需<strong>确认催促 / 稍后 / 略过</strong>。
+        默认不自动发给客户。曲线与档案在客户列表里核对。
+        <form method="post" action="/workbench/dashboard/refresh?{_adv_q(t)}"
+              style="display:inline;margin-left:8px">
+          <button class="btn" type="submit">刷新任务</button>
+        </form>
+        <form method="post" action="/workbench/dashboard/push-bot?{_adv_q(t)}"
+              style="display:inline;margin-left:8px">
+          <button class="btn primary" type="submit">推送到企微</button>
+        </form>
+      </div>
     </div>
-    {routine_block}
+    {task_block}
     {except_block}
-    {weekly_block}
-    {monthly_block}
+    {routine_block}
+    {materials}
     """
-    open_n = len(routine) + len(exceptions)
-    return _layout(t, "工作台 · 每日一屏",
-                   "例行勾选发送 · 例外逐条 · 红线本人处理",
+    return _layout(t, "今日任务",
+                   "AI 汇总 · 你做决定 · 确认后客服才催",
                    "dashboard", content, alert_badge=open_n, refresh=120,
-                   review_badge=pending_reviews)
+                   report_badge=pending_reports, review_badge=pending_reviews)
+
+
+def _render_dashboard(t, routine, exceptions, weekly_rows, monthly_rows,
+                      pending_reports, pending_reviews,
+                      msg: str = "", err: str = "") -> str:
+    """兼容旧调用：转为空任务列表渲染。"""
+    from ai_platform.shadow.daily_tasks import KIND_LABEL, beijing_today
+    return _render_today_tasks(
+        t, [], {"task_date": beijing_today(), "open": 0}, KIND_LABEL,
+        weekly_rows, monthly_rows, pending_reports, pending_reviews,
+        routine, exceptions, msg=msg, err=err)
 
 
 def _render_report_reviews(t, pending, client_map, pending_n, err: str = "") -> str:

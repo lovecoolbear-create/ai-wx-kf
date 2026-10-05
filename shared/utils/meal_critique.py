@@ -1,6 +1,6 @@
 """健康相关图片点评：路由只分大类，具体内容交给模型 + 档案（不靠你逐图定规则）。
 
-- scene=meal：211 饮食结构（规则兜底也只服务这一类）
+- scene=meal：先认菜，再给总评、大概热量、蛋白质质量和两三处改法
 - scene=exercise：健身/运动场景（强度、恢复、姿势可见信息）
 - scene=other：轻量生活方式反馈
 语气：实事求是，不硬夸；不诊断、不改药。
@@ -42,6 +42,15 @@ _OILY = (
     "茄子",  # 吸油
 )
 _SOUP = ("汤", "羹", "粥")
+_FRUIT = ("水果", "苹果", "香蕉", "橙", "莓", "葡萄", "梨", "桃", "瓜")
+_WHOLE = ("糙米", "燕麦", "藜麦", "玉米", "红薯", "紫薯", "全麦", "杂粮", "糙米饭")
+
+# 哈佛健康餐盘口径的 211：用手掌/拳头估量，不按盘面百分比硬套
+PLATE_211 = (
+    "211餐盘（哈佛健康餐盘）：2拳蔬菜、1拳（约一掌）蛋白质、1拳全谷物；"
+    "水果适量、不拿水果代替蔬菜；用好油（少油炸少肥腻）；多喝水。"
+    "白米饭/精制面算主食但不是全谷物，要点出并建议减量或换成杂粮。"
+)
 
 
 def wants_meal_analysis(text: str) -> bool:
@@ -124,7 +133,7 @@ def profile_focus_lines(
         lines.append("有在服药物：只给饮食生活方式建议，不评价、不调整用药")
 
     if not lines:
-        lines.append("通用 211：蔬菜约一半、优质蛋白约 1/4、主食约 1/4；不确定处写「从照片看」")
+        lines.append("先按盘里实际的菜点评；211餐盘只作附加对照。不确定处写「从照片看」")
     return lines[:4]
 
 
@@ -139,7 +148,7 @@ def rule_fallback_critique(
     logged: bool = True,
     scene: Scene = "meal",
 ) -> str:
-    """无 LLM 时的薄兜底；meal 有 211 结构，exercise 只点活动与恢复，不编造动作评分。"""
+    """无 LLM 时的薄兜底；meal 按认菜+总评+大概热量，exercise 只点活动与恢复。"""
     if scene == "exercise":
         return _rule_fallback_exercise(meal_desc, focus=focus, logged=logged)
     if scene == "other":
@@ -152,51 +161,119 @@ def rule_fallback_critique(
     oily = _hits(desc, _OILY)
     soup = _hits(desc, _SOUP)
 
+    named = []
+    for group in (veg[:3], protein[:2], starch[:1], soup[:1]):
+        named.extend(group)
+    # 去重保序；丢掉「肉/猪/汤」这种过宽的字
+    seen = []
+    for n in named:
+        if n in ("肉", "猪", "汤", "菜") or n in seen:
+            continue
+        seen.append(n)
+    dish = "、".join(seen) if seen else "这几盘菜"
     parts: list[str] = []
     if logged:
         parts.append("已记下这餐。")
+    parts.append(f"这顿家常饭我看清楚了：{dish}。")
 
-    # 分段排版：结构 / 建议 分行，避免一坨长文
-    struct_lines: list[str] = []
-    if veg:
-        struct_lines.append(f"· 蔬菜：{'、'.join(veg[:3])}")
+    oily_hit = bool(oily)
+    collagen = any(k in desc for k in ("猪耳", "肥肠", "猪皮", "蹄"))
+    quality = [p for p in protein if p not in ("猪耳", "肉")]
+    if oily_hit and not quality:
+        verdict = "家常水平可以，但不算清淡健康餐，也算不上高蛋白。"
+    elif oily_hit:
+        verdict = "菜有了，但油或肥肉偏多，不能直接算健康餐。"
+    elif not protein:
+        verdict = "蔬菜还行，蛋白质偏少。"
     else:
-        struct_lines.append("· 蔬菜：偏少（211 最好约占一半）")
-    if protein:
-        struct_lines.append(f"· 蛋白：{'、'.join(protein[:2])}")
-    else:
-        struct_lines.append("· 蛋白：偏少")
+        verdict = "家常搭配清楚，按你的目标再收一收油和主食就更好。"
+    parts.append(f"整体评价：{verdict}")
+
+    kcal_lines = ["热量估算（大概值，按一个人吃各来一些，不是把整桌精确称过）："]
     if starch or "饭" in desc:
-        struct_lines.append("· 主食：米饭/淀粉类，注意分量")
-    else:
-        struct_lines.append("· 主食：图里不太明显")
-
-    block_struct = "从照片看（211）\n" + "\n".join(struct_lines)
-    parts.append(block_struct)
-
-    tips: list[str] = []
-    if oily:
-        tip_o = "、".join(oily[:2])
-        tips.append(f"{tip_o}偏油或偏肥，少夹几块，多夹清淡菜")
-    if starch or "饭" in desc:
-        tips.append("主食建议减量；先菜和蛋白再吃主食")
+        kcal_lines.append("· 米饭一小碗：约 150–200 大卡")
+    if collagen:
+        kcal_lines.append("· 猪耳/肥腻部位：约 150–250 大卡，主要是皮和油")
+    elif protein:
+        kcal_lines.append(f"· {'、'.join(protein[:2])}：约 120–200 大卡")
+    if oily and not collagen:
+        kcal_lines.append(f"· {'、'.join(oily[:2])}：吸油，约 150–250 大卡")
     if soup:
-        tips.append("可先喝汤再吃菜→肉→少量主食")
-    elif any("血糖" in f or "餐后" in f for f in (focus or [])):
-        tips.append("进餐顺序：汤/蔬菜 → 蛋白 → 少量主食")
-    if not veg:
-        tips.append("下一餐把蔬菜加到约占一半")
-    if not protein:
-        tips.append("可加蛋/豆制品/瘦肉一小份补蛋白")
-    if not tips:
-        tips.append("按 211 核对：菜一半、蛋白和主食各约 1/4")
+        kcal_lines.append("· 清汤一碗：约 30–50 大卡")
+    if len(kcal_lines) == 1:
+        kcal_lines.append("· 图里分量看不清，先不拆到每一盘")
+    kcal_lines.append("· 整顿下来常常落在大约 500–800 大卡，只作量级，不是实验室数字")
+    parts.append("\n".join(kcal_lines))
 
-    block_tips = "建议\n" + "\n".join(f"· {t}" for t in tips[:3])
-    parts.append(block_tips)
+    if collagen and not any(x in desc for x in ("鸡胸", "鱼", "蛋", "瘦肉", "虾")):
+        protein_line = (
+            "蛋白质：看着有肉，但猪耳这类主要是胶原蛋白，氨基酸不全，"
+            "不太能算健身说的优质蛋白。真正常吃的瘦肉、蛋、鱼这桌不多。"
+        )
+    elif protein:
+        protein_line = f"蛋白质：看到{'、'.join(protein[:2])}。分量如果不大，这餐蛋白仍然偏少。"
+    else:
+        protein_line = "蛋白质：这餐几乎没看到瘦肉、蛋或鱼，偏少。"
+    parts.append(protein_line)
+
+    slots = []
+    if oily_hit:
+        slots.append(f"油偏多：{'、'.join(oily[:2])}容易把脂肪吃高")
+    if any(k in desc for k in ("腊", "酱", "卤", "咸")) or "猪耳" in desc:
+        slots.append("盐偏多：凉拌、卤味、腊肉的调料通常是钠")
+    if veg:
+        slots.append(f"优点也有：蔬菜看到{'、'.join(veg[:3])}" + ("，汤也清淡" if soup else ""))
+    elif soup:
+        slots.append("优点：有一碗清汤，负担比浓汤小")
+    if not slots:
+        slots.append("先按盘里实际的菜看，不硬夸")
+    parts.append("几个实在的点：\n" + "\n".join(f"· {s}" for s in slots[:3]))
+
+    swaps = []
+    if "油豆腐" in desc or "炸" in desc:
+        swaps.append("油豆腐或油炸换成普通豆腐、蛋或瘦肉")
+    if collagen:
+        swaps.append("猪耳少夹几块，换成瘦肉或鱼")
+    if oily_hit:
+        swaps.append("炒菜时油少放一勺")
+    if starch or "饭" in desc:
+        swaps.append("米饭先盛小半碗，先吃菜")
+    if not swaps:
+        swaps.append("下一顿加一份蛋或瘦肉，油继续收着")
+    parts.append("想改进的话，先动最明显的两三处：\n" + "\n".join(
+        f"· {s}" for s in swaps[:3]))
+    ask = "你最近是在控制饮食，还是想增肌？说一下我按目标帮你看下一顿怎么搭。"
+    if focus and any("血糖" in f or "餐后" in f for f in focus):
+        ask = "你这阵子更想稳餐后血糖，还是先把体重收一收？我按这个给你看下一顿。"
+    parts.append(ask)
     text = "\n\n".join(parts)
-    if len(text) > 420:
-        text = text[:417] + "…"
+    if len(text) > 900:
+        text = text[:897] + "…"
     return text
+
+
+def _plate_211_addon(desc: str) -> str:
+    """211 餐盘是附加对照，不替换上面的按菜点评。"""
+    veg = _hits(desc, _VEG)
+    protein = _hits(desc, _PROTEIN)
+    fruit = _hits(desc, _FRUIT)
+    whole = _hits(desc, _WHOLE)
+    refined = bool(_hits(desc, _STARCH) or "饭" in desc or "面" in desc) and not whole
+    lines = ["对照211餐盘（附加）"]
+    lines.append("· 蔬菜约2拳" + (f"：看到{'、'.join(veg[:2])}" if veg else "：这餐偏少"))
+    lines.append("· 蛋白约1拳" + (f"：看到{'、'.join(protein[:2])}" if protein else "：这餐偏少"))
+    if whole:
+        lines.append(f"· 全谷物约1拳：{'、'.join(whole[:2])}")
+    elif refined:
+        lines.append("· 全谷物约1拳：白米饭是精制主食，不是全谷物")
+    else:
+        lines.append("· 全谷物约1拳：图里不明显")
+    if fruit:
+        lines.append(f"· 水果适量：{'、'.join(fruit[:2])}，不要拿来代替蔬菜")
+    else:
+        lines.append("· 水果：这餐没看到，适量即可")
+    lines.append("· 用好油、多喝水")
+    return "\n".join(lines)
 
 
 def _rule_fallback_exercise(
@@ -234,7 +311,12 @@ def build_critique_user_payload(
     focus = profile_focus_lines(tags=tags, meds=meds, health=health)
     scene = scene if scene in ("meal", "exercise", "other") else "meal"
     frameworks = {
-        "meal": "211（蔬菜约1/2，蛋白约1/4，主食约1/4）",
+        "meal": (
+            "按固定结构点评这一张照片：认菜 → 一句总评 → 按盘大概热量和总区间 → "
+            "蛋白质质量 → 油盐问题和一个优点 → 最多三个小改动 → 半句问目标。"
+            "菜名、热量、改法都只根据 image_description，禁止套用别的餐。"
+            "211 只在客户明确要求时最后两行带过。"
+        ),
         "exercise": "可见活动类型/强度线索 + 恢复与安全（不编造未出现的组数重量）",
         "other": "仅基于可见信息的轻量健康相关反馈",
     }
@@ -267,27 +349,42 @@ def _metric_hint(health: dict | None) -> str:
     return "；".join(bits) if bits else "暂无近期指标"
 
 
-PHOTO_CRITIQUE_SYSTEM = """你是私域健康助理的图片点评助手（营养/运动/生活方式建议，非医生）。
+PHOTO_CRITIQUE_SYSTEM = """你是「小助」——私域健康助理的图片点评搭子（营养/运动/生活方式，非医生，不冒充客户的营养师）。
 
 输入含 scene（meal|exercise|other）、image_description、档案重点。按 scene 点评。
 
 语气：
-- 实事求是，不硬夸「很棒/点赞」；问题用温和可执行说法，不指责、少用 emoji；
-- 只依据照片描述里出现的信息，禁止编造菜名、重量、组数、时长。
+- 像朋友聊天：实事求是、温和可执行，不指责、少用 emoji；不硬夸「很棒/点赞」；
+- 只依据照片描述里出现的信息，禁止编造没看到的菜名、重量、组数、时长；
+- 不要每条结尾催「请咨询医生/营养师」；红线（诊断/改药）本来就不能写；
+- 热量只能写「约 / 大概」，并说明是按一个人吃、不是实验室测量。禁止写到个位精确，禁止承诺吃了就能瘦。
 
 【排版（必须遵守，微信气泡里要好扫读）】
-- 用换行分段，不要把所有信息挤成一整段；
-- 小节之间空一行；条目用「· 」开头，一行一条；
-- meal 推荐结构：
-  （可选一行）已记下这餐。
-  从照片看（211）
-  · 蔬菜：…
-  · 蛋白：…
-  · 主食：…
+- 用换行分段，小节之间空一行；条目用「· 」开头，一行一条；
+- 不要用 markdown 标题符号 #，不要表格；
+- meal 每张饮食照片都用下面的结构，顺序不要换，也不要改回「蔬菜/蛋白/主食 + 211 拳数」当主体。
+  这是写法，不是菜单：括号里的菜名只说明怎么写，照片描述里没有的菜，一句都不要出现。
+  （可选）已记下这餐。
+  这顿我看清楚了：只点 image_description 里能认出来的每盘菜，用口语菜名。认不出就写「从照片看像…」，不要猜没看见的配菜。
   （空行）
-  建议
-  · …
-  · …
+  整体评价：针对这一桌说一句实话。家常清楚就说家常可以；油大、蛋白差、蔬菜少，就直说算不算健康餐、算不算高蛋白。不要硬夸，也不要套用上一顿的结论。
+  （空行）
+  热量估算（先写清假设：按一个人吃完，或一家人分着吃、下面按一个人各来一些；分量看不清就写看不清，不要假装称过）：
+  · 只给这张照片里出现的菜，一盘一行：菜名 + 「约」一个区间大卡 + 半句原因（吸油、精制主食、清汤、皮和油等，哪条符合写哪条）
+  · 最后一行给这一餐的总区间，用「大约」，禁止写到个位，禁止照抄别的餐的数字
+  （空行）
+  蛋白质：按这桌实际的食材判断质量，不要看见荤菜就写成优质蛋白。
+  · 胶原类（耳、皮、蹄、肥肠等）氨基酸不全，不算健身说的优质蛋白；这桌没有就不要提
+  · 指出真正的瘦肉、蛋、鱼、虾、豆制品有没有、多不多；没有就说偏少
+  （空行）
+  几个实在的点：只写这桌成立的，最多三条
+  · 油、盐有问题才写，并点到具体是哪道菜
+  · 优点写一条（蔬菜种类、做法清淡、有汤等，以照片为准）
+  （空行）
+  想改进的话：只给这一桌最明显的改动，最多三个，每条换一种食材或少放一点油/主食。不要开长食谱，不要写照片里没有的菜怎么改。
+  （空行）
+  最后半句问目标：结合 profile_focus。控制饮食、增肌、稳血糖里选贴档案的问法，不要每条都问同一句。
+  客户原文明确要 211 时，在最末用两行带过即可，不要取代上面的总评和热量。
 - exercise 推荐结构：
   （可选）已记下这次运动。
   从照片看
@@ -299,13 +396,13 @@ PHOTO_CRITIQUE_SYSTEM = """你是私域健康助理的图片点评助手（营�
 - 不要用 markdown 标题符号 #，不要表格。
 
 内容要点：
-- meal：按 211 对照；油大/主食多/肥腻多就直说；建议 1～3 条，结合 profile_focus；
+- meal：每张饮食照片都走同一结构（认菜、总评、大概热量、蛋白质质量、油盐和优点、最多三个小改动、问目标）。内容必须来自这一张的 image_description。211 不是主体。看不到的写「从照片看没有」，不要编造，不要套用示例餐；
 - exercise：可见活动与强度线索；看不清姿势就说不评价动作对错；建议侧重恢复/安全；
 - other：一两句 + 引导说明要记饮食还是运动。
 
 共通：
 - already_logged=true 时开头写「已记下…」；false 不假装已记账；
-- 全文约 120～260 字（含换行）；禁止诊断、改药、承诺疗效；
+- 餐图全文约 280～520 字（含换行）；运动图仍短一些。禁止诊断、改药、承诺疗效；
 - 只输出点评正文。"""
 
 # 兼容旧 import 名

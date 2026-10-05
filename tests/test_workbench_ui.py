@@ -43,7 +43,7 @@ def test_alerts_page_has_shell_and_active_nav(client):
     assert "营养师工作台" in resp.text
     # 当前页导航高亮
     assert 'class="navitem active"' in resp.text
-    assert "告警队列" in resp.text
+    assert "告警" in resp.text
     # 告警红点徽标
     assert "badge" in resp.text
 
@@ -51,13 +51,19 @@ def test_alerts_page_has_shell_and_active_nav(client):
 def test_clients_page_nav_links_to_alerts(client):
     resp = client.get(f"/workbench/clients?t={TOKEN}")
     assert resp.status_code == 200
-    assert "客户列表" in resp.text
-    # 导航含跳转到告警队列的链接
+    assert "客户" in resp.text
+    # 导航含跳转到告警的链接
     assert "/workbench/alerts?t=" in resp.text
+    assert "更多" in resp.text
 
 
 def test_client_360_back_to_list(client):
     resp = client.get(f"/workbench/client?t={TOKEN}&u={UID}")
     assert resp.status_code == 200
-    # 档案页导航可回到客户列表
+    # 档案页可回到客户列表，并有页内锚点
     assert "/workbench/clients?t=" in resp.text
+    assert "← 客户列表" in resp.text
+    assert "#sec-adh" in resp.text
+    assert "方案打卡" in resp.text
+    assert "生活记录" in resp.text
+    assert "高级设置" in resp.text

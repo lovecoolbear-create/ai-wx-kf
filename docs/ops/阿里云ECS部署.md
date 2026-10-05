@@ -52,8 +52,11 @@ git clone <你的仓库地址> /opt/ai-kf
 cd /opt/ai-kf
 # 方式 B：rsync（排除本地产物）
 rsync -avz --exclude '.venv' --exclude '.dev_run' --exclude '.git' \
-  --exclude '.env' --exclude 'data/ai_kf_dev.db' \
+  --exclude '.env' --exclude 'data/' --exclude '*.db' \
+  --exclude '.kf_cursor.json' --exclude '__pycache__' --exclude '.workbuddy' \
   /本地项目/ 用户@ECS_IP:/opt/ai-kf/
+# 注意：切勿同步本机 `.kf_cursor.json`，否则会把线上 sync 游标打回旧位点，
+# 历史消息整批重放，客服会「卡住」很久才回（或回一堆旧冒烟话术）。
 ```
 
 ### 2.3 装依赖
@@ -70,6 +73,7 @@ python3.11 -m venv .venv
 PUBLIC_BASE_URL=https://kf.你的域名.com
 APP_PORT=8000
 WORKBENCH_TOKEN=<固定一个值，别留 change-me>   # 否则工作台地址每次重启变
+ADVISOR_USERIDS=DaXiong|jin                    # 营养师企微 userid；工作台隔离 + Bot 推送
 DATABASE_URL=sqlite:///./data/ai_kf.db           # 上线用干净库，别拷 dev.db
 # DASHSCOPE_API_KEY / WEWORK_* 与企微后台一致
 ```

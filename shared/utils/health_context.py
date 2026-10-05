@@ -140,9 +140,19 @@ def build_health_context(profile, records: list, plan=None,
 
         for d in (getattr(r, "diet", None) or []):
             name = (d.get("item") or d.get("name") or "").strip()
+            note = (d.get("note") or "").strip()
+            if name and note:
+                name = f"{name}（{note}）"
             if name:
                 diet_items.append(name)
                 parts.append(f"饮食:{name}")
+        for e in (getattr(r, "exercise", None) or []):
+            act = (e.get("activity") or "").strip()
+            feel = (e.get("feeling") or "").strip()
+            if act and feel:
+                parts.append(f"运动:{act}（{feel}）")
+            elif act:
+                parts.append(f"运动:{act}")
         if adh:
             parts.append(f"方案:{'已吃' if adh == 'yes' else ('未吃' if adh == 'no' else adh)}")
         if parts:

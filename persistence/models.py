@@ -292,9 +292,10 @@ class WeeklyReportDraft(Base):
 class AdviceDraft(Base):
     """顾问话术草稿：健康问答等不对客户直发的内容，后台备查，需要时再调
 
-    kind: qa | followup
-    status: pending | used | discarded
-    铁律：不进「必须处理」待办；顾问在微信里照常回，需要时再打开。
+    kind: qa | howami | howami_self | followup
+    status: pending | later | used | discarded
+    followup = 沟通策略草稿（可聊什么+怎么聊）；later=稍后处理
+    铁律：不进「必须处理」待办；默认不发送；报告类由营养师决定是否发、何时发。
     """
 
     __tablename__ = "advice_draft"
@@ -402,5 +403,35 @@ class QualityReview(Base):
     status: Mapped[str] = mapped_column(String(12), default="draft", index=True)
     reviewer: Mapped[str | None] = mapped_column(String(64), nullable=True)
     golden_exported: Mapped[bool] = mapped_column(Boolean, default=False)  # 是否已回流黄金集
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AdvisorTask(Base):
+    """营养师「今日任务」：AI 汇总，人只做确认催 / 稍后 / 略过
+
+    kind:
+      critical | need_human | plan_adherence | vital_gap |
+      safety_pending | draft_review | reengage
+    status: pending | later | done | skipped
+    can_nudge=True 时「确认」会经微信客服发出 draft_text（仍受 48h 窗口约束）
+    """
+
+    __tablename__ = "advisor_task"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_date: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM-DD 北京
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    kind: Mapped[str] = mapped_column(String(24), index=True)
+    priority: Mapped[int] = mapped_column(Integer, default=50, index=True)
+    title: Mapped[str] = mapped_column(String(120), default="")
+    detail: Mapped[str] = mapped_column(Text, default="")
+    draft_text: Mapped[str] = mapped_column(Text, default="")
+    can_nudge: Mapped[bool] = mapped_column(Boolean, default=False)
+    ref_type: Mapped[str] = mapped_column(String(24), default="")
+    ref_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

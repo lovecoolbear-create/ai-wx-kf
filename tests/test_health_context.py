@@ -36,6 +36,10 @@ def test_metrics_and_timeline():
     assert g["avg"] == "6.6"
     assert h["record_count"] == 2
     assert "燕麦" in h["recent_diet"]
+    assert any("客户更正：表面橙色的是肉松" in x for x in build_health_context(
+        profile,
+        [rec(0, diet=[{"item": "菠萝炒饭", "note": "客户更正：表面橙色的是肉松"}])],
+    )["recent_diet"])
     assert h["plan"]["items"][0]["name"] == "鱼油"
     assert h["today_adherence"] == "yes"
     assert any("血糖" in line for line in h["recent_timeline"])

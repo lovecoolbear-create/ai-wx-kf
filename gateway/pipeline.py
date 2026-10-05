@@ -32,6 +32,11 @@ from shared.config.settings import InMemoryConfigStore
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import infer_adherence
+from shared.utils.clarify_followup import (
+    dialog_excerpt, followup_kind, is_clarify_prompt, is_fact_correction,
+    is_meal_portion_note, last_assistant_text, last_logged_kind,
+    latest_meal_desc, meal_already_acked, recent_portion_note,
+)
 from shared.utils.confirm_intent import confirm_decision
 from shared.utils.exercise import infer_exercise
 from shared.utils.meal_critique import (
@@ -195,6 +200,17 @@ class KfPipeline:
         msgid = msg.get("msgid", "")
         if origin != ORIGIN_EXTERNAL:
             logger.info("跳过非客户消息: msgtype=%s origin=%s", msgtype, origin)
+            return
+        # 游标被旧文件覆盖时会整批重放历史；超过 15 分钟的消息只推进游标、不回复
+        send_time = msg.get("send_time") or 0
+        try:
+            send_time = int(send_time)
+        except (TypeError, ValueError):
+            send_time = 0
+        if send_time and (time.time() - send_time) > 15 * 60:
+            logger.info(
+                "跳过过期消息: age=%ds msgid=%s",
+                int(time.time() - send_time), (msgid or "")[:12])
             return
         # 同步微信昵称（工作台展示用；失败不影响收消息）
         if external_userid:
@@ -854,9 +870,20 @@ class KfPipeline:
             history = msglog.recent_dialog(external_userid)
             current = set(texts)
             session_summary = "\n".join(
-                f"{'客户' if m.direction == 'in' else '助手'}: {m.content[:100]}"
+                f"{'客户' if m.direction == 'in' else '助手'}: "
+                f"{dialog_excerpt(m.content, direction=m.direction)}"
                 for m in history if m.content not in current
             )
+            # 澄清的下一句：接回刚才那餐，避免「记录/前一个」被当成空记账再问一遍
+            follow = self._resolve_clarify_followup(
+                history, user_text_only(texts) or text, profile, records, msgid)
+            if follow:
+                msglog.log(open_kfid, external_userid, "out", follow,
+                           gate_action="clarify_followup")
+                logger.info("澄清续接不打转 -> %s", external_userid[:8])
+                return follow
+            self._remember_record_correction(
+                history, user_text_only(texts) or text, profile, records)
             result = self.understander.understand(
                 message_batch=texts,
                 client_context={
@@ -1356,6 +1383,79 @@ class KfPipeline:
             return out_text
         finally:
             session.close()
+
+    def _resolve_clarify_followup(
+        self, history, user_text: str, profile, records, msgid: str,
+    ) -> str | None:
+        """上一句是澄清时，把「记录/餐饮/前一个」落成刚才那餐，不再重问。"""
+        from shared.schemas.understanding import DietItem, ExtractedData
+
+        last_out = last_assistant_text(history)
+        note = recent_portion_note(history, user_text)
+        # 刚记下的餐，客户补一句分量：直接附上，不进澄清
+        if is_meal_portion_note(user_text) and meal_already_acked(history):
+            desc = latest_meal_desc(history) or "刚才那餐"
+            records.save_input(
+                client_id=profile.id,
+                raw_text=user_text,
+                extracted=ExtractedData(diet=[DietItem(
+                    item=desc, amount_text=user_text.strip())]),
+                normalized_metrics=[],
+                confidence=0.85,
+                msgid=msgid or "",
+            )
+            return f"记下了，这餐按「{user_text.strip()}」。"
+
+        if not is_clarify_prompt(last_out):
+            return None
+        kind = followup_kind(user_text)
+        if kind != "diet":
+            return None
+        desc = latest_meal_desc(history)
+        if meal_already_acked(history):
+            if note and note != user_text.strip():
+                records.save_input(
+                    client_id=profile.id,
+                    raw_text=note,
+                    extracted=ExtractedData(diet=[DietItem(
+                        item=desc or "刚才那餐", amount_text=note)]),
+                    normalized_metrics=[],
+                    confidence=0.85,
+                    msgid=msgid or "",
+                )
+                return f"这餐已经记下了。分量按你说的「{note}」一起记着。"
+            if note and is_meal_portion_note(user_text):
+                return f"记下了，这餐按「{user_text.strip()}」。"
+            return "这餐已经在健康本里了，不用再记一遍。要补分量直接说，比如「一家三口的量」。"
+        if not desc:
+            return "要记饮食的话，直接说吃了什么，或再发一张餐图。我按这个记，不再重复问。"
+        records.save_input(
+            client_id=profile.id,
+            raw_text=desc,
+            extracted=ExtractedData(diet=[DietItem(
+                item=desc, amount_text=note or None)]),
+            normalized_metrics=[],
+            confidence=0.85,
+            msgid=msgid or "",
+        )
+        extra = f"分量：{note}。" if note else ""
+        short = desc if len(desc) <= 36 else desc[:36] + "…"
+        return f"好的，按刚才那餐记下了：{short}。{extra}"
+
+    def _remember_record_correction(self, history, user_text: str, profile, records) -> None:
+        """刚记下之后的事实补充，写回那条打卡，之后档案以客户更正为准。"""
+        note = (user_text or "").strip()
+        kind = last_logged_kind(history)
+        if not is_fact_correction(note) or not kind:
+            return
+        rec = records.latest_logged(profile.id, hours=4, kind=kind)
+        if rec is None:
+            rec = records.latest_logged(profile.id, hours=4)
+        if rec is None:
+            return
+        if records.append_record_correction(rec, note, kind=kind):
+            logger.info("打卡更正已写入档案 -> %s kind=%s",
+                        (profile.external_userid or "")[:8], kind)
 
     # ---------- 健康相关图片点评（餐食/运动共用，不靠逐图定规则）----------
 

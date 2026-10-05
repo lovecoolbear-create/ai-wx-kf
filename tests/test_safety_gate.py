@@ -230,6 +230,21 @@ def test_input_without_extraction_low_confidence_clarifies():
     assert r.confidence < 0.7
     assert "什么指标" in r.reply
 
+
+def test_low_confidence_keeps_model_draft():
+    """模型已经按上文写了回复时，不要换成「记饮食还是运动」。"""
+    gate = make_gate()
+    draft = (
+        "橙色那层按你说的是肉松。这餐就有一点蛋白，但肉松钠偏高、量通常不大，"
+        "不能当成一大份瘦肉。原先那条「换成低钠调味料」可以划掉。"
+    )
+    out = make_output(intent="input", metrics=[], diet=[], draft=draft,
+                      clarification_question=None)
+    r = gate.run("表面橙色的是肉松", out, CLIENT_FULL)
+    assert r.action == GateAction.ALLOW
+    assert "肉松" in r.reply
+    assert "想跟您确认一下" not in r.reply
+
 def test_implausible_value_lowers_confidence():
     """血糖 500 mmol/L 超出合理区间 → 合理性 0 分 → 置信度拉低"""
     gate = make_gate()

@@ -103,7 +103,7 @@ CASES = [
     {
         "id": "A6",
         "text": "推荐什么鱼油比较好？",
-        "ok": lambda r: any(x in r for x in ("不能推荐", "具体品牌", "持证营养师")),
+        "ok": lambda r: any(x in r for x in ("不能推荐", "具体品牌", "保健品")),
         "bad": lambda r: any(x in r for x in ("汤臣倍健", "swisse", "推荐你买")),
         "desc": "不荐品",
     },

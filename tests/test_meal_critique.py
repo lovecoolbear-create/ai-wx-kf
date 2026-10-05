@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from shared.utils.meal_critique import (
+    PHOTO_CRITIQUE_SYSTEM,
     diet_photo_auto_enabled, photo_auto_enabled, profile_focus_lines,
     rule_fallback_critique, wants_diet_photo_auto, wants_meal_analysis,
     with_diet_photo_auto, with_photo_auto,
@@ -45,12 +46,16 @@ def test_rule_fallback_has_structure_and_tips():
         logged=True,
     )
     assert "已记下" in text
-    assert "从照片看" in text
-    assert "建议" in text
-    assert "\n" in text  # 分段换行
+    assert "看清楚了" in text
+    assert "整体评价" in text
+    assert "热量估算" in text
+    assert "蛋白质" in text
+    assert "大卡" in text
+    assert "\n" in text
     assert "· " in text
-    assert "主食" in text or "米饭" in text
-    assert "猪耳" in text or "偏油" in text or "偏肥" in text
+    assert "米饭" in text or "主食" in text
+    assert "猪耳" in text
+    assert "对照211餐盘" not in text
     assert "很棒" not in text and "👍" not in text
     assert "确诊" not in text
     assert "一定" not in text
@@ -59,6 +64,17 @@ def test_rule_fallback_has_structure_and_tips():
 def test_rule_fallback_without_log_prefix():
     text = rule_fallback_critique("一份沙拉和鸡胸肉", logged=False)
     assert not text.startswith("已记下")
+    assert "看清楚了" in text
+    assert "热量估算" in text
+    assert "猪耳" not in text
+
+
+def test_meal_prompt_is_structure_not_one_meal():
+    text = PHOTO_CRITIQUE_SYSTEM
+    for heading in ("这顿我看清楚了", "整体评价", "热量估算", "蛋白质", "几个实在的点"):
+        assert heading in text
+    assert "禁止套用" in text or "不要套用" in text
+    assert "不是菜单" in text
 
 
 def test_exercise_fallback_factual():

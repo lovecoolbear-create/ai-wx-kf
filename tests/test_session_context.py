@@ -86,22 +86,170 @@ def test_followup_answer_gets_dialog_context(env):
     assert "70" not in summary.split("客户: 今天体重")[0]  # 当前消息不算历史
 
 
-def test_old_messages_excluded(env):
-    """30 分钟前的消息不进摘要"""
+def test_within_four_hours_still_in_summary(env):
+    pipe, kf, u = env
+    s = db.get_session()
+    try:
+        repo = MessageLogRepository(s)
+        repo.log(KF, USER, "in", "两小时前的午饭")
+        from persistence.models import MessageLog
+        from sqlalchemy import update
+        from datetime import datetime, timedelta
+        s.execute(update(MessageLog).values(
+            created_at=datetime.utcnow() - timedelta(hours=2)))
+        s.commit()
+    finally:
+        s.close()
+
+    _say(pipe, "还记得吗", "m-2h")
+    assert "两小时前的午饭" in u.calls[-1]["summary"]
+
+
+def test_older_than_four_hours_excluded(env):
     pipe, kf, u = env
     s = db.get_session()
     try:
         repo = MessageLogRepository(s)
         repo.log(KF, USER, "in", "陈年旧事")
-        # 手动把这条改到 1 小时前
         from persistence.models import MessageLog
-        from sqlalchemy import select, update
+        from sqlalchemy import update
         from datetime import datetime, timedelta
         s.execute(update(MessageLog).values(
-            created_at=datetime.utcnow() - timedelta(hours=1)))
+            created_at=datetime.utcnow() - timedelta(hours=5)))
         s.commit()
     finally:
         s.close()
 
     _say(pipe, "你好", "m9")
     assert "陈年旧事" not in u.calls[-1]["summary"]
+
+
+def test_recent_dialog_keeps_sixteen(env):
+    pipe, kf, u = env
+    s = db.get_session()
+    try:
+        repo = MessageLogRepository(s)
+        from persistence.models import MessageLog
+        from sqlalchemy import select
+        from datetime import datetime, timedelta
+        base = datetime.utcnow() - timedelta(hours=3)
+        for i in range(20):
+            repo.log(KF, USER, "in", f"句{i:02d}")
+        rows = list(s.scalars(select(MessageLog).where(
+            MessageLog.external_userid == USER)))
+        for row in rows:
+            i = int(row.content[1:])
+            row.created_at = base + timedelta(minutes=i)
+        s.commit()
+        kept = [m.content for m in repo.recent_dialog(USER)]
+    finally:
+        s.close()
+    assert kept[0] == "句04"
+    assert kept[-1] == "句19"
+    assert len(kept) == 16
+    assert "句03" not in kept
+
+
+def test_meal_followup_reaches_model_with_prior_review(env):
+    """纠正上一餐时，把完整点评交给模型，不在代码里改写。"""
+    pipe, kf, u = env
+    prior = (
+        "已记下这餐。\n\n这顿我看清楚了：菠萝炒饭。\n\n"
+        "整体评价：没有明显蛋白。\n\n热量估算：约 400 大卡\n"
+        + ("菜" * 80)
+        + "如果橙色粉是调味料"
+    )
+    s = db.get_session()
+    try:
+        repo = MessageLogRepository(s)
+        repo.log(KF, USER, "in", "[图片] 菠萝炒饭，表面撒橙黄色粉")
+        repo.log(KF, USER, "out", prior)
+    finally:
+        s.close()
+
+    _say(pipe, "表面橙色的是肉松", "m-fix")
+    assert u.calls
+    summary = u.calls[-1]["summary"]
+    assert "如果橙色粉是调味料" in summary
+    assert "表面橙色的是肉松" in u.calls[-1]["batch"][-1]
+    assert not hasattr(u, "critiques") or not getattr(u, "critiques", None)
+
+
+def test_meal_correction_rewrites_diet_record(env):
+    """客户纠正食材后，写回刚才那条饮食记录，不另开一餐。"""
+    pipe, kf, u = env
+    from persistence.repositories import ClientRepository, RecordRepository
+    from shared.schemas.understanding import DietItem, ExtractedData
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        RecordRepository(s).save_input(
+            client_id=profile.id,
+            raw_text="[图片] 菠萝炒饭，表面撒橙黄色粉",
+            extracted=ExtractedData(diet=[DietItem(
+                item="菠萝炒饭，表面撒橙黄色粉")]),
+            normalized_metrics=[],
+            confidence=0.9,
+            msgid="meal-1",
+        )
+        MessageLogRepository(s).log(
+            KF, USER, "out",
+            "已记下这餐。\n\n这顿我看清楚了：菠萝炒饭。\n\n"
+            "整体评价：没有明显蛋白。\n\n热量估算：约 400 大卡",
+        )
+    finally:
+        s.close()
+
+    _say(pipe, "表面橙色的是肉松", "m-fix")
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        rec = RecordRepository(s).latest_with_diet(profile.id)
+        assert rec.diet[0]["item"] == "菠萝炒饭，表面撒橙黄色粉"
+        assert rec.diet[0]["note"] == "客户更正：表面橙色的是肉松"
+        assert "客户更正：表面橙色的是肉松" in rec.raw_text
+        assert RecordRepository(s).latest(profile.id).id == rec.id
+    finally:
+        s.close()
+    assert u.calls
+
+    _say(pipe, "这样吃对稳血糖有帮助吗", "m-q")
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        rec = RecordRepository(s).latest_with_diet(profile.id)
+        assert "有帮助" not in (rec.diet[0].get("note") or "")
+    finally:
+        s.close()
+
+
+def test_exercise_correction_rewrites_same_record(env):
+    pipe, kf, u = env
+    from persistence.repositories import ClientRepository, RecordRepository
+    from shared.schemas.understanding import ExtractedData, ExerciseItem
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        RecordRepository(s).save_input(
+            client_id=profile.id,
+            raw_text="刚跑了三公里",
+            extracted=ExtractedData(exercise=[ExerciseItem(
+                activity="跑步", distance_text="三公里")]),
+            normalized_metrics=[],
+            confidence=0.9,
+            msgid="ex-1",
+        )
+        MessageLogRepository(s).log(
+            KF, USER, "out", "已记下这次运动。跑了三公里。")
+    finally:
+        s.close()
+    _say(pipe, "跑的是五公里不是三公里", "m-ex")
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        rec = RecordRepository(s).latest_logged(profile.id, kind="exercise")
+        assert rec.exercise[0]["activity"] == "跑步"
+        assert "五公里" in rec.exercise[0]["feeling"]
+        assert RecordRepository(s).latest(profile.id).id == rec.id
+    finally:
+        s.close()

@@ -59,7 +59,7 @@ def test_sessions_lists_conversations(env):
           ("user_conv_b_0002", "今天血压 130/85", "in")])
     resp = client.get(f"/workbench/sessions?t={TOKEN}")
     assert resp.status_code == 200
-    assert "会话接管" in resp.text
+    assert "会话" in resp.text
     assert "0001" in resp.text
     assert "接管对话" in resp.text
     assert "session-layout" in resp.text

@@ -6,6 +6,8 @@
 - 晚间柔性唤醒（每日 20:00）：复用同一套巡检；不自动发给客户，只进工作台例行催办
 - 月报：每月 1 日为在册客户生成上月草稿
 - 周报：每周一为「上周有打卡」的客户生成短草稿（无打卡跳过）
+- 沟通策略：每日 10:00 按优先级生成 followup 草稿（默认不发送）
+- 今日任务：每日 09:15（巡检后）聚合 7 类任务供营养师确认/略过
 - 方案知识：`run_knowledge_push` 尊重「小知识推送开关」，仅供手工/后续 HITL，
   **不挂定时、不自动直发**。方案打卡催办与该开关无关。
 
@@ -20,6 +22,45 @@ from persistence.repositories import (
     AlertRepository, ClientRepository, KnowledgePushRepository,
     KnowledgeRepository, MessageLogRepository, MonthlyReportRepository,
     PlanRepository, RecordRepository, WeeklyReportRepository)
+
+
+def run_advice_strategies(session) -> dict:
+    from ai_platform.shadow.advice_strategy_run import (
+        run_advice_strategies as _run,
+    )
+    return _run(session)
+
+
+def run_daily_advisor_tasks(session, **kwargs) -> dict:
+    from ai_platform.shadow.daily_tasks import run_daily_advisor_tasks as _run
+    return _run(session, **kwargs)
+
+
+def run_advisor_bot_push(session, app_client=None) -> dict:
+    """推送今日任务到企微营养师；无 ADVISOR_USERIDS 或无 client 则跳过。"""
+    from ai_platform.shadow.advisor_bot import push_daily_digest
+    if app_client is None:
+        app_client = _build_app_client()
+    if app_client is None:
+        return {"ok": False, "skipped": True, "reason": "no_app_client"}
+    return push_daily_digest(session, app_client)
+
+
+def _build_app_client():
+    """从环境变量装配企微应用消息客户端；失败返回 None。"""
+    import os
+    try:
+        from shared.config.settings import WeComKfConfig, load_dotenv
+        from gateway.webhook.kf_client import AccessTokenManager
+        from gateway.webhook.app_client import WeComAppClient
+        load_dotenv()
+        if not (os.environ.get("ADVISOR_USERIDS") or "").strip():
+            return None
+        cfg = WeComKfConfig.from_env()
+        return WeComAppClient(AccessTokenManager(cfg), cfg.agentid)
+    except Exception:
+        return None
+
 
 MISSING_CHECKIN_FLAG = "MISSING_CHECKIN"
 PLAN_MISS_FLAG = "PLAN_MISS"
@@ -245,16 +286,21 @@ class Scheduler:
         sched = BackgroundScheduler(timezone="Asia/Shanghai")
         sched.add_job(self._daily, "cron", hour=9, minute=0,
                       id="daily_checkin_check")
+        sched.add_job(self._advisor_tasks, "cron", hour=9, minute=15,
+                      id="daily_advisor_tasks")
+        # 企微 Bot：巡检生成任务后推送给营养师（需 ADVISOR_USERIDS）
+        sched.add_job(self._advisor_bot, "cron", hour=9, minute=20,
+                      id="daily_advisor_bot_push")
         sched.add_job(self._evening, "cron", hour=20, minute=0,
                       id="evening_soft_wake")
         sched.add_job(self._monthly, "cron", day=1, hour=3, minute=0,
                       id="monthly_report_gen")
         sched.add_job(self._weekly, "cron", day_of_week="mon", hour=3, minute=30,
                       id="weekly_report_gen")
-        # ADR-004：滚动摘要日更（不在用户等待路径上全历史重算）
         sched.add_job(self._profile_summary, "cron", hour=4, minute=15,
                       id="profile_summary_refresh")
-        # 方案知识不挂定时：开关开时只追踪打卡催办，小知识不自动推
+        sched.add_job(self._advice_strategy, "cron", hour=10, minute=0,
+                      id="advice_strategy_gen")
         sched.start()
         self._scheduler = sched
 
@@ -269,10 +315,25 @@ class Scheduler:
         finally:
             s.close()
 
+    def _advisor_tasks(self) -> None:
+        s = self.session_factory()
+        try:
+            run_daily_advisor_tasks(s)
+        finally:
+            s.close()
+
+    def _advisor_bot(self) -> None:
+        s = self.session_factory()
+        try:
+            run_advisor_bot_push(s)
+        finally:
+            s.close()
+
     def _evening(self) -> None:
         s = self.session_factory()
         try:
             run_evening_soft_wake(s)
+            run_daily_advisor_tasks(s)
         finally:
             s.close()
 
@@ -298,12 +359,22 @@ class Scheduler:
         finally:
             s.close()
 
+    def _advice_strategy(self) -> None:
+        s = self.session_factory()
+        try:
+            run_advice_strategies(s)
+            run_daily_advisor_tasks(s)
+        finally:
+            s.close()
+
 if __name__ == "__main__":  # pragma: no cover
     from persistence.db import get_session
     s = get_session()
     try:
         print("断录巡检:", run_daily_checks(s))
+        print("今日任务:", run_daily_advisor_tasks(s))
         print("月报生成:", run_monthly_reports(s))
         print("周报生成:", run_weekly_reports(s))
+        print("沟通策略:", run_advice_strategies(s))
     finally:
         s.close()

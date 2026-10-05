@@ -197,6 +197,23 @@ class SafetyGate:
             weights=self.config.confidence_weights,
         )
         if confidence < self.config.confidence_clarify_threshold:
+            draft = (output.draft_reply or "").strip()
+            # 模型已经按上文写了回复，就用它的话。空草稿才换成「记饮食还是运动」。
+            if (draft and len(draft) >= 40 and not output.clarification_needed
+                    and not (output.clarification_question or "").strip()):
+                reply = draft
+                if (not client.meds and _any_match(
+                        redlines.SUPPLEMENT_PATTERNS, raw_text + draft)):
+                    if redlines.SUPPLEMENT_DISCLAIMER not in reply:
+                        reply = (reply.rstrip("。~!！") + "。"
+                                 + redlines.SUPPLEMENT_DISCLAIMER)
+                return GateResult(
+                    action=GateAction.ALLOW,
+                    reply=reply,
+                    confidence=confidence,
+                    normalized_metrics=normalized,
+                    reasons=["model_draft_kept", f"{confidence:.2f}"],
+                )
             question = output.clarification_question or templates.CLARIFICATION_FALLBACK
             # 含图但不够确信：承认收到图，问清要记还是要问（非闲聊展开）
             if not (output.clarification_question or "").strip():
