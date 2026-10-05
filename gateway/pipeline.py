@@ -33,9 +33,10 @@ from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import infer_adherence
 from shared.utils.clarify_followup import (
-    dialog_excerpt, followup_kind, is_clarify_prompt, is_fact_correction,
-    is_meal_portion_note, last_assistant_text, last_logged_kind,
-    latest_meal_desc, meal_already_acked, recent_portion_note,
+    dialog_excerpt, followup_kind, followup_meal_hint, is_clarify_prompt,
+    is_fact_correction, is_meal_portion_note, last_assistant_text,
+    last_logged_kind, latest_meal_desc, meal_already_acked,
+    recent_portion_note,
 )
 from shared.utils.confirm_intent import confirm_decision
 from shared.utils.exercise import infer_exercise
@@ -1251,19 +1252,14 @@ class KfPipeline:
                     seen, profile, health, logged=True, scene="exercise")
                 logger.info("运动图点评增强 -> %s", external_userid[:8])
 
-            # 无新图但客户追问分析：用近期饮食再点评（不重复落库）
+            # 无新图但客户追问分析：用刚才那餐再点评（不重复落库）。
+            # 会话餐图全文优先；recent_diet 已是最新在前，禁止再取升序 [0]。
             if (result.output is not None
                     and not image_lines(texts)
                     and wants_photo_analysis(u_only)
                     and not result.output.extracted_data.diet
                     and not result.output.extracted_data.exercise):
-                recent_meals = list(health.get("recent_diet") or [])
-                meal_hint = str(recent_meals[0])[:160] if recent_meals else ""
-                if not meal_hint:
-                    for line in (health.get("recent_timeline") or [])[:8]:
-                        if "饮食" in str(line):
-                            meal_hint = str(line)
-                            break
+                meal_hint = followup_meal_hint(history, health)
                 if meal_hint:
                     from shared.schemas.understanding import QaSubtype
                     result.output.intent = Intent.QA

@@ -1,7 +1,9 @@
 """澄清下一句应接回刚才那餐，而不是再问一遍"""
 from shared.utils.clarify_followup import (
-    dialog_excerpt, followup_kind, is_clarify_prompt, is_fact_correction,
-    last_logged_kind, is_meal_portion_note, latest_meal_desc, meal_already_acked,
+    dialog_excerpt, followup_kind, followup_meal_hint, is_clarify_prompt,
+    is_fact_correction, last_logged_kind, is_meal_portion_note,
+    latest_assistant_meal_critique, latest_meal_desc, latest_meal_image_desc,
+    meal_already_acked,
 )
 
 
@@ -53,3 +55,49 @@ def test_meal_fact_followup_is_not_a_question():
     ]
     assert last_logged_kind(history) == "diet"
     assert last_logged_kind([("out", "已记下这次运动。\n从照片看\n· 深蹲\n\n建议\n· 补水")]) == "exercise"
+
+
+def test_nutrient_summary_and_meal_label_are_not_corrections():
+    assert not is_fact_correction("总结下这顿饭有哪些营养素")
+    assert not is_fact_correction("总结营养素")
+    assert not is_fact_correction("我的晚餐")
+    assert not is_fact_correction("这是我的午餐")
+    assert is_fact_correction("表面橙色的是肉松")
+    assert is_fact_correction("那盘其实是鸡胸")
+
+
+def test_followup_hint_uses_full_session_image_not_oldest_diet():
+    dinner = "白米饭、凉拌猪耳、炒菜花。" + ("盘沿深色酱汁，叶子垫底。" * 8)
+    assert len(dinner) > 80
+    history = [
+        ("in", "[图片] 虾仁蛋饼配红薯"),
+        ("out", "这顿我看清楚了：虾仁蛋饼。\n\n整体评价：可以。\n\n热量估算：约 400"),
+        ("in", f"[图片] {dinner}"),
+        ("out", "这顿我看清楚了：白米饭、凉拌猪耳、炒菜花。\n\n整体评价：家常。\n\n热量估算：约 600"),
+    ]
+    health = {"recent_diet": ["虾仁蛋饼+红薯", "白米饭、凉拌猪耳、炒菜花"]}
+    hint = followup_meal_hint(history, health)
+    assert hint == dinner
+    assert "虾仁" not in hint
+    assert latest_meal_desc(history).endswith("…")
+    assert len(latest_meal_desc(history)) <= 81
+    assert "猪耳" in latest_assistant_meal_critique(history)
+
+
+def test_followup_hint_falls_back_to_newest_diet_then_critique():
+    critique = "这顿我看清楚了：白米饭和炒菜花。\n\n整体评价：家常。\n\n热量估算：约 500"
+    history = [("out", critique)]
+    assert followup_meal_hint(history, {"recent_diet": ["虾仁蛋饼+红薯"]}) == critique
+    assert followup_meal_hint(
+        [], {"recent_diet": ["白米饭、凉拌猪耳、炒菜花", "虾仁蛋饼+红薯"]},
+    ) == "白米饭、凉拌猪耳、炒菜花"
+    assert "虾仁" not in followup_meal_hint(
+        [], {"recent_diet": ["白米饭、凉拌猪耳", "虾仁蛋饼+红薯"]},
+    )
+    # 时间线仍是旧→新时，从末尾取最近一条饮食，不取窗口开头
+    line = followup_meal_hint([], {"recent_timeline": [
+        "2026-09-30 饮食:虾仁蛋饼+红薯",
+        "2026-10-06 饮食:白米饭、炒菜花",
+    ]})
+    assert "白米饭" in line
+    assert "虾仁" not in line

@@ -84,7 +84,11 @@ def build_health_context(profile, records: list, plan=None,
     now = now or datetime.now(_CN)
     today = now.date()
     window_days = 90
-    recs = list(records or [])
+    # list_since 已是升序；这里再按时间排一次，避免调用方打乱后 [0] 又不是最近一餐
+    recs = sorted(
+        list(records or []),
+        key=lambda r: _as_naive_utc(getattr(r, "created_at", None)) or datetime.min,
+    )
 
     by_type: dict[str, list[tuple[datetime, float]]] = defaultdict(list)
     bp_pairs: list[tuple[datetime, float, float]] = []
@@ -213,7 +217,9 @@ def build_health_context(profile, records: list, plan=None,
         "today_adherence": today_adh,
         "adherence_in_window": {"yes": adh_yes, "no": adh_no},
         "metrics": metrics_out,
-        "recent_diet": list(dict.fromkeys(diet_items))[:12],
+        # 最新在前、去重后最多 12 条。list_since 是升序，dict.fromkeys 会把
+        # 最先出现的旧餐留在 [0]；追问「这顿」和模型都把 [0] 当最近一餐。
+        "recent_diet": list(dict.fromkeys(reversed(diet_items)))[:12],
         "recent_timeline": recent_lines[:18],
         "plan": {
             "title": plan_title,
@@ -223,6 +229,7 @@ def build_health_context(profile, records: list, plan=None,
         "note": (
             "以上数字由系统从打卡记录统计，回答客户关于自己数据的问题时"
             "只能引用这里出现的数字；没有的指标就说尚未记录，禁止编造。"
+            "recent_diet 按时间新到旧排列，第一条是最近一餐。"
         ),
     }
     return health
