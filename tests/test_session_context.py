@@ -151,7 +151,7 @@ def test_recent_dialog_keeps_sixteen(env):
 
 
 def test_meal_followup_reaches_model_with_prior_review(env):
-    """事实更正写回档案后短回执返回，不再进模型重开一轮点评。"""
+    """只有点评、还没有饮食记录时，纠正仍把完整点评交给模型。"""
     pipe, kf, u = env
     prior = (
         "已记下这餐。\n\n这顿我看清楚了：菠萝炒饭。\n\n"
@@ -168,8 +168,11 @@ def test_meal_followup_reaches_model_with_prior_review(env):
         s.close()
 
     _say(pipe, "表面橙色的是肉松", "m-fix")
-    assert not u.calls
-    assert any("更正记下" in m and "肉松" in m for m in kf.sent)
+    assert u.calls
+    summary = u.calls[-1]["summary"]
+    assert "如果橙色粉是调味料" in summary
+    assert "表面橙色的是肉松" in u.calls[-1]["batch"][-1]
+    assert not hasattr(u, "critiques") or not getattr(u, "critiques", None)
 
 
 def test_meal_correction_rewrites_diet_record(env):

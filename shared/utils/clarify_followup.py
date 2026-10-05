@@ -52,6 +52,15 @@ def is_meal_critique(text: str) -> bool:
     return "看清楚了" in t or ("热量估算" in t and "整体评价" in t)
 
 
+# 纠错/餐次/分量的短回执不是新的记账种类，要继续往前看上一顿
+_TRANSIENT_ACK = (
+    "更正记下",
+    "已把这餐记成",
+    "不另开一条",
+    "记下了，这餐按",
+)
+
+
 def last_logged_kind(history: list) -> str | None:
     """最近一条实质助手回复刚记下的是饮食、运动还是指标。"""
     for m in reversed(history or []):
@@ -61,6 +70,8 @@ def last_logged_kind(history: list) -> str | None:
         if direction != "out" or not content:
             continue
         if is_clarify_prompt(content):
+            continue
+        if any(mark in content for mark in _TRANSIENT_ACK):
             continue
         if is_meal_critique(content) or ("已记下" in content and re.search(r"这餐|饮食", content)):
             return "diet"
@@ -93,8 +104,9 @@ def is_fact_correction(user_text: str) -> bool:
         return False
     if t in {"好的", "谢谢", "嗯", "哦", "收到", "知道了", "是的", "不是"}:
         return False
-    # 餐次标签走单独的 meal 字段更新，不写成「客户更正」备注
-    if meal_slot_correction(t):
+    # 餐次标签走单独的 meal 字段更新，不写成「客户更正」备注。
+    # 分量/补剂备注贴到 amount，不能被宽泛的事实更正抢走。
+    if meal_slot_correction(t) or is_meal_annotation(t):
         return False
     # 总结营养素 / 分析这餐是追问。否定句（营养粉不是奶粉）仍是更正，
     # 不能因为句子里有「营养」就整句丢掉。

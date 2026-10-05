@@ -998,6 +998,13 @@ class KfPipeline:
                     msglog.log(open_kfid, external_userid, "out", slot_ack,
                                gate_action="meal_slot")
                     return slot_ack
+                # 分量/补剂先于事实更正：否则短句会被写成「客户更正」备注
+                portion_ack = self._attach_meal_annotation(
+                    history, user_line, profile, records)
+                if portion_ack:
+                    msglog.log(open_kfid, external_userid, "out", portion_ack,
+                               gate_action="meal_annotation")
+                    return portion_ack
                 corr_ack = self._remember_record_correction(
                     history, user_line, profile, records)
                 if corr_ack:
@@ -1005,12 +1012,6 @@ class KfPipeline:
                                gate_action="fact_correction")
                     logger.info("事实更正短回执 -> %s", external_userid[:8])
                     return corr_ack
-                portion_ack = self._attach_meal_annotation(
-                    history, user_line, profile, records)
-                if portion_ack:
-                    msglog.log(open_kfid, external_userid, "out", portion_ack,
-                               gate_action="meal_annotation")
-                    return portion_ack
                 # 澄清的下一句：接回刚才那餐，避免「记录/前一个」被当成空记账再问一遍
                 follow = self._resolve_clarify_followup(
                     history, user_line, profile, records, msgid)
