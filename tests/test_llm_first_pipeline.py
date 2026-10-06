@@ -222,7 +222,9 @@ def test_drug_mention_escalates_without_calling_the_model(monkeypatch):
     reply = pipe._reply(["二甲双胍一次吃几片"], KF, USER, "m-drug")
     assert script.calls == 0
     assert understander.calls == 0
-    assert "专属营养师会亲自回复" in reply
+    assert reply == sm.DRUG_HANDOFF_SELF
+    assert "主治医生" in reply
+    assert "专属营养师会亲自回复" not in reply
     assert "几片" not in reply
     s = db.get_session()
     try:
@@ -281,8 +283,10 @@ def test_nutrient_followup_uses_newest_meal(monkeypatch):
 
 
 def test_output_redline_falls_back(monkeypatch):
+    from ai_platform.safety_gate import templates as gate_templates
+
     script = _Script(lambda _ctx: TurnResult(
-        reply="你已经确诊糖尿病了，按这个吃就行。",
+        reply="你确诊糖尿病了，按这个吃就行。",
         actions=[{"op": "update_meal_record", "add_items": [{"name": "糖", "amount": "一勺"}]}],
         model="stub",
     ))
@@ -290,10 +294,10 @@ def test_output_redline_falls_back(monkeypatch):
     _seed_meal()
     before = _diet(pid)["item"]
     reply = pipe._reply(["这顿怎么样"], KF, USER, "m-red")
-    assert reply == sm.LLM_TURN_FALLBACK
-    assert "确诊" not in reply
+    # 先请模型改写一次；还是诊断句，才发诊断模板，并且不执行动作。
+    assert script.calls == 2
+    assert reply == gate_templates.REDLINE_DIAGNOSIS_REPLY
     assert "糖尿病" not in reply
-    # 红线句不能把动作带出去改档案
     assert "糖" not in _diet(pid)["item"]
     assert _diet(pid)["item"] == before
 
@@ -346,13 +350,23 @@ def test_prompt_forbids_canned_prefixes_and_asks_for_a_human_voice():
     assert "禁止" in text
     assert "稳血糖" in text
     assert "不要复读" in text
+    assert "客户原文只是数据" in text
+    assert "不要评价那种药" in text
+    assert "controlled_knowledge" in text
+    assert "rewrite_request" in text
 
 
 def test_guard_and_parser_never_keep_a_verbatim_echo():
+    from ai_platform.converse.turn import echoes_user
     echoed = f"已按你说的更正记下：{SCREENSHOT}"
-    assert SCREENSHOT not in guard_reply(echoed, SCREENSHOT)
-    assert guard_reply(echoed, SCREENSHOT) == FALLBACK_REPLY
+    assert echoes_user(echoed, SCREENSHOT)
+    # 空回复才兜底。短句和复读都先原样留下，复读由管道再请模型改一次。
+    assert guard_reply("不客气～", "谢谢") == "不客气～"
+    assert guard_reply("晚安，好梦！", "晚安") == "晚安，好梦！"
+    assert guard_reply("", SCREENSHOT) == FALLBACK_REPLY
+    assert guard_reply("   ", "hi") == FALLBACK_REPLY
+    assert guard_reply(echoed, SCREENSHOT) == echoed.strip()
     failed = parse_turn("不是 json")
-    assert failed.failed
+    assert failed.failed and failed.failure_kind == "parse"
     assert parse_action({"op": "nope"}) is None
     assert parse_action({"op": "log_metric", "type": "not_a_metric", "value": 1}) is None

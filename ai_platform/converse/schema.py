@@ -8,10 +8,11 @@ from pydantic import BaseModel, Field, field_validator
 OPS = {
     "update_meal_record",
     "log_metric",
-    "correct_profile",
     "revoke_record",
     "log_exercise",
     "correct_metric",
+    "log_meal",
+    "log_adherence",
     "none",
 }
 
@@ -61,8 +62,9 @@ class ConversationAction(BaseModel):
     activity: Optional[str] = Field(default=None, max_length=20)
     distance_text: Optional[str] = Field(default=None, max_length=20)
     duration_text: Optional[str] = Field(default=None, max_length=20)
-    age: Optional[int] = None
-    gender: Optional[str] = Field(default=None, max_length=8)
+    meal_id: Optional[int] = None
+    taken: Optional[bool] = None
+    correction: Optional[bool] = None
 
     @field_validator("op")
     @classmethod
@@ -99,8 +101,18 @@ class ConversationAction(BaseModel):
             raise ValueError("bad context")
         return v
 
+    @field_validator("meal_id", mode="before")
+    @classmethod
+    def _meal_id(cls, v):
+        if v is None or v == "" or v == "null":
+            return None
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            raise ValueError("bad meal_id")
+
     @field_validator("drink", "amount_text", "note", "activity", "distance_text",
-                     "duration_text", "gender", "unit")
+                     "duration_text", "unit")
     @classmethod
     def _strip_opt(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
@@ -118,20 +130,31 @@ class ConversationAction(BaseModel):
                 out.append(text)
         return out[:8]
 
-    @field_validator("age")
-    @classmethod
-    def _age(cls, v: Optional[int]) -> Optional[int]:
-        if v is None:
-            return None
-        if not 1 <= int(v) <= 120:
-            raise ValueError("bad age")
-        return int(v)
+def _loads_list(text: str):
+    import json
+    s = (text or "").strip()
+    if not s:
+        return []
+    if "[" in s and not s.startswith("["):
+        s = s[s.find("["):]
+    s = s.replace("'", '"')
+    try:
+        val = json.loads(s)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(val, dict):
+        return [val]
+    return val if isinstance(val, list) else []
 
 
 def parse_action(raw) -> Optional[ConversationAction]:
     """单条动作不合法就当没说，不抛给调用方。"""
     if not isinstance(raw, dict):
         return None
+    raw = dict(raw)
+    for key in ("add_items", "rename", "remove_items"):
+        if isinstance(raw.get(key), str):
+            raw[key] = _loads_list(raw[key])
     try:
         return ConversationAction.model_validate(raw)
     except (ValueError, TypeError):

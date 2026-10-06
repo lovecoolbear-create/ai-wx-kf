@@ -57,6 +57,8 @@ FLAG_TITLE = {
     "REDLINE_DIAGNOSIS": "客户在求诊断，需人工把关",
     "REDLINE_PROMISE": "回复可能涉及疗效承诺，需人工把关",
     "DRUG_CONFLICT_TRANSFER": "用药与补充剂可能冲突，需人工判断",
+    "DRUG_ESCALATE": "客户在问用药，需人工把关",
+    "BULK_DELETE_BLOCKED": "客户要求删除全部记录，需人工确认",
     "PROFILE_INCOMPLETE": "客户档案还不完整，建议先补基本信息",
     "MISSING_CHECKIN": "今日尚未打卡",
     "PLAN_MISS": "方案今日未确认服用",
@@ -147,7 +149,7 @@ def beijing_today() -> str:
 
 def _is_critical(flag: str) -> bool:
     return (flag.startswith("CRITICAL_") or flag.startswith("REDLINE_")
-            or flag == "DRUG_CONFLICT_TRANSFER")
+            or flag in ("DRUG_CONFLICT_TRANSFER", "DRUG_ESCALATE"))
 
 
 def _vital_recent(shadow: dict, days: int = VITAL_GAP_DAYS) -> bool:

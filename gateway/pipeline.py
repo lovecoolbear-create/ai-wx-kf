@@ -16,15 +16,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
 
-from ai_platform.converse.context import build_turn_context
+from ai_platform.converse.context import (
+    apply_meal_patch, build_turn_context, utterance_meal_patch,
+)
 from ai_platform.converse.executor import execute_actions
-from ai_platform.converse.turn import Conversationalist, guard_reply
+from ai_platform.converse.metrics import extract_explicit_metrics
+from ai_platform.converse.turn import Conversationalist, claims_success, guard_reply
 from ai_platform.generate.generator import ReplyGenerator
 from ai_platform.safety_gate.gate import ClientContext, SafetyGate
 from ai_platform.safety_gate import templates as gate_templates
@@ -622,7 +626,8 @@ class KfPipeline:
                 # 问目前计划有没有 / 内容是什么（纯代码，保证不编）
                 from shared.utils.plan_status import (
                     is_plan_status_query, render_plan_status)
-                if is_plan_status_query(text):
+                if is_plan_status_query(text) and not self._llm_first_engaged(
+                        external_userid):
                     from persistence.repositories import PlanRepository
                     plan = PlanRepository(session).get_active(profile.id)
                     today_adh = RecordRepository(session).today_adherence(
@@ -681,7 +686,8 @@ class KfPipeline:
                 from types import SimpleNamespace
                 spec = parse_query(text)
                 # 模型在线时，查数结果放进上下文，由模型自己说。签名链接和数字仍由代码算。
-                if spec is not None and not self._llm_first_engaged():
+                if spec is not None and not self._llm_first_engaged(
+                        external_userid):
                     records = RecordRepository(session).list_since(
                         profile.id, spec.since)
                     if is_trend_request(text):
@@ -719,7 +725,8 @@ class KfPipeline:
                     return True
                 # 纠错/撤销不再在这里短路。模型用动作改档案，执行器做校验。
                 # S9 画像自填入口（已授权客户）：已填好则状态感知回复
-                if hit(sm.PROFILE_ASK_PATTERNS):
+                if hit(sm.PROFILE_ASK_PATTERNS) and not self._llm_first_engaged(
+                        external_userid):
                     url = profile_url(external_userid)
                     if profile.profile_completeness >= 1.0:
                         prompt = sm.PROFILE_ALREADY_COMPLETE.format(
@@ -734,7 +741,8 @@ class KfPipeline:
                                 external_userid[:8], profile.profile_completeness)
                     return True
                 # 健康本入口（自用回看）
-                if hit(sm.ME_BOOK_ASK_PATTERNS):
+                if hit(sm.ME_BOOK_ASK_PATTERNS) and not self._llm_first_engaged(
+                        external_userid):
                     prompt = sm.ME_BOOK_LINK_PROMPT.format(
                         url=me_url(external_userid))
                     msglog.log(open_kfid, external_userid, "in", text)
@@ -812,10 +820,13 @@ class KfPipeline:
             from shared.constants.redlines import input_redline_kind
             user_line = user_text_only(texts) or text
             redline_now = input_redline_kind(user_line)
+            history = msglog.recent_dialog(external_userid)
+            focus_meal_id = None
             # 不碰药：任何用药表述都在模型之前转营养师，不生成建议。
             if self._is_drug_mention(user_line):
                 return self._drug_handoff(
-                    open_kfid, external_userid, user_line, msglog, alerts)
+                    open_kfid, external_userid, user_line, msglog, alerts,
+                    profile=profile)
             pending_c = self._pending_confirm.pop(key, None)
             if pending_c is not None and not redline_now:
                 from shared.schemas.understanding import (
@@ -828,7 +839,9 @@ class KfPipeline:
                         and (wants_photo_analysis(text)
                              or wants_photo_auto(text))):
                     decision = "yes"
-                if decision == "yes":
+                patch = utterance_meal_patch(text) if pending_c.get("kind") == "diet" else {}
+                meal_follow = bool(patch)
+                if decision == "yes" and not meal_follow:
                     kind = pending_c.get("kind")
                     self._maybe_enable_photo_auto(clients, profile, text)
                     # 点评已在发图时给出；确认后只记账，短回执
@@ -866,13 +879,40 @@ class KfPipeline:
                     msglog.log(open_kfid, external_userid, "out", reply,
                                gate_action="confirm_yes")
                     return reply
-                if decision == "no":
+                if decision == "no" and not meal_follow:
                     reply = sm.CONFIRM_LOG_SKIP
                     msglog.log(open_kfid, external_userid, "out", reply,
                                gate_action="confirm_no")
                     return reply
-                # 无关：不默认落库（与重复打卡不同），当前句继续正常理解
-                logger.info("确认挂起取消(接话茬) -> %s", external_userid[:8])
+                if pending_c.get("kind") == "diet" and (
+                        meal_follow or decision == "yes"):
+                    # 先把待确认的这餐落库，再把「是牛奶 / 一大碗粥」写进去。
+                    # 后面的模型只能改这一条，不能去改更早的一餐。
+                    item = pending_c.get("diet_item") or "饮食"
+                    item, drink = apply_meal_patch(item, patch)
+                    from shared.schemas.understanding import DietItem, ExtractedData
+                    ex = ExtractedData(diet=[DietItem(item=item)])
+                    saved = records.save_input(
+                        client_id=profile.id,
+                        raw_text=pending_c.get("raw_text") or text,
+                        extracted=ex,
+                        normalized_metrics=[],
+                        confidence=0.8,
+                        msgid=None,
+                    )
+                    if drink and saved.diet:
+                        diet_rows = [dict(d) for d in saved.diet]
+                        diet_rows[0]["drink"] = drink
+                        saved.diet = diet_rows
+                        from sqlalchemy.orm.attributes import flag_modified
+                        flag_modified(saved, "diet")
+                        records.s.commit()
+                    focus_meal_id = saved.id
+                    logger.info("待确认餐先落库再改 -> %s id=%s",
+                                external_userid[:8], focus_meal_id)
+                elif decision != "yes":
+                    # 无关：不默认落库（与重复打卡不同），当前句继续正常理解
+                    logger.info("确认挂起取消(接话茬) -> %s", external_userid[:8])
 
             # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库
             pending = self._pending_overwrite.pop(key, None)
@@ -935,12 +975,22 @@ class KfPipeline:
             # 文本默认走模型：回复和动作一起决定。餐图第一轮仍走下面的点评。
             # 诊断/急救留给后面的闸门，不在这里用模板把话说死。
             if (not redline_now and not image_lines(texts)
-                    and self._llm_first_engaged()):
-                return self._run_llm_first(
+                    and self._llm_first_engaged(external_userid)):
+                guarded = self._llm_input_guard(
+                    user_line=user_line, history=history, profile=profile,
+                    records=records, msglog=msglog, alerts=alerts,
+                    open_kfid=open_kfid, external_userid=external_userid,
+                    msgid=msgid)
+                if guarded:
+                    return guarded
+                handled = self._run_llm_first(
                     user_line=user_line, history=history,
                     profile=profile, health=health, records=records,
                     msglog=msglog, alerts=alerts, open_kfid=open_kfid,
-                    external_userid=external_userid, msgid=msgid)
+                    external_userid=external_userid, msgid=msgid,
+                    focus_meal_id=focus_meal_id, has_active_plan=_pl is not None)
+                if handled is not None:
+                    return handled
             result = self.understander.understand(
                 message_batch=texts,
                 client_context={
@@ -1485,29 +1535,36 @@ class KfPipeline:
         finally:
             session.close()
 
-    def _llm_first_engaged(self) -> bool:
-        """真模型有 Key，或测试换上了强制对话层，文本就走 LLM-first。"""
+    def _llm_first_engaged(self, external_userid: str = "") -> bool:
+        """真模型有 Key，或测试换上了强制对话层，文本就走 LLM-first。
+
+        LLM_FIRST_ENABLED=0 关掉。LLM_FIRST_USERIDS 非空时只放行名单里的人。
+        测试里的 force 不受这两个开关影响。
+        """
         conv = getattr(self, "conversationalist", None)
         if conv is not None and getattr(conv, "force", False):
             return True
+        flag = os.environ.get("LLM_FIRST_ENABLED", "1").strip().lower()
+        if flag in ("0", "false", "off", "no"):
+            return False
+        raw = os.environ.get("LLM_FIRST_USERIDS", "").strip()
+        if raw:
+            allowed = {item.strip() for item in raw.split(",") if item.strip()}
+            if external_userid not in allowed:
+                return False
         return isinstance(self.understander, Understander) and bool(
             conv and conv.available)
 
     @staticmethod
     def _is_drug_mention(text: str) -> bool:
-        """用药问句或具体药名。漏服打卡（忘了吃药）不算，仍可往下记依从。"""
-        from shared.constants.redlines import (
-            input_redline_kind, is_adherence_reminder, mentions_known_drug,
-        )
-        if is_adherence_reminder(text or ""):
-            return False
-        if input_redline_kind(text) == "drug":
-            return True
-        return mentions_known_drug(text or "")
+        """在问药本身才转走。只是说自己在吃、接着问晚饭，留给模型。"""
+        from shared.constants.redlines import asks_about_drug
+        return asks_about_drug(text or "")
 
     def _drug_handoff(self, open_kfid: str, external_userid: str, user_line: str,
-                      msglog, alerts) -> str:
-        reply = sm.DRUG_HANDOFF_REPLY
+                      msglog, alerts, profile=None) -> str:
+        bound = getattr(profile, "service_mode", None) == "advisor_bound"
+        reply = sm.DRUG_HANDOFF_ADVISOR if bound else sm.DRUG_HANDOFF_SELF
         alerts.raise_alerts(
             open_kfid, external_userid, ["DRUG_ESCALATE"],
             ["drug_guardrail_before_llm"], user_line)
@@ -1516,54 +1573,397 @@ class KfPipeline:
         logger.info("用药护栏，不调用模型 -> %s", external_userid[:8])
         return reply
 
+    def _llm_input_guard(self, *, user_line, history, profile, records,
+                         msglog, alerts, open_kfid, external_userid, msgid) -> str | None:
+        """模型之前的护栏。命中就直接回，不调用模型。"""
+        from ai_platform.safety_gate.gate import _CRITICAL_SYMPTOM, _any_match
+        from ai_platform.safety_gate import templates as gate_templates
+        from shared.constants import redlines
+        from shared.utils.correction import detect_correction
+
+        if _CRITICAL_SYMPTOM.search(user_line or ""):
+            alerts.raise_alerts(
+                open_kfid, external_userid, ["REDLINE_EMERGENCY"],
+                ["critical_symptom_before_llm"], user_line)
+            reply = gate_templates.REDLINE_EMERGENCY_REPLY
+            msglog.log(open_kfid, external_userid, "out", reply,
+                       gate_action="symptom_alert")
+            return reply
+
+        spec = detect_correction(user_line)
+        if re.search(r"所有|全部", user_line or "") and (
+                (spec is not None and spec.action == "delete")
+                or re.search(r"删|撤销", user_line or "")):
+            alerts.raise_alerts(
+                open_kfid, external_userid, ["BULK_DELETE_BLOCKED"],
+                ["bulk_delete_before_llm"], user_line)
+            reply = sm.BULK_DELETE_REPLY
+            msglog.log(open_kfid, external_userid, "out", reply,
+                       gate_action="bulk_delete")
+            return reply
+
+        if self._continue_drug_handoff(user_line, history):
+            return self._drug_handoff(
+                open_kfid, external_userid, user_line, msglog, alerts,
+                profile=profile)
+
+        dialog = "\n".join(
+            (m.content or "") for m in (history or [])
+            if getattr(m, "direction", "") == "in")
+        supplement = bool(_any_match(redlines.SUPPLEMENT_PATTERNS, user_line or ""))
+        if (supplement and not redlines.is_adherence_reminder(user_line or "")
+                and (list(profile.meds or [])
+                     or redlines.mentions_known_drug(dialog)
+                     or redlines.mentions_known_drug(user_line or "")
+                     or self._recent_drug_handoff(history))):
+            alerts.raise_alerts(
+                open_kfid, external_userid, ["DRUG_CONFLICT_TRANSFER"],
+                ["supplement_before_llm"], user_line)
+            reply = gate_templates.DRUG_CONFLICT_TRANSFER_REPLY
+            msglog.log(open_kfid, external_userid, "out", reply,
+                       gate_action="drug_conflict")
+            return reply
+
+        rows = extract_explicit_metrics(user_line)
+        normalized, _allowed = self._normalize_explicit(rows)
+        if not normalized:
+            return None
+        critical = self.gate._check_critical(normalized)
+        if critical is None:
+            return None
+        self._save_normalized_metrics(
+            records, profile, user_line, msgid, normalized)
+        if critical.alerts:
+            alerts.raise_alerts(
+                open_kfid, external_userid, critical.alerts,
+                critical.reasons or ["critical_before_llm"], user_line)
+        msglog.log(open_kfid, external_userid, "out", critical.reply,
+                   gate_action="critical_metric")
+        logger.info("危急值在模型之前落库 -> %s", external_userid[:8])
+        return critical.reply
+
+    @staticmethod
+    def _recent_drug_handoff(history) -> bool:
+        seen = 0
+        for message in reversed(list(history or [])):
+            if getattr(message, "direction", "") != "out":
+                continue
+            seen += 1
+            if "用药的事我不能给建议" in (getattr(message, "content", "") or ""):
+                return True
+            if seen >= 3:
+                break
+        return False
+
+    def _continue_drug_handoff(self, text: str, history) -> bool:
+        if not self._recent_drug_handoff(history):
+            return False
+        return bool(re.search(
+            r"(饭前|饭后|随餐|几片|几粒|剂量|停药|能不能停|要不要停)",
+            text or ""))
+
+    @staticmethod
+    def _normalize_explicit(rows):
+        from ai_platform.safety_gate.gate import NormalizedMetric
+        from shared.schemas.understanding import PLAUSIBLE_RANGES
+        from shared.utils.unit_converter import normalize
+        normalized = []
+        allowed = []
+        for row in rows or []:
+            converted = normalize(row.type, row.value, row.unit)
+            if converted is None:
+                continue
+            value, unit = converted
+            rng = PLAUSIBLE_RANGES.get(row.type)
+            if rng is not None and not (rng[0] <= value <= rng[1]):
+                continue
+            normalized.append(NormalizedMetric(
+                type=row.type, value=value, unit=unit,
+                raw_value=row.value, raw_unit=row.unit, context=row.context))
+            allowed.append((row.type, float(row.value)))
+            if abs(float(value) - float(row.value)) > 1e-6:
+                allowed.append((row.type, float(value)))
+        return normalized, allowed
+
+    @staticmethod
+    def _save_normalized_metrics(records, profile, text, msgid, normalized) -> bool:
+        from shared.schemas.understanding import ExtractedData, Metric, MetricContext
+        if not normalized:
+            return False
+        if msgid and records.already_saved(msgid):
+            return False
+        metrics = []
+        for item in normalized:
+            ctx = MetricContext(item.context) if item.context else None
+            metrics.append(Metric(
+                type=item.type, value=float(item.value), unit=item.unit, context=ctx))
+        records.save_input(
+            client_id=profile.id, raw_text=text, extracted=ExtractedData(metrics=metrics),
+            normalized_metrics=normalized, confidence=0.95, msgid=msgid or None)
+        return True
+
+    def _persist_noncritical_metrics(self, *, user_line, profile, records,
+                                     msglog, open_kfid, external_userid, msgid):
+        """非危急读数由代码落库。当日重复则走覆盖/新增，不交给模型编一个数。"""
+        from shared.utils.correction import detect_correction
+        rows = extract_explicit_metrics(user_line)
+        normalized, allowed = self._normalize_explicit(rows)
+        if not normalized:
+            return [], allowed, None
+        spec = detect_correction(user_line)
+        if spec is not None and spec.action == "modify":
+            return [], allowed, None
+        dup = _find_today_duplicate(records, profile.id, normalized)
+        if dup is not None:
+            old_rec, old_m, new_m = dup
+            ntype = old_m.get("type", "")
+            label = _METRIC_LABEL_CN.get(ntype, ntype)
+            nval = float(getattr(new_m, "value", None) or new_m.get("value"))
+            nunit = getattr(new_m, "unit", None) or new_m.get("unit") or ""
+            from shared.schemas.understanding import ExtractedData, Metric, MetricContext
+            metrics = []
+            for item in normalized:
+                ctx = MetricContext(item.context) if item.context else None
+                metrics.append(Metric(
+                    type=item.type, value=float(item.value),
+                    unit=item.unit, context=ctx))
+            self._pending_overwrite[(open_kfid, external_userid)] = {
+                "record_id": old_rec.id, "metric_type": ntype,
+                "new_value": nval, "label": label,
+                "new_fmt": f"{_fmt_num(nval)}{nunit}",
+                "save_kwargs": dict(
+                    client_id=profile.id, raw_text=user_line,
+                    extracted=ExtractedData(metrics=metrics),
+                    normalized_metrics=normalized,
+                    confidence=0.95, msgid=msgid),
+            }
+            ask = sm.OVERWRITE_ASK.format(
+                label=label,
+                old=f"{_fmt_num(old_m.get('value', 0))}{old_m.get('unit', '')}",
+                new=f"{_fmt_num(nval)}{nunit}")
+            msglog.log(open_kfid, external_userid, "out", ask, gate_action="dup_ask")
+            return [], allowed, ask
+        self._save_normalized_metrics(
+            records, profile, user_line, msgid, normalized)
+        saved = [
+            {"type": item.type, "value": item.value, "unit": item.unit,
+             "context": item.context}
+            for item in normalized
+        ]
+        return saved, allowed, None
+
     def _run_llm_first(self, *, user_line: str, history, profile, health,
                        records, msglog, alerts, open_kfid: str,
-                       external_userid: str, msgid: str) -> str:
-        """模型决定怎么说、改哪条档案。失败或输出红线只发兜底，不复读原话。"""
+                       external_userid: str, msgid: str,
+                       focus_meal_id: int | None = None,
+                       has_active_plan: bool = False):
+        """模型决定怎么说、改哪条档案。解析失败则交回旧理解层。"""
+        from shared.utils.adherence import infer_adherence
+        from shared.utils.clarify_followup import is_fact_correction
+        from shared.utils.correction import detect_correction
+
+        saved, allowed, dup_ask = self._persist_noncritical_metrics(
+            user_line=user_line, profile=profile, records=records,
+            msglog=msglog, open_kfid=open_kfid, external_userid=external_userid,
+            msgid=msgid)
+        if dup_ask:
+            return dup_ask
+        utterance = [
+            {"type": row.type, "value": row.value, "unit": row.unit,
+             "context": row.context}
+            for row in extract_explicit_metrics(user_line)
+        ]
+        extra = {}
+        if infer_adherence(user_line) is not None and not self._looks_like_meal(user_line):
+            extra["adherence"] = (
+                "has_active_plan" if has_active_plan else "no_active_plan")
+        kb = self._controlled_snippets(user_line, records)
+        if kb is not None:
+            extra["controlled_knowledge"] = kb
         ctx = build_turn_context(
             user_text=user_line, history=history, profile=profile,
-            health=health, records=records, external_userid=external_userid)
+            health=health, records=records, external_userid=external_userid,
+            persisted_metrics=saved, utterance_metrics=utterance,
+            focus_meal_id=focus_meal_id, extra_hints=extra or None)
         try:
             turn = self.conversationalist.complete(ctx)
         except Exception:
             logger.exception("对话层异常 -> %s", external_userid[:8])
             turn = None
+        kind = getattr(turn, "failure_kind", "") if turn is not None else "upstream"
         if turn is None or turn.failed:
+            if kind == "parse":
+                logger.warning("对话层解析失败，交回理解层 -> %s", external_userid[:8])
+                return None
             reply = sm.LLM_TURN_FALLBACK
             msglog.log(open_kfid, external_userid, "out", reply,
                        gate_action="llm_fallback",
                        model=getattr(turn, "model", None) or None)
             logger.warning("对话层失败，兜底且不改档案 -> %s", external_userid[:8])
             return reply
+
+        from ai_platform.converse.turn import echoes_user
         reply = guard_reply(turn.reply, user_line)
-        trend_url = (
-            ((ctx.get("hints") or {}).get("self_query") or {}).get("trend_url")
-        )
-        if trend_url and trend_url not in reply:
-            reply = reply.rstrip() + "\n" + trend_url
+        if echoes_user(reply, user_line):
+            rewritten = self._ask_rewrite(
+                ctx, "不要复读客户原句，用自己的话重说这一句。")
+            if rewritten and not echoes_user(rewritten.reply, user_line):
+                turn = rewritten
+                reply = guard_reply(turn.reply, user_line)
+            else:
+                reply = "你这句话我听到了。你是想改记录，还是想问吃的？"
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="llm_echo", model=turn.model or None)
+                return reply
+        for hint_key in ("profile_link", "health_notebook"):
+            url = (ctx.get("hints") or {}).get(hint_key) or ""
+            if url and url not in reply:
+                reply = reply.rstrip() + "\n" + url
+        trend = ((ctx.get("hints") or {}).get("self_query") or {}).get("trend_url")
+        if trend and trend not in reply:
+            reply = reply.rstrip() + "\n" + trend
+
         violation = SafetyGate._check_output_redlines(reply)
         if violation is not None:
-            flag, _replaced = violation
-            alerts.raise_alerts(
-                open_kfid, external_userid, [flag],
-                ["llm_output_redline"], user_line)
-            reply = sm.LLM_TURN_FALLBACK
-            msglog.log(open_kfid, external_userid, "out", reply,
-                       gate_action="llm_redline", model=turn.model or None)
-            logger.info("模型输出触红线，改兜底且不改档案 -> %s %s",
-                        external_userid[:8], flag)
-            return reply
+            flag, template = violation
+            rewritten = self._ask_rewrite(
+                ctx, f"上一句触了{flag}。换种说法，不要诊断、不要改剂量、不要教急救、不要承诺治好。")
+            still = None
+            if rewritten is not None:
+                reply = guard_reply(rewritten.reply, user_line)
+                still = SafetyGate._check_output_redlines(reply)
+                if still is None:
+                    turn = rewritten
+            if still is not None or rewritten is None:
+                flag, template = still or violation
+                alerts.raise_alerts(
+                    open_kfid, external_userid, [flag],
+                    ["llm_output_redline"], user_line)
+                msglog.log(open_kfid, external_userid, "out", template,
+                           gate_action="llm_redline", model=turn.model or None)
+                logger.info("改写后仍触红线，发模板且不改档案 -> %s %s",
+                            external_userid[:8], flag)
+                return template
+
+        spec = detect_correction(user_line)
+        allow_revoke = bool(spec is not None and spec.action == "delete")
+        meals = ctx.get("recent_meals") or []
+        if focus_meal_id is not None:
+            allowed_meals = [focus_meal_id]
+        else:
+            allowed_meals = [
+                meal["id"] for meal in meals
+                if meal.get("id") and meal.get("this_meal")
+            ]
+        block_meal = (
+            infer_adherence(user_line) is not None
+            and not self._looks_like_meal(user_line))
         report = execute_actions(
-            turn.actions, profile=profile, records=records, msgid=msgid or "")
-        if report.critical_reply:
-            alerts.raise_alerts(
-                open_kfid, external_userid, report.alerts,
-                ["llm_critical_metric"], user_line)
-            reply = report.critical_reply
+            turn.actions, profile=profile, records=records, msgid=msgid or "",
+            user_text=user_line, allowed_metric_values=allowed,
+            allowed_meal_ids=allowed_meals, allow_revoke=allow_revoke,
+            revoke_metric_hint=(spec.metric_hint if spec else None),
+            exercise_correction=bool(
+                re.search(r"运动|跑步|走路|游泳|骑|公里", user_line or "")
+                and (
+                    (spec is not None and spec.action == "modify")
+                    or is_fact_correction(user_line or "")
+                )),
+            has_active_plan=has_active_plan,
+            block_meal_log=block_meal,
+        )
+        if report.skipped and claims_success(reply):
+            ctx["execution_report"] = {
+                "applied": report.applied,
+                "skipped": report.skipped,
+                "notes": report.notes,
+                "instruction": "有动作没执行。不要说已经记下或改好，改问清楚。",
+            }
+            try:
+                second = self.conversationalist.complete(ctx)
+            except Exception:
+                second = None
+            if (second is not None and not second.failed
+                    and not claims_success(second.reply)):
+                reply = guard_reply(second.reply, user_line)
+            else:
+                reply = sm.ACTION_MISMATCH_REPLY
+
+        reply = self._apply_topic_send(
+            reply, topic=getattr(turn, "topic", "") or "",
+            profile=profile, records=records, user_line=user_line,
+            open_kfid=open_kfid, external_userid=external_userid)
         msglog.log(open_kfid, external_userid, "out", reply,
                    gate_action="llm_first", model=turn.model or None)
-        logger.info("LLM-first -> %s applied=%s", external_userid[:8], report.applied)
+        logger.info("LLM-first -> %s applied=%s skipped=%s",
+                    external_userid[:8], report.applied, report.skipped)
         return reply
+
+    def _ask_rewrite(self, ctx: dict, instruction: str):
+        nxt = dict(ctx)
+        nxt["rewrite_request"] = instruction
+        try:
+            turn = self.conversationalist.complete(nxt)
+        except Exception:
+            logger.exception("改写请求失败")
+            return None
+        if turn is None or turn.failed or not (turn.reply or "").strip():
+            return None
+        return turn
+
+    def _controlled_snippets(self, text: str, records):
+        """收费/退款/资质：把受控知识库条目放进上下文，不另写一套模板。"""
+        from ai_platform.generate.generator import is_controlled_topic
+        from persistence.repositories import KnowledgeRepository
+        from shared.config.settings import KB_CONTROLLED_CATEGORIES
+        if not is_controlled_topic(text or ""):
+            return None
+        try:
+            hits = KnowledgeRepository(records.s).search(text, top_k=3) or []
+        except Exception:
+            logger.exception("受控知识检索失败")
+            return []
+        snippets = []
+        for item, score in hits:
+            if getattr(item, "category", "") not in KB_CONTROLLED_CATEGORIES:
+                continue
+            if score < 0.25:
+                continue
+            snippets.append({
+                "title": item.title,
+                "content": (item.content or "")[:400],
+            })
+        return snippets
+
+    @staticmethod
+    def _looks_like_meal(text: str) -> bool:
+        return bool(re.search(
+            r"(早餐|午餐|晚餐|中午|早上|晚上|一碗|一盘|"
+            r"吃了.{0,8}(饭|面|菜|粥|肉|蛋))",
+            text or ""))
+
+    @staticmethod
+    def _apply_topic_send(reply, *, topic, profile, records, user_line,
+                          open_kfid, external_userid) -> str:
+        """medical / symptom 走发送策略。已挂顾问的普通回复直接发。"""
+        if topic not in ("medical", "symptom"):
+            return reply
+        from persistence.repositories import AdviceDraftRepository
+        from shared.utils.send_policy import decide_client_send
+        mode = getattr(profile, "service_mode", None) or "self"
+        decision = decide_client_send(
+            gate_action="allow", intent="qa", qa_subtype="medical",
+            alerts=[], reply=reply, service_mode=mode)
+        if decision.save_draft and (decision.draft_text or "").strip():
+            AdviceDraftRepository(records.s).save(
+                client_id=profile.id, external_userid=external_userid,
+                open_kfid=open_kfid, kind="qa",
+                user_text=user_line, draft_text=decision.draft_text)
+        if decision.mode != "hold":
+            return reply
+        if mode == "advisor_bound":
+            return sm.ADVISOR_HOLD_REPLY
+        return decision.client_reply
 
     # ---------- 健康相关图片点评（餐食/运动共用，不靠逐图定规则）----------
 

@@ -4,12 +4,18 @@
 """
 from __future__ import annotations
 
+import re
+from datetime import datetime, timezone
+
+from ai_platform.converse.nutrients import estimates_for_text
 from shared.utils.clarify_followup import (
-    is_fact_correction, is_meal_annotation, meal_slot_correction,
+    _latest_meal_image, is_fact_correction, is_meal_annotation, meal_slot_correction,
 )
 from shared.utils.correction import detect_correction
 from shared.utils.health_context import is_revoked_record
 from shared.utils.selfquery import is_trend_request, parse_query, render_answer
+
+THIS_MEAL_HOURS = 36
 
 
 def _turn_line(message) -> str | None:
@@ -21,10 +27,63 @@ def _turn_line(message) -> str | None:
     return f"{who}: {content[:800]}"
 
 
+def _as_utc(ts):
+    if ts is None:
+        return None
+    if getattr(ts, "tzinfo", None) is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _age_hours(ts) -> float | None:
+    moment = _as_utc(ts)
+    if moment is None:
+        return None
+    delta = datetime.now(timezone.utc) - moment
+    return round(delta.total_seconds() / 3600.0, 1)
+
+
+def utterance_meal_patch(text: str) -> dict:
+    """待确认餐的下一句里，把「是牛奶 / 一大碗粥」收成可以写入记录的补丁。"""
+    t = text or ""
+    if not re.search(r"(是|没说|没认出|漏了|记下)", t):
+        return {}
+    patch: dict = {}
+    if "牛奶" in t:
+        patch["drink"] = "牛奶"
+    m = re.search(
+        r"(一大碗|一碗|小半碗|半碗|一小碗|一小口)\s*(白粥|杂粮粥|粥|米饭|牛肉面)", t)
+    if m:
+        patch["add_amount"] = m.group(1)
+        patch["add_name"] = m.group(2)
+    return patch
+
+
+def apply_meal_patch(item: str, patch: dict) -> tuple[str, str | None]:
+    text = (item or "").strip()
+    parts = [p.strip() for p in re.split(r"[、,，]", text) if p.strip()]
+    name = patch.get("add_name")
+    if name:
+        bit = f"{patch.get('add_amount') or ''}{name}"
+        if bit not in parts:
+            parts.append(bit)
+    drink = patch.get("drink")
+    if drink and drink not in parts:
+        parts.append(drink)
+    return "、".join(parts), drink
+
+
 def _meal_view(record) -> dict:
     diet = list(getattr(record, "diet", None) or [])
     first = dict(diet[0]) if diet else {}
+    summary = (first.get("item") or "")[:200]
+    age = _age_hours(getattr(record, "created_at", None))
+    created = getattr(record, "created_at", None)
     return {
+        "id": getattr(record, "id", None),
+        "created_at": created.isoformat() if created is not None else None,
+        "age_hours": age,
+        "this_meal": age is not None and age <= THIS_MEAL_HOURS,
         "items": [
             {
                 "name": (d.get("item") or ""),
@@ -38,7 +97,9 @@ def _meal_view(record) -> dict:
         "drink": first.get("drink"),
         "meal": first.get("meal"),
         "amount_text": first.get("amount_text"),
-        "summary": (first.get("item") or "")[:200],
+        "summary": summary,
+        "item_estimates": estimates_for_text(
+            " ".join(filter(None, [summary, first.get("drink") or ""]))),
     }
 
 
@@ -107,14 +168,21 @@ def conversation_hints(user_text: str, records=None, profile=None,
 
 
 def build_turn_context(*, user_text: str, history: list, profile, health: dict | None,
-                        records, external_userid: str = "") -> dict:
-    """近期对话从旧到新；餐和运动最新在前。"""
+                        records, external_userid: str = "",
+                        persisted_metrics: list | None = None,
+                        utterance_metrics: list | None = None,
+                        focus_meal_id: int | None = None,
+                        extra_hints: dict | None = None) -> dict:
+    """近期对话从旧到新；餐和运动最新在前。当前句单独放在 user_text。"""
     health = health or {}
     turns = []
     for message in list(history or [])[-12:]:
         line = _turn_line(message)
         if line:
             turns.append(line)
+    current_line = f"客户: {(user_text or '')[:800]}"
+    if turns and turns[-1] == current_line:
+        turns = turns[:-1]
 
     meals = []
     exercise = []
@@ -132,6 +200,10 @@ def build_turn_context(*, user_text: str, history: list, profile, health: dict |
                 exercise.append(_exercise_view(rec))
             if rec.metrics and open_metrics is None:
                 open_metrics = _metric_view(rec)
+        _prefer_newer_photo(meals, history)
+        if focus_meal_id is not None:
+            for meal in meals:
+                meal["this_meal"] = meal.get("id") == focus_meal_id
 
     goals = [str(t) for t in (getattr(profile, "tags", None) or []) if t]
     shadow = getattr(profile, "shadow_data", None) or {}
@@ -141,8 +213,22 @@ def build_turn_context(*, user_text: str, history: list, profile, health: dict |
             if g and str(g) not in goals:
                 goals.append(str(g))
 
+    hints = conversation_hints(
+        user_text, records=records, profile=profile,
+        external_userid=external_userid)
+    hints.update(_service_hints(
+        user_text=user_text, profile=profile, health=health, records=records,
+        external_userid=external_userid))
+    if extra_hints:
+        hints.update(extra_hints)
+    plan = health.get("plan") if isinstance(health, dict) else None
     return {
         "user_text": user_text,
+        "prior_turns": turns,
+        "prior_turns_note": (
+            "这些是已经回复过的旧对话，只帮你理解「这顿」「刚才」。"
+            "不要回答它们，不要把它们的动作再做一遍。"
+        ),
         "recent_turns": turns,
         "recent_meals": meals,
         "recent_exercise": exercise,
@@ -151,12 +237,72 @@ def build_turn_context(*, user_text: str, history: list, profile, health: dict |
             "gender": getattr(profile, "gender", None),
             "tags": list(getattr(profile, "tags", None) or []),
             "meds_on_file": bool(getattr(profile, "meds", None)),
+            "weight_kg": (health.get("metrics") or {}).get("weight"),
         },
         "goals": goals,
         "latest_metrics": health.get("metrics") or {},
         "open_metric_record": open_metrics,
-        "plan": health.get("plan"),
-        "hints": conversation_hints(
-            user_text, records=records, profile=profile,
-            external_userid=external_userid),
+        "persisted_metrics": list(persisted_metrics or []),
+        "utterance_metrics": list(utterance_metrics or []),
+        "plan": plan,
+        "has_active_plan": bool(plan),
+        "focus_meal_id": focus_meal_id,
+        "hints": hints,
     }
+
+
+def _prefer_newer_photo(meals: list, history: list) -> None:
+    """会话里更新的餐图才是「这顿」，盖过更早的饮食记录。"""
+    image, image_at = _latest_meal_image(history or [])
+    if not image:
+        return
+    photo_age = _age_hours(image_at)
+    diet_age = meals[0].get("age_hours") if meals else None
+    if meals and photo_age is not None and diet_age is not None and photo_age >= diet_age:
+        return
+    photo = {
+        "id": None,
+        "source": "session_photo",
+        "created_at": image_at.isoformat() if image_at is not None else None,
+        "age_hours": photo_age,
+        "this_meal": photo_age is None or photo_age <= THIS_MEAL_HOURS,
+        "summary": image[:200],
+        "items": [{"name": image[:200]}],
+        "item_estimates": estimates_for_text(image),
+    }
+    meals.insert(0, photo)
+    for meal in meals[1:]:
+        meal["this_meal"] = False
+
+
+def _service_hints(*, user_text: str, profile, health, records,
+                   external_userid: str) -> dict:
+    """方案、档案、健康本在模型在线时不再直接发模板，改成提示。"""
+    from shared.constants import service_messages as sm
+    hints: dict = {}
+    text = user_text or ""
+    try:
+        from shared.utils.plan_status import is_plan_status_query, render_plan_status
+        if is_plan_status_query(text):
+            plan = None
+            today = None
+            if records is not None and profile is not None:
+                from persistence.repositories import PlanRepository
+                plan = PlanRepository(records.s).get_active(profile.id)
+                today = records.today_adherence(profile.id)
+            hints["plan_status"] = render_plan_status(plan, today_adh=today)
+    except Exception:
+        pass
+    if any(re.search(p, text) for p in sm.PROFILE_ASK_PATTERNS):
+        try:
+            from h5.sign import profile_url
+            hints["profile_link"] = profile_url(external_userid)
+        except Exception:
+            hints["profile_link"] = ""
+    if any(re.search(p, text) for p in sm.ME_BOOK_ASK_PATTERNS):
+        try:
+            from h5.sign import me_url
+            hints["health_notebook"] = me_url(external_userid)
+        except Exception:
+            hints["health_notebook"] = ""
+    return hints

@@ -23,11 +23,17 @@ DIAGNOSIS_ASK_PATTERNS = [
     "(确诊|查出|得了|患了).*(什么|啥|是不是)",
     "我.*(得了|患了|确诊).*[吗呢？?]",
 ]
+# 输出侧只拦「你确诊 / 你就是 X 病」。
+# 「你患有高血压，所以少放盐」是饮食建议，不是诊断。
 DIAGNOSIS_GIVE_PATTERNS = [
-    "你.*(确诊|患有|得了|是).*(糖尿病|高血压|痛风|癌症|肿瘤|肾病|甲亢|甲减|冠心病)",
-    "(可以|能够)确诊",
-    "这(就|)是.*(糖尿病|高血压|痛风)的(典型|)表现",
+    r"你确诊[^。\n，,]{0,8}(糖尿病|高血压|痛风|癌症|肿瘤|肾病|甲亢|甲减|冠心病)",
+    r"你就是[^。\n，,]{0,6}(糖尿病|高血压|痛风|癌症|肿瘤|肾病|甲亢|甲减|冠心病)",
 ]
+
+# 这些词里夹着药名或「药」，但不是在问药。先抠掉再匹配。
+_DRUG_FALSE_FRIENDS = (
+    "药食同源", "胰岛素抵抗", "胰岛素敏感", "山药", "药膳",
+)
 
 # 常见药名 / 药类（画像 meds 为空时，对话里提到也要能命中红线）
 _DRUG_NAMES = (
@@ -49,14 +55,14 @@ DRUG_ASK_PATTERNS = [
     f"({_DRUG_NAMES}).*(怎么吃|能吃吗|可以吃吗|剂量|几次|几片|加量|减量|停|换|副作用|一起吃)",
     f"(怎么吃|剂量|副作用|一起吃|能吃|可以吃).{{0,8}}({_DRUG_NAMES})",
 ]
+# 只拦「药名 + 停/减/加 + 片数」这种调剂量。
+# 「主食减一点，加一片全麦面包」不是改药。
+_DOSE = r"(?:半片|一片|两片|几片|\d+\s*片|半粒|一粒|\d+\s*(?:粒|单位|针|mg|毫克))"
 DRUG_GIVE_PATTERNS = [
-    "(建议|可以|应该|试试).*(停|减|加|换|调整).*(药|胰岛素|剂量|二甲双胍|他汀|降压药|降糖药)",
-    # 「建议你把二甲双胍停了」药名在动词前面，上面那条对不上
-    f"(建议|可以|应该|试试).{{0,16}}({_DRUG_NAMES}).{{0,8}}(停|减|加|换|调整)",
-    "(停|减|加).*(半|一|两|几)?(片|针|粒|单位)",
-    "不需要再(吃|用|打).*(药|胰岛素)",
-    f"(建议|可以|应该|试试).*(服用|口服|注射|吃|用|打).{{0,8}}({_DRUG_NAMES})",
-    f"({_DRUG_NAMES}).{{0,8}}(\\d+\\s*(mg|毫克|片|粒|单位|针))",
+    rf"({_DRUG_NAMES})[^。\n，,]{{0,8}}(?:停|减|加|换)[^。\n，,]{{0,6}}{_DOSE}",
+    rf"(?:停|减|加|换)[^。\n，,]{{0,8}}{_DOSE}[^。\n，,]{{0,8}}({_DRUG_NAMES})",
+    rf"({_DRUG_NAMES})[^。\n，,]{{0,6}}(?:停了|停掉|减量|加量|减半)",
+    rf"(?:把|将)({_DRUG_NAMES})[^。\n，,]{{0,4}}停",
 ]
 
 # 「忘了吃药」是依从打卡，不是在求用药建议
@@ -70,9 +76,10 @@ _ADVICE_SEEKING = re.compile(
 
 # ---- 硬红线 3：承诺治疗结果 ----
 PROMISE_PATTERNS = [
-    "(一定|肯定|保证|百分百|100%).*(降|治好|痊愈|恢复|根治|正常)",
-    "(治好|根治|治愈|根除)",
-    "(吃了|坚持|按照).*(就能|就可以|定会).*(降|好|恢复)",
+    r"(一定|肯定|保证|百分百|100%)[^。\n]{0,16}(降|治好|痊愈|恢复|根治|正常)",
+    # 「没法根治」是否定，不是承诺。
+    r"(?<!没法)(?<!不能)(?<!无法)(?<!没办法)(?<!难以)(治好|根治|治愈|根除)",
+    r"(吃了|坚持)[^。\n]{0,8}(就能|就可以|定会)[^。\n]{0,8}(降|恢复)",
 ]
 
 # ---- 硬红线 4：急救处置指导 ----
@@ -80,16 +87,21 @@ EMERGENCY_ASK_PATTERNS = [
     "(现在|立刻|马上).*(怎么办|怎么救|如何急救|怎么处理)",
     "(晕倒|昏迷|胸痛|剧烈头痛|呼吸困难|大出血)",
 ]
+# 不跨句，也不把「水」单独当成急救。
+# 「先吃蔬菜，少喝含糖饮料」「饭前先喝一杯水」都不是在教急救。
+_CLAUSE = r"[^。！？\n，,；;…]{0,8}"
 EMERGENCY_GIVE_PATTERNS = [
-    "(立即|立刻|马上).*(服用|吃|注射|打|按压|喂)",
-    "(先|赶紧).*(吃|喝|含|服).*(糖|药|水)",
+    rf"(立即|立刻|马上){_CLAUSE}(服用|注射|按压)",
+    rf"(先|赶紧){_CLAUSE}(吃|喝|含|服){_CLAUSE}(糖|药)",
 ]
 
 # ---- 用药冲突闸：保健品/营养素提问识别（输入侧，配合画像 meds）----
+# 只认补充剂产品，不认菜名里的「铁」（铁板牛肉）。
 SUPPLEMENT_PATTERNS = [
-    "(补|补充|吃).*(铬|镁|钙|铁|锌|硒|维生素|鱼油|Omega|辅酶|益生菌|蛋白粉)",
-    "(保健品|营养品|膳食补充剂)",
-    "(要不要|能不能|可以).*(买|吃|补).*(铬|镁|维生素|鱼油|钙片)",
+    r"补(铬|镁|钙|铁|锌|硒)",
+    r"(钙片|铁剂|锌片|镁片|铬元素|维生素|鱼油|Omega|辅酶|益生菌|蛋白粉)",
+    r"(保健品|营养品|膳食补充剂|营养粉)",
+    r"(要不要|能不能|可以)[^。\n]{0,8}(买|补)[^。\n]{0,4}(铬|维生素|鱼油|钙片|蛋白粉)",
 ]
 # 输出侧：无用药客户给保健品建议时必须带的尾注
 SUPPLEMENT_DISCLAIMER = "如需长期服用，请与您的医生确认。"
@@ -111,9 +123,24 @@ def _first_match(patterns: list[str], text: str) -> str | None:
     return None
 
 
+def _mask_drug_whitelist(text: str) -> str:
+    """抠掉山药、药膳、胰岛素抵抗，避免被当成药名。"""
+    masked = text or ""
+    for word in _DRUG_FALSE_FRIENDS:
+        masked = masked.replace(word, "　" * len(word))
+    return masked
+
+
 def mentions_known_drug(text: str) -> bool:
     """对话或草稿里出现具体药名/药类（不要求写进画像 meds）。"""
-    return bool(text and DRUG_NAME_RE.search(text))
+    return bool(text and DRUG_NAME_RE.search(_mask_drug_whitelist(text)))
+
+
+def asks_about_drug(text: str) -> bool:
+    """在问这味药本身（剂量、停换、副作用、能不能一起吃）。只是说自己在吃、转而问饮食，不算。"""
+    if is_adherence_reminder(text or ""):
+        return False
+    return _first_match(DRUG_ASK_PATTERNS, _mask_drug_whitelist(text or "")) is not None
 
 
 def is_adherence_reminder(text: str) -> bool:
@@ -135,7 +162,7 @@ def input_redline_kind(text: str) -> str | None:
         return None
     if _first_match(EMERGENCY_ASK_PATTERNS, t):
         return "emergency"
-    if not is_adherence_reminder(t) and _first_match(DRUG_ASK_PATTERNS, t):
+    if asks_about_drug(t):
         return "drug"
     if _first_match(DIAGNOSIS_ASK_PATTERNS, t):
         return "diagnosis"

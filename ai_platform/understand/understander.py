@@ -348,8 +348,9 @@ class Understander:
         典型事故：客户说「体重 70 公斤」，模型因摘要里刚有「空腹血糖 6.8」
         仍抽出 blood_glucose → 触发错误的「今日已记血糖」覆盖问询。
         """
-        import re
         from shared.schemas.understanding import Intent, Metric
+
+        from ai_platform.converse.metrics import extract_explicit_metrics
 
         if result.output is None or result.parse_error:
             return result
@@ -357,56 +358,25 @@ class Understander:
         if not text.strip():
             return result
 
-        # 当前句显式指标 → (type, value, unit)；只认本句原文，不读 session。
-        # 词和数字必须挨近，且数字后面不能是「个月/年/天」这类时间单位。
-        explicit: list[tuple[str, float, str]] = []
-        weight_m = _metric_number_match(
-            text,
-            r"体重[^0-9]{0,4}(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)?",
-            r"(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)[^。\n]{0,4}体重",
-        )
-        if weight_m:
-            val = float(weight_m.group(1))
-            unit = (weight_m.group(2) or "kg").lower()
-            if unit in ("公斤", "千克"):
-                unit = "kg"
-            explicit.append(("weight", val, unit))
-
-        glu_m = _metric_number_match(
-            text,
-            r"(?:空腹|餐后)?血糖[^0-9]{0,4}(\d+(?:\.\d+)?)",
-            r"(\d+(?:\.\d+)?)\s*(?:mmol/?L|mmoll)?[^。\n]{0,4}(?:空腹|餐后)?血糖",
-        )
-        if glu_m:
-            explicit.append(("blood_glucose", float(glu_m.group(1)), "mmol/L"))
-
-        bp_m = _metric_number_match(
-            text, r"血压[^0-9]{0,4}(\d{2,3})\s*[/／]\s*(\d{2,3})")
-        if bp_m:
-            explicit.append(("blood_pressure_sys", float(bp_m.group(1)), "mmHg"))
-            explicit.append(("blood_pressure_dia", float(bp_m.group(2)), "mmHg"))
-
+        # 当前句显式指标；只认本句原文，不读 session。
+        explicit = extract_explicit_metrics(text)
         if not explicit:
             return result
 
-        allowed = {t for t, _, _ in explicit}
+        allowed = {row.type for row in explicit}
         # 当前句未提及的指标类型：若模型抽了，视为会话串味，丢掉
         keep = [
             m for m in (result.output.extracted_data.metrics or [])
             if m.type in allowed
         ]
         have = {m.type for m in keep}
-        for typ, val, unit in explicit:
-            if typ in have:
+        for row in explicit:
+            if row.type in have:
                 continue
-            ctx = None
-            if typ == "blood_glucose":
-                if "空腹" in text:
-                    ctx = "fasting"
-                elif "餐后" in text:
-                    ctx = "postprandial"
-            keep.append(Metric(type=typ, value=val, unit=unit, context=ctx))
-            have.add(typ)
+            ctx = row.context
+            keep.append(Metric(
+                type=row.type, value=row.value, unit=row.unit, context=ctx))
+            have.add(row.type)
 
         ex = result.output.extracted_data.model_copy(update={"metrics": keep})
         # 回执与指标对齐，避免仍说「已记血糖」
@@ -421,7 +391,7 @@ class Understander:
             bits.append(f"{lab} {m.value:g}{unit}")
         # 纠偏后：若原草稿已点名正确指标，保留模型温暖措辞；否则用短回执
         orig = (result.output.draft_reply or "").strip()
-        ok_labels = [labels[t] for t, _, _ in explicit if t in labels]
+        ok_labels = [labels[row.type] for row in explicit if row.type in labels]
         wrong = any(
             bad in orig and bad not in ok_labels
             for bad in ("血糖", "血压", "心率")
