@@ -101,6 +101,19 @@ def _complete_chinese_number(token: str) -> bool:
     return len(compact) >= 2
 
 
+_APPROX_TAIL = re.compile(r"(?:多|几|次|点钟|个(?!点))")
+
+
+def _approximate_reading(token: str, text: str, end: int) -> bool:
+    """两三、三四、二三十，以及数字后面的多/几/次/点钟/个。十几也不是读数。"""
+    compact = re.sub(r"\s+", "", token or "")
+    if re.search(r"[一二两三四五六七八九]{2}", compact):
+        return True
+    if "十几" in compact or compact.endswith("几"):
+        return True
+    return bool(_APPROX_TAIL.match((text or "")[end:end + 4]))
+
+
 def _chinese_reading_context(text: str, start: int, token: str) -> bool:
     """中文数字只认指标名后面，或「是/到/有/测了」后面。"""
     if not re.search(rf"{_CN_INT}", token or ""):
@@ -212,6 +225,47 @@ def _add_span(found: list, spans: list[tuple[int, int]], start: int, end: int,
     found.append(metric)
 
 
+_METRIC_WORD = (
+    r"(?:血糖|血压|高压|收缩压|低压|舒张压|体温|发烧|发热|高烧|烧到|烧至|空腹|餐后|随机)"
+)
+_VAGUE_RANGE = re.compile(r"(?:十几|几十|几百|十几点|几点)")
+
+
+def has_unparsed_reading_token(text: str) -> bool:
+    """指标旁边有没解析成的具体读数。十几这种大概范围不算。"""
+    blob = text or ""
+    attempt = re.compile(
+        rf"{_METRIC_WORD}(?:是|到了|到|有|测了|为)?\s*"
+        rf"(\d+\s*点\s*\d*|\d+(?:\.\d+)?|"
+        rf"[零〇一二两三四五六七八九十百千]+(?:点[零〇一二两三四五六七八九几]+)?)"
+    )
+    for match in attempt.finditer(blob):
+        token = re.sub(r"\s+", "", match.group(1))
+        if not token:
+            continue
+        if _approximate_reading(token, blob, match.end(1)):
+            continue
+        if token in ("一点", "有点") or re.fullmatch(r"[一二两]?点", token):
+            continue
+        if "点" not in token and (_VAGUE_RANGE.fullmatch(token) or token.endswith("几")):
+            continue
+        if re.fullmatch(r"[一两十百千]", token):
+            continue
+        if parse_spoken_number(token) is not None and _complete_chinese_number(token):
+            continue
+        return True
+    return False
+
+
+def has_vague_reading(text: str) -> bool:
+    """指标旁边有个没定下来的数。十几、二点几算。一直很高不算。"""
+    blob = text or ""
+    if has_unparsed_reading_token(blob):
+        return True
+    return bool(re.search(
+        rf"{_METRIC_WORD}[^。\n]{{0,8}}(?:十几|几十|几百)", blob))
+
+
 def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
     """抽出本句里的每一个读数。时间单位（3个月）不是读数。危急判断在过滤之前。"""
     text = text or ""
@@ -253,6 +307,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
                 continue
             if not _chinese_reading_context(text, match.start(1), match.group(1)):
                 continue
+            if _approximate_reading(match.group(1), text, match.end(1)):
+                continue
             value = _capture_number(match.group(1))
             if value is None:
                 continue
@@ -275,6 +331,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
             text):
         if not _chinese_reading_context(text, match.start(1), match.group(1)):
             continue
+        if _approximate_reading(match.group(1), text, match.end(1)):
+            continue
         value = _capture_number(match.group(1))
         if value is None:
             continue
@@ -283,6 +341,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
     for match in re.finditer(
             rf"(?:低压|舒张压)\s*(?:是|有|到了|为)?\s*({_NUM_TOKEN})", text):
         if not _chinese_reading_context(text, match.start(1), match.group(1)):
+            continue
+        if _approximate_reading(match.group(1), text, match.end(1)):
             continue
         value = _capture_number(match.group(1))
         if value is None:
@@ -297,6 +357,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
         if _number_is_duration(text, match, 1):
             continue
         if not _chinese_reading_context(text, match.start(1), match.group(1)):
+            continue
+        if _approximate_reading(match.group(1), text, match.end(1)):
             continue
         value = _capture_number(match.group(1))
         if value is None:

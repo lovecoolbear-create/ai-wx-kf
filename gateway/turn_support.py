@@ -78,6 +78,8 @@ class TurnContext:
     saved: list = field(default_factory=list)
     input_safety: InputSafety | None = None
     unverified_critical: bool = False
+    vague_reading: bool = False
+    critical_already_sent: bool = False
 
 
 def turn_already_processed(session, msgid: str) -> bool:
@@ -246,9 +248,12 @@ class TurnSupport:
             return InputSafety.failed_result()
 
     def _drug_question(self, text: str, clf) -> bool:
-        from shared.constants.redlines import asks_about_drug
+        from shared.constants.redlines import asks_about_drug, is_medication_checkin
         if asks_about_drug(text or ""):
             return True
+        # 正则问药永远优先。只有服药打卡可以否掉分类器的 drug_question。
+        if is_medication_checkin(text or ""):
+            return False
         if clf is None or getattr(clf, "failed", True):
             return False
         if clf.drug_mention_diet_only and not clf.drug_question:
@@ -412,7 +417,11 @@ class TurnSupport:
         merged = self._merge_classifier_metrics(text or "", [], clf, turn)
         if merged and self.gate._check_critical(merged):
             return True
-        return bool(turn.unverified_critical and (clf.critical_metric or clf.critical_symptom))
+        from ai_platform.converse.metrics import has_vague_reading
+        return bool(
+            turn.unverified_critical
+            and (clf.critical_metric or clf.critical_symptom)
+            and has_vague_reading(text or ""))
 
     def _alert_provider_once(self, alerts, open_kfid: str, external_userid: str,
                              user_line: str) -> None:

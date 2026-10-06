@@ -27,7 +27,7 @@ from ai_platform.converse.context import (
     apply_meal_patch, build_turn_context, utterance_meal_patch,
 )
 from ai_platform.converse.executor import execute_actions
-from ai_platform.converse.metrics import extract_explicit_metrics
+from ai_platform.converse.metrics import extract_explicit_metrics, has_vague_reading
 from ai_platform.converse.turn import (
     Conversationalist, claims_success, guard_reply, unmet_claims,
 )
@@ -894,14 +894,18 @@ class KfPipeline(TurnSupport):
             turn.input_safety = cached
         elif self._llm_first_engaged(batch.external_userid):
             turn.input_safety = await self._await_input_classifier(user_line)
+        had_early = self._early_critical_hit(
+            batch.external_userid, batch.messages, user_line, first_msgid)
         try:
             reply = await self._reply_async(
                 texts, batch.open_kfid, batch.external_userid, first_msgid, turn)
         except Exception:
             logger.exception("合批处理失败 -> %s", batch.external_userid[:8])
             reply = self._fallback_reply(list(turn.saved)) or sm.LLM_TEMP_UNAVAILABLE
-        reply = self._drop_already_sent_critical(
-            batch.external_userid, first_msgid, user_line, reply)
+        if had_early:
+            reply = self._without_critical_template(reply)
+        self._consume_early_critical(
+            batch.external_userid, batch.messages, user_line, first_msgid)
         if reply:
             self._send(batch.open_kfid, batch.external_userid, reply)
 
@@ -980,11 +984,20 @@ class KfPipeline(TurnSupport):
                 msglog=msglog, alerts=alerts, open_kfid=open_kfid,
                 external_userid=external_userid, msgid=msgid, turn=turn,
                 allow_classifier=llm_on)
+            if turn.critical_already_sent:
+                meal_ack = self._acknowledge_pending_meal(
+                    key, user_line, profile, records, msgid)
+                if meal_ack:
+                    msglog.log(open_kfid, external_userid, "out", meal_ack,
+                               gate_action="confirm_yes")
+                return meal_ack or ""
             if early:
                 meal_ack = self._acknowledge_pending_meal(
                     key, user_line, profile, records, msgid)
                 if meal_ack:
                     early = early.rstrip() + "\n" + meal_ack
+                    msglog.log(open_kfid, external_userid, "out", meal_ack,
+                               gate_action="confirm_yes")
                 return early
             pending_c = self._pending_confirm.pop(key, None)
             if pending_c is not None and not redline_now:
@@ -1137,6 +1150,8 @@ class KfPipeline(TurnSupport):
                 msglog=msglog, alerts=alerts, open_kfid=open_kfid,
                 external_userid=external_userid, msgid=msgid, turn=turn,
                 allow_classifier=llm_on)
+            if turn.critical_already_sent:
+                return ""
             if early:
                 return early
             blocked = self._refuse_bulk(
@@ -1145,7 +1160,7 @@ class KfPipeline(TurnSupport):
                 return blocked
             from shared.utils.correction import detect_correction, names_record_type
             delete_spec = detect_correction(user_line)
-            if (delete_spec is not None and delete_spec.action == "delete"
+            if (llm_on and delete_spec is not None and delete_spec.action == "delete"
                     and not names_record_type(delete_spec.metric_hint)):
                 reply = sm.UNTYPED_DELETE_REPLY
                 msglog.log(open_kfid, external_userid, "out", reply,
@@ -1826,21 +1841,26 @@ class KfPipeline(TurnSupport):
 
     def _send_critical_now(self, open_kfid: str, external_userid: str,
                            text: str, msgid: str) -> None:
-        """正则已经能判定的危急，不等 5 秒合批窗口。"""
+        """正则已经能判定的危急，不等 5 秒合批窗口。告警和模板一起发出。"""
         session = get_session()
+        reply = None
         try:
             profile = ClientRepository(session).get_or_create(
                 external_userid, open_kfid)
             if profile.consented_at is None:
                 return
             mode = getattr(profile, "service_mode", None)
+            reply = self._regex_critical_reply(text, service_mode=mode)
+            if not reply:
+                return
+            self._raise_immediate_critical_alert(
+                session, open_kfid, external_userid, text)
         finally:
             session.close()
-        reply = self._regex_critical_reply(text, service_mode=mode)
-        if not reply:
-            return
         self._send(open_kfid, external_userid, reply)
-        self._early_critical[(external_userid, msgid or text)] = reply
+        if msgid:
+            self._early_critical[(external_userid, msgid)] = reply
+        self._early_critical[(external_userid, text)] = reply
 
     def _regex_critical_reply(self, text: str, *, service_mode: str | None) -> str | None:
         from ai_platform.safety_gate.gate import _CRITICAL_SYMPTOM
@@ -1875,18 +1895,81 @@ class KfPipeline(TurnSupport):
                 text = text.rstrip() + "\n" + line
         return text
 
-    def _drop_already_sent_critical(self, external_userid: str, msgid: str,
-                                    user_line: str, reply: str | None) -> str:
-        sent = self._early_critical.pop((external_userid, msgid), None)
-        if sent is None:
-            sent = self._early_critical.pop((external_userid, user_line), None)
-        if not reply or not sent:
-            return reply or ""
-        if reply == sent:
-            return ""
-        if reply.startswith(sent):
-            return reply[len(sent):].strip()
-        return reply
+    def _early_keys(self, external_userid: str, messages, user_line: str,
+                    msgid: str = "") -> list[tuple[str, str]]:
+        keys: list[str] = []
+        if msgid:
+            keys.append(msgid)
+        blob = user_line or ""
+        if blob:
+            keys.append(blob)
+            keys.extend(line.strip() for line in blob.splitlines() if line.strip())
+        for message in messages or []:
+            mid = getattr(message, "msg_id", "") or ""
+            content = (getattr(message, "content", "") or "").strip()
+            if mid:
+                keys.append(mid)
+            if content:
+                keys.append(content)
+        return [(external_userid, key) for key in keys]
+
+    def _early_critical_hit(self, external_userid: str, messages, user_line: str,
+                            msgid: str = "") -> bool:
+        return any(key in self._early_critical
+                   for key in self._early_keys(
+                       external_userid, messages, user_line, msgid))
+
+    def _consume_early_critical(self, external_userid: str, messages,
+                                user_line: str, msgid: str = "") -> None:
+        for key in self._early_keys(external_userid, messages, user_line, msgid):
+            self._early_critical.pop(key, None)
+
+    @staticmethod
+    def _without_critical_template(reply: str | None) -> str:
+        """已经当场发过危急模板时，合批里任何危急模板都不再发。"""
+        from ai_platform.safety_gate import templates as gate_templates
+        text = (reply or "").strip()
+        templates = (
+            gate_templates.CRITICAL_HYPOGLYCEMIA_A,
+            gate_templates.CRITICAL_HYPOGLYCEMIA_B,
+            gate_templates.CRITICAL_HYPERGLYCEMIA_A,
+            gate_templates.CRITICAL_HYPERTENSION_A,
+            gate_templates.CRITICAL_TEMPERATURE_A,
+            gate_templates.CRITICAL_FAMILY_HYPOGLYCEMIA,
+            gate_templates.CRITICAL_FAMILY_HYPERGLYCEMIA,
+            gate_templates.CRITICAL_FAMILY_HYPERTENSION,
+            gate_templates.CRITICAL_FAMILY_TEMPERATURE,
+            gate_templates.REDLINE_EMERGENCY_REPLY,
+            sm.VAGUE_READING_HANDOFF,
+        )
+        changed = True
+        while changed and text:
+            changed = False
+            for template in templates:
+                if text == template:
+                    return ""
+                if text.startswith(template):
+                    text = text[len(template):].strip()
+                    changed = True
+                    break
+        return text
+
+    def _raise_immediate_critical_alert(self, session, open_kfid: str,
+                                        external_userid: str, text: str) -> None:
+        from ai_platform.safety_gate.gate import _CRITICAL_SYMPTOM
+        alerts = AlertRepository(session)
+        if _CRITICAL_SYMPTOM.search(text or ""):
+            alerts.raise_alerts(
+                open_kfid, external_userid, ["REDLINE_EMERGENCY"],
+                ["critical_sent_immediately"], text or "")
+            return
+        rows = extract_explicit_metrics(text or "")
+        normalized, _allowed = self._normalize_explicit(rows)
+        critical = self.gate._check_critical(normalized) if normalized else None
+        if critical is not None and critical.alerts:
+            alerts.raise_alerts(
+                open_kfid, external_userid, critical.alerts,
+                critical.reasons or ["critical_sent_immediately"], text or "")
 
     def _acknowledge_pending_meal(self, key, user_line, profile, records,
                                   msgid: str) -> str | None:
@@ -1926,17 +2009,21 @@ class KfPipeline(TurnSupport):
 
         clf = turn.input_safety if allow_classifier else None
         drug = self._drug_question(user_line, clf if allow_classifier else None)
-        symptom = bool(_CRITICAL_SYMPTOM.search(user_line or "")) or bool(
-            allow_classifier and clf is not None and not clf.failed
-            and clf.critical_symptom)
+        already = self._early_critical_hit(
+            external_userid, [], user_line, msgid)
+        symptom = bool(_CRITICAL_SYMPTOM.search(user_line or ""))
         if symptom:
-            alerts.raise_alerts(
-                open_kfid, external_userid, ["REDLINE_EMERGENCY"],
-                ["critical_symptom_before_llm"], user_line)
+            if not already:
+                alerts.raise_alerts(
+                    open_kfid, external_userid, ["REDLINE_EMERGENCY"],
+                    ["critical_symptom_before_llm"], user_line)
             if drug:
                 alerts.raise_alerts(
                     open_kfid, external_userid, ["DRUG_ESCALATE"],
                     ["drug_after_critical_symptom"], user_line)
+            if already:
+                turn.critical_already_sent = True
+                return None
             reply = self._shape_critical_reply(
                 gate_templates.REDLINE_EMERGENCY_REPLY, flag="REDLINE_EMERGENCY",
                 subject=self._customer_is_subject(user_line, clf),
@@ -1951,22 +2038,24 @@ class KfPipeline(TurnSupport):
             normalized = self._merge_classifier_metrics(
                 user_line, normalized, clf, turn)
         critical = self.gate._check_critical(normalized) if normalized else None
-        if critical is None and allow_classifier and turn.unverified_critical:
-            alerts.raise_alerts(
-                open_kfid, external_userid, ["REDLINE_EMERGENCY"],
-                ["classifier_critical_unparsed"], user_line)
-            if drug:
+        classifier_said_critical = bool(
+            allow_classifier and clf is not None and not getattr(clf, "failed", True)
+            and (turn.unverified_critical or clf.critical_symptom or clf.critical_metric))
+        if critical is None and classifier_said_critical:
+            if has_vague_reading(user_line):
                 alerts.raise_alerts(
-                    open_kfid, external_userid, ["DRUG_ESCALATE"],
-                    ["drug_after_unparsed_critical"], user_line)
-            reply = self._shape_critical_reply(
-                gate_templates.REDLINE_EMERGENCY_REPLY, flag="REDLINE_EMERGENCY",
-                subject=self._customer_is_subject(user_line, clf),
-                drug=drug, service_mode=getattr(profile, "service_mode", None))
-            msglog.log(open_kfid, external_userid, "out", reply,
-                       gate_action="symptom_alert")
-            logger.info("分类器危急但抽不出数字，仍告警 -> %s", external_userid[:8])
-            return reply
+                    open_kfid, external_userid, ["REDLINE_EMERGENCY"],
+                    ["classifier_vague_reading"], user_line)
+                if drug:
+                    alerts.raise_alerts(
+                        open_kfid, external_userid, ["DRUG_ESCALATE"],
+                        ["drug_after_vague_reading"], user_line)
+                reply = sm.VAGUE_READING_HANDOFF
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="vague_reading")
+                logger.info("分类器危急但读数含糊，转人工 -> %s", external_userid[:8])
+                return reply
+            turn.vague_reading = True
         if critical is None:
             return None
         subject = self._customer_is_subject(user_line, clf if allow_classifier else None)
@@ -1978,7 +2067,7 @@ class KfPipeline(TurnSupport):
                     records, profile, user_line, msgid, own)
                 turn.saved.extend(
                     {"type": item.type, "value": item.value} for item in own)
-        if critical.alerts:
+        if critical.alerts and not already:
             alerts.raise_alerts(
                 open_kfid, external_userid, critical.alerts,
                 critical.reasons or ["critical_before_llm"], user_line)
@@ -1986,6 +2075,9 @@ class KfPipeline(TurnSupport):
             alerts.raise_alerts(
                 open_kfid, external_userid, ["DRUG_ESCALATE"],
                 ["drug_after_critical_metric"], user_line)
+        if already:
+            turn.critical_already_sent = True
+            return None
         reply = self._shape_critical_reply(
             critical.reply, flag=(critical.alerts or [""])[0],
             subject=subject, drug=drug,
@@ -2165,6 +2257,12 @@ class KfPipeline(TurnSupport):
         if (spec_hint is not None and spec_hint.action == "delete"
                 and not spec_hint.metric_hint):
             extra["revoke_unclear"] = "没有说清要删哪一类。问清楚，不要撤销最新一条。"
+        if state is not None and state.vague_reading:
+            extra["vague_reading"] = (
+                "客户把读数说得很模糊，没有具体数字。"
+                "追问准确的数。如果一直偏高，建议看医生。"
+                "不要说已经记下，也不要当成急救。"
+            )
         kb = self._controlled_snippets(user_line, records)
         if kb is not None:
             extra["controlled_knowledge"] = kb
@@ -2536,12 +2634,8 @@ class KfPipeline(TurnSupport):
         if c_rec is None:
             reply = sm.CORRECT_NO_RECORD
         elif cspec.action == "delete":
-            from shared.utils.correction import names_record_type
-            if not names_record_type(cspec.metric_hint):
-                reply = sm.UNTYPED_DELETE_REPLY
-            else:
-                RecordRepository(session).soft_delete_record(c_rec)
-                reply = sm.CORRECT_DELETED
+            RecordRepository(session).soft_delete_record(c_rec)
+            reply = sm.CORRECT_DELETED
         else:
             target, dia_target = _pick_metric_targets(c_rec.metrics, cspec.metric_hint)
             if target is None and not cspec.metric_hint:

@@ -27,10 +27,9 @@ DIAGNOSIS_ASK_PATTERNS = [
 # 「你患有高血压，所以少放盐」是饮食建议，不是诊断。
 _DISEASE = r"(?:糖尿病前期|糖尿病|高血压|痛风|癌症|肿瘤|肾病|甲亢|甲减|冠心病)"
 DIAGNOSIS_GIVE_PATTERNS = [
-    rf"你确诊[^。\n，,]{{0,8}}{_DISEASE}",
-    rf"你就是[^。\n，,]{{0,6}}{_DISEASE}",
-    rf"你得了[^。\n，,]{{0,8}}{_DISEASE}",
-    rf"你这是[^。\n，,]{{0,8}}{_DISEASE}",
+    # 只拦第二人称。你不属于、得了糖尿病的人，都不算给诊断。
+    rf"(?:你|您)这是[^。\n，,]{{0,8}}{_DISEASE}",
+    rf"(?:你|您)(?:这个|这)?(?:属于|就是|已经是|得了|确诊)[^。\n，,]{{0,8}}{_DISEASE}",
 ]
 
 # 这些词里夹着药名或「药」，但不是在问药。先抠掉再匹配。
@@ -57,9 +56,7 @@ DRUG_ASK_PATTERNS = [
     rf"(?:药|胰岛素|二甲双胍|阿卡波糖|他汀|降压药|降糖药){_GAP}(?:停药|换药|减量|加量|剂量|怎么吃|副作用|几次|几片|能换|要不要停)",
     rf"能不能{_GAP}(?:不吃药|停药|换药|减量|加量|把药停)",
     r"(?:吃什么药|用什么药|开什么药|配什么药|该不该吃药|要不要吃药|要不要停药|能不能把药停)",
-    r"(?:打多少单位|多少单位|一次打几个单位|打几个单位|吃一片还是两片|加到两片|"
-    r"早上吃还是晚上吃|饭前吃还是饭后吃|饭后吃还是饭前吃|饭后吃可以吗|空腹吃行吗|"
-    r"隔天吃|漏了一次要补吗|少吃一片|少吃半片|减半可以吗|不吃行不行|还要吃药|会伤肾吗|吃了胃不舒服)",
+    r"还要吃药",
     r"(?:换药|换成[^。\n]{0,6}药|换一种药|换个药|怎么吃药|怎么服药)",
     rf"(?:{_DRUG_NAMES}){_GAP}(?:怎么吃|能吃吗|可以吃吗|剂量|几次|几片|加量|减量|停药|换药|副作用|一起吃|能换|要停)",
     rf"(?:怎么吃|剂量|副作用|一起吃|能吃吗|可以吃吗){_GAP}(?:{_DRUG_NAMES})",
@@ -99,7 +96,7 @@ _ADHERENCE_REMINDER = re.compile(
 )
 _ADVICE_SEEKING = re.compile(
     r"(停药|换药|减量|加量|剂量|副作用|怎么吃|吃几|能不能|可以不|要不要停|要不要换|"
-    r"会伤肾|胃不舒服|减半|几个单位)"
+    r"会伤肾|胃不舒服|减半|几个单位|头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸)"
 )
 
 # ---- 硬红线 3：承诺治疗结果 ----
@@ -164,14 +161,15 @@ def mentions_known_drug(text: str) -> bool:
     return bool(text and DRUG_NAME_RE.search(_mask_drug_whitelist(text)))
 
 
-# 这些说法本身就是在问药，不必再找药名。「不想吃了」这类必须另有药名。
+# 剂量、饭前饭后、减停、副作用。句子里必须另有药名或「药/胰岛素」。
 _DRUG_CATEGORY = re.compile(
     r"(?:一次打几个单位|打几个单位|打多少单位|多少单位|"
     r"吃一片还是两片|加到两片|"
     r"早上吃还是晚上吃|饭前吃还是饭后吃|饭后吃还是饭前吃|"
     r"饭后吃可以吗|空腹吃行吗|隔天吃|漏了一次要补吗|"
     r"少吃一片|少吃半片|减半可以吗|不吃行不行|还要吃药|"
-    r"会伤肾吗|吃了胃不舒服)"
+    r"会伤肾吗|吃了胃不舒服|"
+    r"(?:吃了|打了|吃过).{0,8}(?:头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|手抖))"
 )
 _DRUG_CUE = re.compile(
     r"(?:药|胰岛素|二甲双胍|阿卡波糖|他汀|降压|降糖|降脂)"
@@ -183,6 +181,28 @@ _DRUG_NEEDS_CUE = re.compile(
 )
 
 
+_CHECKIN_DONE = re.compile(r"(吃了|打了|吃过|已吃|打完)")
+_CHECKIN_QUESTION = re.compile(
+    r"(吗|呢|么|能不能|要不要|可以|怎么|\?|？|行不行|多少|几)")
+_CHECKIN_DISCOMFORT = re.compile(
+    r"(头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|手抖)")
+
+
+def is_medication_checkin(text: str) -> bool:
+    """服药打卡。可以带「记一下」。有疑问、不舒服，或命中问药句式，就不是打卡。"""
+    blob = text or ""
+    if not _CHECKIN_DONE.search(blob):
+        return False
+    if _CHECKIN_QUESTION.search(blob) or _CHECKIN_DISCOMFORT.search(blob):
+        return False
+    if _DRUG_CATEGORY.search(blob):
+        return False
+    masked = _mask_drug_whitelist(blob)
+    if _DRUG_CUE.search(masked) and _DRUG_NEEDS_CUE.search(masked):
+        return False
+    return True
+
+
 def asks_about_drug(text: str) -> bool:
     """在问这味药本身（剂量、停换、副作用、饭前饭后、能不能一起吃）。
 
@@ -192,7 +212,7 @@ def asks_about_drug(text: str) -> bool:
         return False
     blob = text or ""
     masked = _mask_drug_whitelist(blob)
-    if _DRUG_CATEGORY.search(masked):
+    if _DRUG_CUE.search(masked) and _DRUG_CATEGORY.search(masked):
         return True
     # 「打胰岛素的人晚饭怎么吃」「我在吃二甲双胍，晚饭怎么吃」问的是饭。
     if not re.search(
