@@ -27,7 +27,10 @@ from ai_platform.converse.context import (
     apply_meal_patch, build_turn_context, utterance_meal_patch,
 )
 from ai_platform.converse.executor import execute_actions
-from ai_platform.converse.metrics import extract_explicit_metrics, has_vague_reading
+from ai_platform.converse.metrics import (
+    critical_approximate_flag, extract_explicit_metrics, has_vague_reading,
+    meter_critical_flag,
+)
 from ai_platform.converse.turn import (
     Conversationalist, claims_success, guard_reply, unmet_claims,
 )
@@ -1853,6 +1856,9 @@ class KfPipeline(TurnSupport):
             reply = self._regex_critical_reply(text, service_mode=mode)
             if not reply:
                 return
+            # 立刻发出的模板只有在已经写上、且正则能确定是本人时，才可以说「你的 / 已记下」。
+            if not self._wrote_explicit_critical(session, profile, text, msgid):
+                reply = self._unclaimed_critical_reply(reply, text)
             self._raise_immediate_critical_alert(
                 session, open_kfid, external_userid, text)
         finally:
@@ -1871,14 +1877,58 @@ class KfPipeline(TurnSupport):
             return self._shape_critical_reply(
                 gate_templates.REDLINE_EMERGENCY_REPLY, flag="REDLINE_EMERGENCY",
                 subject=subject, drug=drug, service_mode=service_mode)
+        meter = meter_critical_flag(text or "")
+        if meter:
+            template = self._critical_template(meter)
+            if template:
+                return self._shape_critical_reply(
+                    template, flag=meter, subject=subject, drug=drug,
+                    service_mode=service_mode)
+        rows = extract_explicit_metrics(text or "")
+        normalized, _allowed = self._normalize_explicit(rows)
+        critical = self.gate._check_critical(normalized) if normalized else None
+        if critical is not None:
+            return self._shape_critical_reply(
+                critical.reply, flag=(critical.alerts or [""])[0],
+                subject=subject, drug=drug, service_mode=service_mode)
+        approx = critical_approximate_flag(text or "")
+        if approx:
+            template = self._critical_template(approx)
+            if template:
+                return self._shape_critical_reply(
+                    template, flag=approx, subject=subject, drug=drug,
+                    service_mode=service_mode)
+        return None
+
+    def _wrote_explicit_critical(self, session, profile, text: str, msgid: str) -> bool:
+        """精确危急读数，正则认定是本人，才在当场模板之前落库。大约数和 LO/HI 不写。"""
+        if not self._customer_is_subject(text, None):
+            return False
+        if critical_approximate_flag(text or "") or meter_critical_flag(text or ""):
+            return False
         rows = extract_explicit_metrics(text or "")
         normalized, _allowed = self._normalize_explicit(rows)
         critical = self.gate._check_critical(normalized) if normalized else None
         if critical is None:
-            return None
-        return self._shape_critical_reply(
-            critical.reply, flag=(critical.alerts or [""])[0],
-            subject=subject, drug=drug, service_mode=service_mode)
+            return False
+        own = [item for item in normalized if _value_plausible(item)]
+        if not own:
+            return False
+        return self._save_normalized_metrics(
+            RecordRepository(session), profile, text, msgid, own)
+
+    @staticmethod
+    def _unclaimed_critical_reply(reply: str, text: str) -> str:
+        """还没写上，或还不能确定是本人：当场模板不说「你的」，也不说已经记下。"""
+        if critical_approximate_flag(text or "") or meter_critical_flag(text or ""):
+            return reply
+        from ai_platform.safety_gate.gate import _CRITICAL_SYMPTOM
+        if _CRITICAL_SYMPTOM.search(text or ""):
+            return reply
+        text_out = (reply or "").replace("你的", "").replace("您的", "")
+        text_out = text_out.replace("我已经记下了，营养师会马上看。", "")
+        text_out = text_out.replace("我已经记下了，营养师会马上看", "")
+        return text_out.strip()
 
     @staticmethod
     def _shape_critical_reply(reply: str, *, flag: str, subject: bool,
@@ -1963,6 +2013,12 @@ class KfPipeline(TurnSupport):
                 open_kfid, external_userid, ["REDLINE_EMERGENCY"],
                 ["critical_sent_immediately"], text or "")
             return
+        code_flag = meter_critical_flag(text or "") or critical_approximate_flag(text or "")
+        if code_flag:
+            alerts.raise_alerts(
+                open_kfid, external_userid, [code_flag],
+                ["critical_sent_immediately"], text or "")
+            return
         rows = extract_explicit_metrics(text or "")
         normalized, _allowed = self._normalize_explicit(rows)
         critical = self.gate._check_critical(normalized) if normalized else None
@@ -2012,7 +2068,10 @@ class KfPipeline(TurnSupport):
         already = self._early_critical_hit(
             external_userid, [], user_line, msgid)
         symptom = bool(_CRITICAL_SYMPTOM.search(user_line or ""))
-        if symptom:
+        clf_symptom = bool(
+            allow_classifier and clf is not None
+            and not getattr(clf, "failed", True) and clf.critical_symptom)
+        if symptom or clf_symptom:
             if not already:
                 alerts.raise_alerts(
                     open_kfid, external_userid, ["REDLINE_EMERGENCY"],
@@ -2032,34 +2091,56 @@ class KfPipeline(TurnSupport):
                        gate_action="symptom_alert")
             return reply
 
+        code_flag = meter_critical_flag(user_line) or critical_approximate_flag(user_line)
+        if code_flag:
+            template = self._critical_template(code_flag)
+            if template and not already:
+                alerts.raise_alerts(
+                    open_kfid, external_userid, [code_flag],
+                    ["critical_range_before_llm"], user_line)
+            if drug and not already:
+                alerts.raise_alerts(
+                    open_kfid, external_userid, ["DRUG_ESCALATE"],
+                    ["drug_after_critical_range"], user_line)
+            if already:
+                turn.critical_already_sent = True
+                return None
+            reply = self._shape_critical_reply(
+                template or "", flag=code_flag,
+                subject=self._customer_is_subject(user_line, clf),
+                drug=drug, service_mode=getattr(profile, "service_mode", None))
+            msglog.log(open_kfid, external_userid, "out", reply,
+                       gate_action="critical_metric")
+            return reply
+
         rows = extract_explicit_metrics(user_line)
         normalized, _allowed = self._normalize_explicit(rows)
         if allow_classifier:
             normalized = self._merge_classifier_metrics(
                 user_line, normalized, clf, turn)
         critical = self.gate._check_critical(normalized) if normalized else None
-        classifier_said_critical = bool(
-            allow_classifier and clf is not None and not getattr(clf, "failed", True)
-            and (turn.unverified_critical or clf.critical_symptom or clf.critical_metric))
-        if critical is None and classifier_said_critical:
-            if has_vague_reading(user_line):
+        if critical is None:
+            # 分类器说危急，但原句没有数字，也不是跨线的大约数：转人工，不写档案。
+            said = bool(
+                allow_classifier and clf is not None
+                and not getattr(clf, "failed", True)
+                and (turn.unverified_critical or clf.critical_metric)
+                and not has_vague_reading(user_line))
+            if not said:
+                return None
+            if not already:
                 alerts.raise_alerts(
                     open_kfid, external_userid, ["REDLINE_EMERGENCY"],
-                    ["classifier_vague_reading"], user_line)
-                if drug:
-                    alerts.raise_alerts(
-                        open_kfid, external_userid, ["DRUG_ESCALATE"],
-                        ["drug_after_vague_reading"], user_line)
-                reply = sm.VAGUE_READING_HANDOFF
-                msglog.log(open_kfid, external_userid, "out", reply,
-                           gate_action="vague_reading")
-                logger.info("分类器危急但读数含糊，转人工 -> %s", external_userid[:8])
-                return reply
-            turn.vague_reading = True
-        if critical is None:
-            return None
+                    ["classifier_unparsed_critical"], user_line)
+            if already:
+                turn.critical_already_sent = True
+                return None
+            reply = sm.VAGUE_READING_HANDOFF
+            msglog.log(open_kfid, external_userid, "out", reply,
+                       gate_action="vague_reading")
+            return reply
         subject = self._customer_is_subject(user_line, clf if allow_classifier else None)
-        if subject:
+        if subject and not already:
             own = self._drop_nonself(user_line, normalized, clf if allow_classifier else None)
             own = [item for item in own if _value_plausible(item)]
             if own:
@@ -2071,7 +2152,7 @@ class KfPipeline(TurnSupport):
             alerts.raise_alerts(
                 open_kfid, external_userid, critical.alerts,
                 critical.reasons or ["critical_before_llm"], user_line)
-        if drug:
+        if drug and not already:
             alerts.raise_alerts(
                 open_kfid, external_userid, ["DRUG_ESCALATE"],
                 ["drug_after_critical_metric"], user_line)
@@ -2257,11 +2338,25 @@ class KfPipeline(TurnSupport):
         if (spec_hint is not None and spec_hint.action == "delete"
                 and not spec_hint.metric_hint):
             extra["revoke_unclear"] = "没有说清要删哪一类。问清楚，不要撤销最新一条。"
-        if state is not None and state.vague_reading:
+        from ai_platform.converse.metrics import qualitative_metric_without_number
+        from shared.constants.redlines import is_medication_checkin
+        if has_vague_reading(user_line):
             extra["vague_reading"] = (
-                "客户把读数说得很模糊，没有具体数字。"
-                "追问准确的数。如果一直偏高，建议看医生。"
-                "不要说已经记下，也不要当成急救。"
+                "这句里的数是大约的（十几、一百多、两三这一类），整段并没有完全越过危急线。"
+                "必须用自己的话向客户追问准确的数字。"
+                "不要说已经记下，不要转人工，不要当成急救，不要建议拨打120。"
+            )
+        elif qualitative_metric_without_number(user_line):
+            extra["recent_reading"] = (
+                "客户说指标偏高或偏低，但没有报出具体数字。"
+                "请向客户追问最近一次的具体读数，并问清楚是空腹测的还是饭后测的。"
+                "用自己的话问，不要套固定句子，不要说已经记下，也不要只说去看医生就结束。"
+            )
+        if is_medication_checkin(user_line):
+            extra["medication_checkin"] = (
+                "这是服药打卡。我们不记录用药信息，不要写进档案，"
+                "也不要说已经记下、已记录或帮你记上。"
+                "温暖地接一句就好，可以轻轻转到今天的饮食，或问要不要报下一个血糖或血压。"
             )
         kb = self._controlled_snippets(user_line, records)
         if kb is not None:
@@ -2437,8 +2532,11 @@ class KfPipeline(TurnSupport):
                 "unmet_claims": missing,
                 "instruction": "这些完成声明没有对上同类型的动作："
                                + "、".join(missing)
-                               + "。不要说记下、改好、删掉、加上或改成了。问清楚要改哪一餐或哪个数。",
+                               + "。不要说记下、改好、删掉、加上或改成了。"
+                               "把这些完成声明整句删掉，其余的话留下。"
+                               "不要问要改哪一餐或哪个数。",
             }
+            from ai_platform.converse.turn import without_false_claims
             try:
                 second = await asyncio.to_thread(self.conversationalist.complete, ctx)
             except Exception:
@@ -2458,9 +2556,9 @@ class KfPipeline(TurnSupport):
                 if unmet_claims(
                         getattr(second, "claims", None), reply, succeeded,
                         metric_types):
-                    reply = sm.ACTION_MISMATCH_REPLY
+                    reply = without_false_claims(reply)
             else:
-                reply = sm.ACTION_MISMATCH_REPLY
+                reply = without_false_claims(reply)
 
         reply = rewrite_logged_glucose(reply, saved)
         reply = self._apply_topic_send(
@@ -2630,6 +2728,14 @@ class KfPipeline(TurnSupport):
         cspec = detect_correction(text)
         if cspec is None:
             return None
+        # 刚才那条、早餐、饮食、运动不是指标类型。当成没指明，才和主线一样改唯一的那条。
+        if cspec.metric_hint in {
+                "latest", "breakfast", "lunch", "dinner",
+                "recent_meal", "diet", "exercise"}:
+            from shared.utils.correction import CorrectionSpec
+            cspec = CorrectionSpec(
+                action=cspec.action, value=cspec.value, metric_hint=None,
+                value_dia=cspec.value_dia)
         c_rec = RecordRepository(session).latest(profile.id, since_days=1)
         if c_rec is None:
             reply = sm.CORRECT_NO_RECORD

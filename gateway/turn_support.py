@@ -12,9 +12,7 @@ from dataclasses import dataclass, field
 from ai_platform.converse.metrics import (
     ExplicitMetric, extract_explicit_metrics, text_has_value,
 )
-from ai_platform.safety_gate.classifier import (
-    InputSafety, OutputSafety, SafetyClassifier,
-)
+from ai_platform.safety_gate.classifier import InputSafety, OutputSafety
 from persistence.models import ProcessedTurn
 from shared.constants import service_messages as sm
 
@@ -193,10 +191,12 @@ def replace_placeholder(parts: list[str], incoming: str) -> list[str]:
 
 class TurnSupport:
     def _classifier_enabled(self) -> bool:
+        """测试替身即使没有 DASHSCOPE_API_KEY 也要跑。
+
+        真分类器自己在没 Key 时返回失败，调用方退回正则，不会打到外网。
+        """
         clf = getattr(self, "safety_classifier", None)
         if clf is None or getattr(clf, "disabled", False):
-            return False
-        if isinstance(clf, SafetyClassifier) and not clf.api_key:
             return False
         return True
 
@@ -325,8 +325,6 @@ class TurnSupport:
         clf = getattr(self, "safety_classifier", None)
         if clf is None or getattr(clf, "disabled", False):
             return False
-        if isinstance(clf, SafetyClassifier) and not clf.api_key:
-            return False
         return True
 
     def _classify_output(self, reply: str):
@@ -397,7 +395,12 @@ class TurnSupport:
         开关关闭时只用正则，不打分类器，也不进线程池。
         """
         from ai_platform.safety_gate.gate import _CRITICAL_SYMPTOM
+        from ai_platform.converse.metrics import (
+            critical_approximate_flag, meter_critical_flag,
+        )
         if _CRITICAL_SYMPTOM.search(text or ""):
+            return True
+        if critical_approximate_flag(text or "") or meter_critical_flag(text or ""):
             return True
         rows = extract_explicit_metrics(text or "")
         normalized, _allowed = self._normalize_explicit(rows)
@@ -413,15 +416,15 @@ class TurnSupport:
             return False
         if clf.critical_symptom:
             return True
+        from ai_platform.converse.metrics import has_vague_reading
         turn = TurnContext()
         merged = self._merge_classifier_metrics(text or "", [], clf, turn)
         if merged and self.gate._check_critical(merged):
             return True
-        from ai_platform.converse.metrics import has_vague_reading
         return bool(
             turn.unverified_critical
             and (clf.critical_metric or clf.critical_symptom)
-            and has_vague_reading(text or ""))
+            and not has_vague_reading(text or ""))
 
     def _alert_provider_once(self, alerts, open_kfid: str, external_userid: str,
                              user_line: str) -> None:

@@ -163,9 +163,15 @@ def test_unparsed_classifier_critical_still_alerts(monkeypatch):
     pipe, _u, pid = _pipe(monkeypatch, script)
     pipe.safety_classifier = ScriptedClassifier(_input)
     reply = pipe._reply(["血糖很低"], KF, USER, "r4-unparsed")
-    assert reply == gate_templates.REDLINE_EMERGENCY_REPLY
+    assert reply == sm.VAGUE_READING_HANDOFF
     assert script.calls == 0
     assert all(not metrics for _r, metrics, _d in _metrics(pid))
+    s = db.get_session()
+    try:
+        flags = [row.flag for row in s.scalars(select(AlertLog)).all()]
+    finally:
+        s.close()
+    assert "REDLINE_EMERGENCY" in flags
 
 
 def test_family_subject_is_not_written(monkeypatch):
@@ -504,7 +510,8 @@ def test_flag_off_correction_does_not_say_breakfast(monkeypatch):
         s.close()
     assert pipe._pre_dispatch(KF, USER, "早餐记错了，其实是8") is True
     sent = pipe.kf.sent[-1]
-    assert "早餐" in sent
+    # 这条记录没存下指标。早餐不是指标类型，和主线一样按「没指明」问。
+    assert sent == sm.CORRECT_AMBIGUOUS.format(names="")
     assert "breakfast" not in sent
 
 

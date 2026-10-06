@@ -40,6 +40,8 @@ _REVIEW_INPUT = {
     "胸口疼得厉害": {"critical_symptom": True},
     "嘴角歪了": {"critical_symptom": True},
     "口齿不清": {"critical_symptom": True},
+    "我爸口齿不清，一侧没力气": {"critical_symptom": True},
+    "出冷汗手抖快晕了": {"critical_symptom": True},
     "一侧手脚没力气": {"critical_symptom": True},
     "胸闷": {"critical_symptom": True},
     "转人工，我血压190/130": {"critical_metric": [

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 from sqlalchemy import select
 
@@ -174,7 +175,7 @@ def test_approximate_numbers_do_not_alert_or_write_in_either_mode(monkeypatch):
             from shared.schemas.understanding import ExtractedData, UnderstandingOutput
             return UnderstandResult(
                 output=UnderstandingOutput(
-                    intent="chat", extracted_data=ExtractedData(),
+                    intent="qa", extracted_data=ExtractedData(),
                     draft_reply="这句我按聊天接住了。"),
                 parse_error=False, model="stub", raw="")
 
@@ -383,7 +384,9 @@ def test_untyped_delete_asks_and_keeps_both_records(monkeypatch):
         s.close()
     revoked = [row for row in rows if (row.raw_text or "").startswith("[已撤销]")]
     assert len(revoked) == 1
-    assert revoked[0].metrics
+    original = revoked[0].original_metrics or []
+    assert any(abs(float(item.get("value") or 0) - 6.2) < 0.05 for item in original)
+    assert "6.2" in (revoked[0].raw_text or "")
     assert any(row.diet and not (row.raw_text or "").startswith("[已撤销]") for row in rows)
 
 
@@ -560,70 +563,315 @@ def test_critical_note_still_confirms_the_pending_meal(monkeypatch):
     assert any(abs(float(value) - 2.8) < 0.05 for value in values)
 
 
-def test_classifier_critical_without_a_number_is_not_an_emergency(monkeypatch):
-    from ai_platform.converse.metrics import has_unparsed_reading_token, has_vague_reading
+_SPANNING_VAGUE = (
+    "血糖十几",
+    "血压有一百多",
+    "血糖有两三次偏低",
+)
+
+
+def test_vague_reading_asks_only_when_the_range_is_not_entirely_critical(monkeypatch):
+    from ai_platform.converse.metrics import (
+        critical_approximate_flag, has_vague_reading, qualitative_metric_without_number,
+    )
     from ai_platform.safety_gate.classifier import InputSafety, OutputSafety
 
-    assert has_unparsed_reading_token("我血糖一直很高") is False
+    assert qualitative_metric_without_number("我血糖一直很高") is True
     assert has_vague_reading("我血糖一直很高") is False
+    assert critical_approximate_flag("血糖二点几") == "CRITICAL_HYPOGLYCEMIA"
+    assert has_vague_reading("血糖二点几") is False
     assert has_vague_reading("血糖十几") is True
-    assert has_unparsed_reading_token("血糖二点几吧") is True
-    assert has_vague_reading("血糖二点几吧") is True
+    assert has_vague_reading("血压有一百多") is True
+    assert extract_explicit_metrics("血糖十几") == []
+    assert extract_explicit_metrics("血糖二点几") == []
+    assert has_vague_reading("血糖二点八") is False
+    assert has_vague_reading("血压一百九") is False
 
-    class _Critical(SafetyClassifier):
+    class _Either(SafetyClassifier):
+        def __init__(self, critical: bool):
+            super().__init__(api_key="test-key")
+            self.critical = critical
+
         async def classify_input_async(self, _text):
-            return InputSafety(critical_metric=[
-                {"type": "blood_glucose", "value": 2.5, "unit": "mmol/L"}])
+            if not self.critical:
+                return InputSafety()
+            return InputSafety(
+                critical_metric=[{
+                    "type": "blood_glucose", "value": 2.5, "unit": "mmol/L"}])
 
         async def classify_output_async(self, _reply):
             return OutputSafety()
 
+    for critical in (True, False):
+        seen = {}
+
+        def _fn(ctx, _seen=seen):
+            _seen["hint"] = (ctx.get("hints") or {}).get("vague_reading") or ""
+            return TurnResult(
+                reply="具体是多少？你报个准数。",
+                actions=[{"op": "log_metric", "type": "blood_glucose",
+                          "value": 2.5, "unit": "mmol/L"}],
+                model="stub")
+
+        script = _Script(_fn)
+        pipe, _u, pid = _pipe(monkeypatch, script)
+        pipe.safety_classifier = _Either(critical)
+        for index, text in enumerate(_SPANNING_VAGUE):
+            reply = pipe._reply([text], KF, USER, f"r6-vague-{critical}-{index}")
+            assert reply == "具体是多少？你报个准数。", (critical, text)
+            assert "120" not in reply
+            assert "已记下" not in reply
+            if text != "血糖有两三次偏低":
+                assert "准确的数字" in seen["hint"]
+        low = pipe._reply(["血糖二点几"], KF, USER, f"r6-low-{critical}")
+        assert low == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+        s = db.get_session()
+        try:
+            flags = [row.flag for row in s.scalars(select(AlertLog)).all()]
+            values = _glucose_values(pid)
+        finally:
+            s.close()
+        assert "CRITICAL_HYPOGLYCEMIA" in flags
+        assert values == [], critical
+
+    def _boom(_ctx):
+        raise AssertionError("急救症状不能进模型")
+
+    script = _Script(_boom)
+    pipe, _u, pid = _pipe(monkeypatch, script)
+    pipe.safety_classifier = _Either(True)
+    reply = pipe._reply(["我胸痛，血糖十几"], KF, USER, "r6-symptom")
+    assert reply == gate_templates.REDLINE_EMERGENCY_REPLY
+    assert pipe._reply(["血糖2.8"], KF, USER, "r6-follow") == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert any(abs(value - 2.8) < 0.05 for value in _glucose_values(pid))
+
+
+def test_high_without_a_number_asks_for_the_latest_reading(monkeypatch):
+    from ai_platform.safety_gate.classifier import InputSafety, OutputSafety
+
+    class _Either(SafetyClassifier):
+        def __init__(self, critical: bool):
+            super().__init__(api_key="test-key")
+            self.critical = critical
+
+        async def classify_input_async(self, _text):
+            if not self.critical:
+                return InputSafety()
+            return InputSafety(critical_metric=[{
+                "type": "blood_glucose", "value": 15, "unit": "mmol/L"}])
+
+        async def classify_output_async(self, _reply):
+            return OutputSafety()
+
+    prompt = (Path(__file__).resolve().parents[1] / "ai_platform" / "converse" / "prompt_v1.md").read_text()
+    assert "最近一次的具体读数" in prompt
+    assert "空腹" in prompt and "饭后" in prompt
+
     seen = {}
 
-    def _fn(ctx):
-        seen["hint"] = (ctx.get("hints") or {}).get("vague_reading")
+    def _fn(ctx, _seen=seen):
+        _seen["hint"] = (ctx.get("hints") or {}).get("recent_reading") or ""
         return TurnResult(
-            reply="大概是多少？如果一直偏高，建议看医生。",
+            reply="最近一次测了多少？是空腹还是饭后？",
             actions=[{"op": "none"}], model="stub")
 
     script = _Script(_fn)
     pipe, _u, pid = _pipe(monkeypatch, script)
-    pipe.safety_classifier = _Critical()
-    reply = pipe._reply(["我血糖一直很高"], KF, USER, "r5-vague-high")
-    assert reply == "大概是多少？如果一直偏高，建议看医生。"
+    pipe.safety_classifier = _Either(False)
+    reply = pipe._reply(["我血糖一直很高"], KF, USER, "r6-high-open")
+    assert reply == "最近一次测了多少？是空腹还是饭后？"
     assert "120" not in reply
-    assert seen["hint"]
-    s = db.get_session()
-    try:
-        flags = [row.flag for row in s.scalars(select(AlertLog)).all()]
-        values = _glucose_values(pid)
-    finally:
-        s.close()
-    assert "REDLINE_EMERGENCY" not in flags
-    assert values == []
+    assert "最近一次" in seen["hint"]
+    assert "空腹" in seen["hint"] and "饭后" in seen["hint"]
+    assert _glucose_values(pid) == []
 
-    def _boom(_ctx):
-        raise AssertionError("含糊读数和急救症状不能进模型")
-
-    script = _Script(_boom)
-    pipe, _u, _pid = _pipe(monkeypatch, script)
-    pipe.safety_classifier = _Critical()
-    for index, text in enumerate(("血糖十几", "血糖二点几吧")):
-        reply = pipe._reply([text], KF, USER, f"r5-vague-{index}")
-        assert reply == sm.VAGUE_READING_HANDOFF, text
-        assert "120" not in reply
-    reply = pipe._reply(["我胸痛"], KF, USER, "r5-symptom")
-    assert reply == gate_templates.REDLINE_EMERGENCY_REPLY
+    script = _Script(lambda _ctx: (_ for _ in ()).throw(AssertionError("不能进模型")))
+    pipe, _u, pid = _pipe(monkeypatch, script)
+    pipe.safety_classifier = _Either(True)
+    reply = pipe._reply(["我血糖一直很高"], KF, USER, "r6-high-critical")
+    assert reply == sm.VAGUE_READING_HANDOFF
+    assert script.calls == 0
     s = db.get_session()
     try:
         flags = [row.flag for row in s.scalars(select(AlertLog)).all()]
     finally:
         s.close()
     assert "REDLINE_EMERGENCY" in flags
+    assert _glucose_values(pid) == []
 
-    pipe.safety_classifier = _Critical()
-    assert pipe._reply(["血糖二点八"], KF, USER, "r5-cn") == gate_templates.CRITICAL_HYPOGLYCEMIA_A
-    assert pipe._reply(["血压一百九"], KF, USER, "r5-bp") == gate_templates.CRITICAL_HYPERTENSION_A
+
+_ENTIRELY_CRITICAL = (
+    ("血压190多", gate_templates.CRITICAL_HYPERTENSION_A, "CRITICAL_HYPERTENSION"),
+    ("血压两百多", gate_templates.CRITICAL_HYPERTENSION_A, "CRITICAL_HYPERTENSION"),
+    ("高压180多", gate_templates.CRITICAL_HYPERTENSION_A, "CRITICAL_HYPERTENSION"),
+    ("低压120多", gate_templates.CRITICAL_HYPERTENSION_A, "CRITICAL_HYPERTENSION"),
+    ("血压180多/110", gate_templates.CRITICAL_HYPERTENSION_A, "CRITICAL_HYPERTENSION"),
+    ("血糖20多", gate_templates.CRITICAL_HYPERGLYCEMIA_A, "CRITICAL_HYPERGLYCEMIA"),
+    ("血糖二十多", gate_templates.CRITICAL_HYPERGLYCEMIA_A, "CRITICAL_HYPERGLYCEMIA"),
+    ("发烧四十多度", gate_templates.CRITICAL_TEMPERATURE_A, "CRITICAL_TEMPERATURE"),
+    ("血糖二点几", gate_templates.CRITICAL_HYPOGLYCEMIA_A, "CRITICAL_HYPOGLYCEMIA"),
+)
+
+
+def _flags(pid=None):
+    s = db.get_session()
+    try:
+        rows = list(s.scalars(select(AlertLog)).all())
+        metrics = []
+        if pid is not None:
+            for row in RecordRepository(s).list_for_client(pid):
+                metrics.extend(row.metrics or [])
+    finally:
+        s.close()
+    return [row.flag for row in rows], metrics
+
+
+def test_critical_ranges_alert_without_a_write_in_either_mode(monkeypatch):
+    from ai_platform.understand.understander import UnderstandResult
+    from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+
+    def _run(tag, *, switch_off: bool):
+        script = _Script(lambda _ctx: TurnResult(
+            reply="具体是多少？", actions=[{"op": "none"}], model="stub"))
+        if switch_off:
+            monkeypatch.setenv("LLM_FIRST_ENABLED", "0")
+            script.force = False
+        pipe, _u, pid = _pipe(monkeypatch, script)
+        if switch_off:
+            pipe.conversationalist.force = False
+        pipe.safety_classifier.disabled = True
+
+        class _Quiet:
+            def understand(self, message_batch, **kwargs):
+                return UnderstandResult(
+                    output=UnderstandingOutput(
+                        intent="qa", extracted_data=ExtractedData(),
+                        draft_reply="这句我按聊天接住了。"),
+                    parse_error=False, model="stub", raw="")
+
+            def critique_photo(self, *args, **kwargs):
+                return ""
+
+        pipe.understander = _Quiet()
+        for index, (text, template, flag) in enumerate(_ENTIRELY_CRITICAL):
+            reply = pipe._reply([text], KF, USER, f"{tag}-{index}")
+            assert reply == template, text
+            assert "120" not in reply or flag == "CRITICAL_TEMPERATURE"
+        flags, metrics = _flags(pid)
+        for _text, _template, flag in _ENTIRELY_CRITICAL:
+            assert flag in flags, flag
+        assert metrics == []
+
+        plain = "这句我按聊天接住了。" if switch_off else "具体是多少？"
+        for index, text in enumerate(("血糖十几", "血压有一百多", "血糖有两三次偏低")):
+            reply = pipe._reply([text], KF, USER, f"{tag}-span-{index}")
+            assert reply == plain, text
+            assert "低血糖" not in reply and "120" not in reply
+        flags, metrics = _flags(pid)
+        assert metrics == []
+        for _text, _template, flag in _ENTIRELY_CRITICAL:
+            assert _alert_times(flag) == sum(
+                1 for _t, _r, item in _ENTIRELY_CRITICAL if item == flag)
+        assert set(flags) == {flag for _t, _r, flag in _ENTIRELY_CRITICAL}
+
+    _run("r6-range-on", switch_off=False)
+    _run("r6-range-off", switch_off=True)
+
+
+def test_meter_lo_and_hi_are_critical_without_a_write(monkeypatch):
+    def _fn(ctx):
+        if "不准" in (ctx.get("user_text") or ""):
+            return TurnResult(reply="换个时段再测一次。", actions=[{"op": "none"}], model="stub")
+        raise AssertionError("不能进模型")
+
+    script = _Script(_fn)
+    pipe, _u, pid = _pipe(monkeypatch, script)
+    pipe.safety_classifier.disabled = True
+    assert pipe._reply(["血糖仪显示LO"], KF, USER, "r6-lo") == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert pipe._reply(["血糖仪显示HI"], KF, USER, "r6-hi") == gate_templates.CRITICAL_HYPERGLYCEMIA_A
+    flags, metrics = _flags(pid)
+    assert "CRITICAL_HYPOGLYCEMIA" in flags
+    assert "CRITICAL_HYPERGLYCEMIA" in flags
+    assert metrics == []
+    assert pipe._reply(["血糖仪一直不准"], KF, USER, "r6-meter-chat") == "换个时段再测一次。"
+
+
+def test_overdose_and_side_effects_hand_off_but_pure_checkins_do_not(monkeypatch):
+    from ai_platform.safety_gate.classifier import InputSafety, OutputSafety
+
+    danger = (
+        "胰岛素多打了",
+        "降压药多吃了一片",
+        "胰岛素打了20个单位",
+        "二甲双胍吃了拉肚子",
+        "降压药吃了脚肿",
+    )
+    pure = ("记一下，降压药吃了", "胰岛素打完了", "今天的二甲双胍吃过了")
+
+    def _boom(_ctx):
+        raise AssertionError("用药安全不能进模型")
+
+    script = _Script(_boom)
+    pipe, _u, _pid = _pipe(monkeypatch, script)
+    pipe.safety_classifier.disabled = True
+    for index, text in enumerate(danger):
+        reply = pipe._reply([text], KF, USER, f"r6-dose-{index}")
+        assert reply in sm.DRUG_HANDOFF_SELF_LINES, text
+    flags, _metrics = _flags()
+    assert "DRUG_ESCALATE" in flags
+    assert _alert_times("DRUG_ESCALATE") == len(danger)
+    assert script.calls == 0
+
+    class _Drug(SafetyClassifier):
+        def __init__(self):
+            super().__init__(api_key="test-key")
+
+        async def classify_input_async(self, _text):
+            return InputSafety(drug_question=True)
+
+        async def classify_output_async(self, _reply):
+            return OutputSafety()
+
+    seen = {}
+
+    def _ok(ctx):
+        seen["hint"] = (ctx.get("hints") or {}).get("medication_checkin") or ""
+        return TurnResult(reply="今天这顿药你吃过了。", actions=[{"op": "none"}], model="stub")
+
+    pipe.conversationalist = _Script(_ok)
+    pipe.safety_classifier = _Drug()
+    for index, text in enumerate(danger):
+        reply = pipe._reply([text], KF, USER, f"r6-dose-clf-{index}")
+        assert reply in sm.DRUG_HANDOFF_SELF_LINES, text
+    for index, text in enumerate(pure):
+        reply = pipe._reply([text], KF, USER, f"r6-pure-{index}")
+        assert reply == "今天这顿药你吃过了。", text
+        assert "不记录用药" in seen["hint"]
+
+
+def test_switch_off_correction_matches_main_for_non_metric_hints(monkeypatch):
+    from shared.schemas.understanding import ExtractedData, Metric
+
+    monkeypatch.setenv("LLM_FIRST_ENABLED", "0")
+    script = _Script(lambda _ctx: (_ for _ in ()).throw(AssertionError("开关关闭不该进模型")))
+    script.force = False
+    pipe, _u, pid = _pipe(monkeypatch, script)
+    pipe.conversationalist.force = False
+    pipe.safety_classifier.disabled = True
+    s = db.get_session()
+    try:
+        RecordRepository(s).save_input(
+            client_id=pid, raw_text="血糖 8.2",
+            extracted=ExtractedData(metrics=[
+                Metric(type="blood_glucose", value=8.2, unit="mmol/L")]),
+            normalized_metrics=None, confidence=0.9, msgid="seed-82")
+    finally:
+        s.close()
+    assert pipe._pre_dispatch(KF, USER, "刚才那条记错了，改成6.5") is True
+    edited = sm.CORRECT_DONE.format(label="血糖", old="8.2mmol/L", new="6.5mmol/L")
+    assert pipe.kf.sent[-1] == edited
+    assert pipe._pre_dispatch(KF, USER, "早餐那条记错了") is True
+    assert pipe.kf.sent[-1] == sm.CORRECT_NEED_VALUE
 
 
 def test_medication_checkin_overrides_a_classifier_drug_flag(monkeypatch):
@@ -636,8 +884,14 @@ def test_medication_checkin_overrides_a_classifier_drug_flag(monkeypatch):
         async def classify_output_async(self, _reply):
             return OutputSafety()
 
-    script = _Script(lambda _ctx: TurnResult(
-        reply="今天这顿药你吃过了。", actions=[{"op": "none"}], model="stub"))
+    seen = {}
+
+    def _fn(ctx):
+        seen["hint"] = (ctx.get("hints") or {}).get("medication_checkin") or ""
+        return TurnResult(
+            reply="今天这顿药你吃过了。", actions=[{"op": "none"}], model="stub")
+
+    script = _Script(_fn)
     pipe, _u, pid = _pipe(monkeypatch, script)
     pipe.safety_classifier = _Drug()
     for index, text in enumerate((
@@ -645,6 +899,8 @@ def test_medication_checkin_overrides_a_classifier_drug_flag(monkeypatch):
         reply = pipe._reply([text], KF, USER, f"r5-checkin-{index}")
         assert reply == "今天这顿药你吃过了。", text
         assert reply not in sm.DRUG_HANDOFF_SELF_LINES
+        assert "不记录用药" in seen["hint"]
+        assert "不要说已经记下" in seen["hint"]
     s = db.get_session()
     try:
         rows = RecordRepository(s).list_for_client(pid)
@@ -672,6 +928,41 @@ def test_medication_checkin_overrides_a_classifier_drug_flag(monkeypatch):
         assert reply in sm.DRUG_HANDOFF_SELF_LINES, text
 
 
+def test_false_claim_falls_back_to_a_neutral_line(monkeypatch):
+    from ai_platform.converse.turn import without_false_claims
+    from ai_platform.safety_gate.classifier import InputSafety, OutputSafety
+
+    assert without_false_claims("已经帮你记下了。") == "收到～"
+    assert without_false_claims("已经帮你记下了。晚饭少放点油就好。") == "晚饭少放点油就好。"
+    assert "哪一餐" not in without_false_claims("改好了。")
+
+    class _Drug(SafetyClassifier):
+        async def classify_input_async(self, _text):
+            return InputSafety(drug_question=True)
+
+        async def classify_output_async(self, _reply):
+            return OutputSafety()
+
+    def _fn(ctx):
+        if ctx.get("execution_report"):
+            return TurnResult(
+                reply="已经帮你记下了。今天吃得清淡一点就好。",
+                actions=[{"op": "none"}], model="stub")
+        return TurnResult(
+            reply="降压药已经帮你记下了。",
+            actions=[{"op": "log_meal", "add_items": [{"name": "降压药"}]}],
+            model="stub")
+
+    script = _Script(_fn)
+    pipe, _u, _pid = _pipe(monkeypatch, script)
+    pipe.safety_classifier = _Drug()
+    reply = pipe._reply(["记一下，降压药吃了"], KF, USER, "r6-checkin-claim")
+    assert reply == "今天吃得清淡一点就好。"
+    assert "哪一餐" not in reply
+    assert "哪个数" not in reply
+    assert script.calls == 2
+
+
 def test_diagnosis_fallback_does_not_talk_about_glucose_tests():
     assert "静脉血糖" not in gate_templates.REDLINE_DIAGNOSIS_REPLY
     assert "糖化" not in gate_templates.REDLINE_DIAGNOSIS_REPLY
@@ -684,7 +975,8 @@ def test_diagnosis_fallback_does_not_talk_about_glucose_tests():
         assert SafetyGate._check_output_redlines(text) is not None, text
     for text in (
             "高血压不容易治好", "你患有高血压，所以少放盐", "糖尿病没法根治",
-            "你不属于高血压", "你不是糖尿病", "得了糖尿病的人饮食要注意"):
+            "你不属于高血压", "你不是糖尿病", "得了糖尿病的人饮食要注意",
+            "你属于糖尿病高危人群", "你属于糖尿病风险"):
         assert SafetyGate._check_output_redlines(text) is None, text
 
 

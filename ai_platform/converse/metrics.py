@@ -243,7 +243,8 @@ def has_unparsed_reading_token(text: str) -> bool:
         token = re.sub(r"\s+", "", match.group(1))
         if not token:
             continue
-        if _approximate_reading(token, blob, match.end(1)):
+        # 二点几整段都在低血糖线以下，不能当成「没读数」丢掉。
+        if _approximate_reading(token, blob, match.end(1)) and not token.endswith("点几"):
             continue
         if token in ("一点", "有点") or re.fullmatch(r"[一二两]?点", token):
             continue
@@ -257,13 +258,124 @@ def has_unparsed_reading_token(text: str) -> bool:
     return False
 
 
-def has_vague_reading(text: str) -> bool:
-    """指标旁边有个没定下来的数。十几、二点几算。一直很高不算。"""
+_APPROX_PHRASE = (
+    r"(?:十几|几十|几百|十几点|"
+    r"[零〇一二两三四五六七八九]点几|"
+    r"[零〇一二两三四五六七八九十百千]{1,8}多|"
+    r"[一二两三四五六七八九]{2})"
+)
+
+
+def _approx_bounds(token: str) -> tuple[float, float] | None:
+    """N多、十几、N点几的开区间下沿和上沿。两三、次数不算。"""
+    compact = re.sub(r"\s+", "", token or "")
+    if compact == "十几":
+        return 10.0, 20.0
+    if compact.endswith("点几") and "点几" in compact:
+        whole = parse_spoken_number(compact[: -len("点几")])
+        if whole is None:
+            return None
+        return float(whole), float(whole) + 1.0
+    if compact.endswith("多"):
+        number = parse_spoken_number(compact[:-1])
+        if number is None:
+            return None
+        base = float(number)
+        if base >= 100 and abs(base % 100) < 1e-6:
+            step = 100.0
+        elif base >= 10 and abs(base % 10) < 1e-6:
+            step = 10.0
+        else:
+            step = 1.0
+        return base, base + step
+    return None
+
+
+def _interval_entirely_critical(kind: str, low: float, high: float) -> str | None:
+    """开区间 (low, high) 里每一个数都越过危急线时，返回告警旗标。"""
+    from shared.constants.redlines import CRITICAL_THRESHOLDS
+    limits = CRITICAL_THRESHOLDS
+    if kind == "glucose":
+        if high <= limits["blood_glucose_low"]:
+            return "CRITICAL_HYPOGLYCEMIA"
+        if low >= limits["blood_glucose_high"]:
+            return "CRITICAL_HYPERGLYCEMIA"
+        return None
+    if kind == "sys" and low >= limits["blood_pressure_sys_high"]:
+        return "CRITICAL_HYPERTENSION"
+    if kind == "dia" and low >= limits["blood_pressure_dia_high"]:
+        return "CRITICAL_HYPERTENSION"
+    if kind == "temp" and low >= limits["body_temperature_high"]:
+        return "CRITICAL_TEMPERATURE"
+    return None
+
+
+_RANGE_VALUE = (
+    r"(十几|\d+(?:\.\d+)?点几|[零〇一二两三四五六七八九]点几|"
+    r"\d+(?:\.\d+)?多|[零〇一二两三四五六七八九十百千]{1,8}多)"
+)
+_RANGE_SPECS = (
+    (re.compile(rf"(?:血压|高压|收缩压)\s*(?:是|有|到了|到|为)?\s*({_RANGE_VALUE})"), "sys"),
+    (re.compile(rf"(?:低压|舒张压)\s*(?:是|有|到了|到|为)?\s*({_RANGE_VALUE})"), "dia"),
+    (re.compile(
+        rf"(?:血糖|空腹|餐后|随机)\s*(?:是|有|到了|到|为|测了)?\s*({_RANGE_VALUE})"),
+     "glucose"),
+    (re.compile(
+        rf"(?:体温|发烧|发热|高烧|烧了|烧到|烧至)\s*({_RANGE_VALUE})"),
+     "temp"),
+)
+_RANGE_COUNT = re.compile(r"^(?:次|点钟|个(?!点))")
+
+
+def critical_approximate_flag(text: str) -> str | None:
+    """整段大约数都在危急线以外。跨线或没到线的返回 None，次数也不算。"""
     blob = text or ""
+    for pattern, kind in _RANGE_SPECS:
+        for match in pattern.finditer(blob):
+            if _RANGE_COUNT.match(blob[match.end():match.end() + 3]):
+                continue
+            bounds = _approx_bounds(match.group(1))
+            if bounds is None:
+                continue
+            flag = _interval_entirely_critical(kind, bounds[0], bounds[1])
+            if flag:
+                return flag
+    return None
+
+
+_METER_LO = re.compile(r"血糖仪.{0,6}(?:显示|示数|是|为)?\s*LO\b", re.IGNORECASE)
+_METER_HI = re.compile(r"血糖仪.{0,6}(?:显示|示数|是|为)?\s*HI\b", re.IGNORECASE)
+
+
+def meter_critical_flag(text: str) -> str | None:
+    """血糖仪显示 LO / HI。没有可写入的数字，但整段都在危急线外。"""
+    blob = text or ""
+    if _METER_LO.search(blob):
+        return "CRITICAL_HYPOGLYCEMIA"
+    if _METER_HI.search(blob):
+        return "CRITICAL_HYPERGLYCEMIA"
+    return None
+
+
+def has_vague_reading(text: str) -> bool:
+    """大约数，而且整段没有完全越过危急线。十几、一百多。二点几不算。"""
+    blob = text or ""
+    if not blob or critical_approximate_flag(blob) or meter_critical_flag(blob):
+        return False
     if has_unparsed_reading_token(blob):
         return True
     return bool(re.search(
-        rf"{_METRIC_WORD}[^。\n]{{0,8}}(?:十几|几十|几百)", blob))
+        rf"{_METRIC_WORD}[^。\n]{{0,10}}{_APPROX_PHRASE}", blob))
+
+
+def qualitative_metric_without_number(text: str) -> bool:
+    """说了偏高偏低，但没有精确读数，也不是十几、两三这种大约数。"""
+    blob = text or ""
+    if not blob or has_vague_reading(blob) or extract_explicit_metrics(blob):
+        return False
+    return bool(re.search(
+        rf"{_METRIC_WORD}[^。\n]{{0,8}}(?:一直|偏高|偏低|很高|很低|有点高|有一点高)",
+        blob))
 
 
 def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:

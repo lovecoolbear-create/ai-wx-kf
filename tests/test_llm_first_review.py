@@ -938,7 +938,8 @@ def test_claim_without_an_applied_action_is_replaced(monkeypatch):
     _seed_meal()
     before = _diet_item(pid)
     reply = pipe._reply(["补一句备注"], KF, USER, "m-claim")
-    assert reply == sm.ACTION_MISMATCH_REPLY
+    assert reply == "收到～"
+    assert "哪一餐" not in reply
     assert script.calls == 2
     assert _diet_item(pid) == before
 

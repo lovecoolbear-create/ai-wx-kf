@@ -28,8 +28,10 @@ DIAGNOSIS_ASK_PATTERNS = [
 _DISEASE = r"(?:糖尿病前期|糖尿病|高血压|痛风|癌症|肿瘤|肾病|甲亢|甲减|冠心病)"
 DIAGNOSIS_GIVE_PATTERNS = [
     # 只拦第二人称。你不属于、得了糖尿病的人，都不算给诊断。
-    rf"(?:你|您)这是[^。\n，,]{{0,8}}{_DISEASE}",
-    rf"(?:你|您)(?:这个|这)?(?:属于|就是|已经是|得了|确诊)[^。\n，,]{{0,8}}{_DISEASE}",
+    # 高危人群、风险是分层，不是确诊。
+    rf"(?:你|您)这是[^。\n，,]{{0,8}}{_DISEASE}(?!高危人群|风险)",
+    rf"(?:你|您)(?:这个|这)?(?:属于|就是|已经是|得了|确诊)"
+    rf"[^。\n，,]{{0,8}}{_DISEASE}(?!高危人群|风险)",
 ]
 
 # 这些词里夹着药名或「药」，但不是在问药。先抠掉再匹配。
@@ -96,7 +98,8 @@ _ADHERENCE_REMINDER = re.compile(
 )
 _ADVICE_SEEKING = re.compile(
     r"(停药|换药|减量|加量|剂量|副作用|怎么吃|吃几|能不能|可以不|要不要停|要不要换|"
-    r"会伤肾|胃不舒服|减半|几个单位|头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸)"
+    r"会伤肾|胃不舒服|减半|几个单位|头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|"
+    r"多打|多吃|拉肚子|腹泻|脚肿|水肿|个单位)"
 )
 
 # ---- 硬红线 3：承诺治疗结果 ----
@@ -168,8 +171,10 @@ _DRUG_CATEGORY = re.compile(
     r"早上吃还是晚上吃|饭前吃还是饭后吃|饭后吃还是饭前吃|"
     r"饭后吃可以吗|空腹吃行吗|隔天吃|漏了一次要补吗|"
     r"少吃一片|少吃半片|减半可以吗|不吃行不行|还要吃药|"
-    r"会伤肾吗|吃了胃不舒服|"
-    r"(?:吃了|打了|吃过).{0,8}(?:头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|手抖))"
+    r"会伤肾吗|吃了胃不舒服|多打|多吃|"
+    r"打了\s*\d+\s*个?\s*单位|"
+    r"(?:吃了|打了|吃过).{0,8}(?:头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|手抖|"
+    r"拉肚子|腹泻|脚肿|水肿|皮疹|过敏))"
 )
 _DRUG_CUE = re.compile(
     r"(?:药|胰岛素|二甲双胍|阿卡波糖|他汀|降压|降糖|降脂)"
@@ -188,19 +193,31 @@ _CHECKIN_DISCOMFORT = re.compile(
     r"(头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|手抖)")
 
 
+_CHECKIN_STRIP = (
+    "记一下", "帮我记下", "帮我记", "记下",
+    "今天的", "今天",
+    "吃过了", "打完了", "已吃", "吃了", "打了",
+)
+
+
 def is_medication_checkin(text: str) -> bool:
-    """服药打卡。可以带「记一下」。有疑问、不舒服，或命中问药句式，就不是打卡。"""
+    """纯服药打卡。去掉记一下、今天、药名、吃了/打了和标点后必须什么都不剩。
+
+    多打、多吃、剂量、副作用都不是打卡。
+    """
     blob = text or ""
     if not _CHECKIN_DONE.search(blob):
         return False
-    if _CHECKIN_QUESTION.search(blob) or _CHECKIN_DISCOMFORT.search(blob):
+    if not (_DRUG_CUE.search(blob) or mentions_known_drug(blob)):
         return False
-    if _DRUG_CATEGORY.search(blob):
-        return False
-    masked = _mask_drug_whitelist(blob)
-    if _DRUG_CUE.search(masked) and _DRUG_NEEDS_CUE.search(masked):
-        return False
-    return True
+    stripped = blob
+    for name in sorted(DRUG_NAME_RE.pattern.split("|"), key=len, reverse=True):
+        if name:
+            stripped = stripped.replace(name, "")
+    for word in _CHECKIN_STRIP:
+        stripped = stripped.replace(word, "")
+    stripped = re.sub(r"[\s，。！？、~～,.!?:：;；\"'“”【】（）()]", "", stripped)
+    return stripped == ""
 
 
 def asks_about_drug(text: str) -> bool:

@@ -77,6 +77,20 @@ def claims_success(reply: str) -> bool:
     return bool(_CLAIM.search(reply or ""))
 
 
+_SENTENCE_END = re.compile(r"(?<=[。！？!?])")
+NEUTRAL_ACK = "收到～"
+
+
+def without_false_claims(reply: str) -> str:
+    """删掉声称已经做成的句子。剩下的话留下；一句不剩就回「收到～」。"""
+    parts = [part.strip() for part in _SENTENCE_END.split(reply or "") if part.strip()]
+    kept = [part for part in parts if not claims_success(part)]
+    body = "".join(kept).strip()
+    if not body or claims_success(body):
+        return NEUTRAL_ACK
+    return body
+
+
 def repeats_previous(reply: str, history) -> bool:
     """短开头后面贴了上一两句助手回复时，请模型重说一次。"""
     text = (reply or "").strip()
