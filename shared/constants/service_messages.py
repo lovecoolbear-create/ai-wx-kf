@@ -245,6 +245,7 @@ def overwrite_decision(text: str) -> str | None:
 # ---------- S15 纠错撤销 ----------
 CORRECT_NO_RECORD = "最近 1 天内没找到你的打卡记录，没法修改哦～如要改动请先打卡。"
 CORRECT_DELETED = "已撤销你最近的一条打卡记录（不影响其他日期）。如需恢复可重新打卡。"
+UNTYPED_DELETE_REPLY = "你要删的是哪一餐，还是哪个数？说一下，我按那一条来。"
 CORRECT_NEED_VALUE = "好的，要改成多少？直接发个数值我就帮你更新最近这条记录～"
 CORRECT_AMBIGUOUS = "最近这条记录里有多个指标（{names}），你要改哪一项？告诉我指标名或类型即可。"
 CORRECT_NO_MATCH = "最近这条记录里没有「{label}」，没法改哦。要不要撤销整条？回复「撤销」即可。"

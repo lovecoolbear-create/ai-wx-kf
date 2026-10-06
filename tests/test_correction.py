@@ -158,12 +158,10 @@ def test_correct_delete(env):
     _seed_record([{"type": "blood_glucose", "value": 6.5, "unit": "mmol/L"}])
     _say(pipe, "撤销刚才那条", "m1")
     assert kf.sent
-    assert not any("撤销刚才那条" in m for m in kf.sent)
+    assert any("哪一餐" in m for m in kf.sent)
     rec = _latest()
-    assert rec.metrics == []                       # 软删：清空当前指标
-    assert rec.original_metrics and rec.original_metrics[0]["value"] == 6.5
-    assert rec.raw_text.startswith("[已撤销]")       # 留痕可审计
-    assert rec.edited_at is not None
+    assert rec.metrics[0]["value"] == 6.5
+    assert not (rec.raw_text or "").startswith("[已撤销]")
 
 
 def test_correct_ambiguous_multiple_metrics(env):

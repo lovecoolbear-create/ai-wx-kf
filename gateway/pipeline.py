@@ -89,6 +89,19 @@ _METRIC_LABEL_CN = {
     "weight": "体重",
     "heart_rate": "心率", "sleep_duration": "睡眠时长", "body_temperature": "体温",
 }
+def _value_plausible(item) -> bool:
+    """超出生理范围的数可以告警，但不能写进档案。"""
+    from shared.schemas.understanding import PLAUSIBLE_RANGES
+    rng = PLAUSIBLE_RANGES.get(getattr(item, "type", None))
+    if rng is None:
+        return True
+    try:
+        value = float(item.value)
+    except (TypeError, ValueError):
+        return False
+    return rng[0] <= value <= rng[1]
+
+
 _SLOT_LABEL_CN = {
     "breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐", "snack": "加餐",
     "diet": "这餐", "recent_meal": "刚才那餐", "latest": "刚才那条",
@@ -242,6 +255,10 @@ class KfPipeline(TurnSupport):
         self._pending_overwrite: dict[tuple[str, str], dict] = {}
         # 模糊意图待确认（纯图疑似运动/饮食）：{(open_kfid, uid): pending}
         self._pending_confirm: dict[tuple[str, str], dict] = {}
+        # 到达时已经分过类的原文。合批时直接用，不再打第二次。
+        self._input_safety_cache: dict[tuple[str, str], object] = {}
+        # 到达时已经发出的危急模板。合批不能再发一遍。
+        self._early_critical: dict[tuple[str, str], str] = {}
         # 产品入库口令后等待照片：{(open_kfid, uid): expire_ts}
         self._product_ingest_wait: dict[tuple[str, str], float] = {}
         init_db()  # 开发期自动建表
@@ -311,6 +328,9 @@ class KfPipeline(TurnSupport):
             if self._pre_dispatch(
                     open_kfid, external_userid, text, input_safety=safety):
                 return  # 身份披露 / 授权门已处理，不进正常链路
+            if safety is not None:
+                self._input_safety_cache[(external_userid, text)] = safety
+            self._send_critical_now(open_kfid, external_userid, text, msgid)
             self._log_incoming(open_kfid, external_userid, text)
             await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
                 type="text", content=text, timestamp=time.time(), msg_id=msgid))
@@ -429,6 +449,9 @@ class KfPipeline(TurnSupport):
             if self._pre_dispatch(
                     open_kfid, external_userid, text, input_safety=safety):
                 return
+            if safety is not None:
+                self._input_safety_cache[(external_userid, text)] = safety
+            self._send_critical_now(open_kfid, external_userid, text, msgid)
             self._log_incoming(open_kfid, external_userid, text, "voice_asr")
             await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
                 type="voice_asr", content=text,
@@ -786,6 +809,10 @@ class KfPipeline(TurnSupport):
                 # 关掉 LLM-first 时，纠错/撤销回到主线的短回执。开着时交给模型。
                 # 所有/全部删除是代码门，确认也不会删。
                 if not self._llm_first_engaged(external_userid):
+                    # 危急先于批量删除。只是多一道安全，不能把低血糖拦成「不能全删」。
+                    if self._critical_before_shortcut(
+                            text, external_userid, input_safety=input_safety):
+                        return False
                     history = msglog.recent_dialog(external_userid)
                     blocked = self._refuse_bulk(
                         text, history, msglog, AlertRepository(session),
@@ -793,9 +820,6 @@ class KfPipeline(TurnSupport):
                     if blocked:
                         self._send(open_kfid, external_userid, blocked)
                         return True
-                    if self._critical_before_shortcut(
-                            text, external_userid, input_safety=input_safety):
-                        return False
                 if not self._llm_first_engaged(external_userid):
                     if self._legacy_correction_dispatch(
                             open_kfid, external_userid, text, profile, session,
@@ -864,8 +888,11 @@ class KfPipeline(TurnSupport):
         if len(texts) > 1:
             logger.info("防抖合批: %d 条 -> %s", len(texts), batch.external_userid[:8])
         turn = TurnContext()
-        if self._llm_first_engaged(batch.external_userid):
-            user_line = user_text_only(texts) or "\n".join(texts)
+        user_line = user_text_only(texts) or "\n".join(texts)
+        cached = self._reuse_input_safety(batch.external_userid, texts, user_line)
+        if cached is not None:
+            turn.input_safety = cached
+        elif self._llm_first_engaged(batch.external_userid):
             turn.input_safety = await self._await_input_classifier(user_line)
         try:
             reply = await self._reply_async(
@@ -873,6 +900,8 @@ class KfPipeline(TurnSupport):
         except Exception:
             logger.exception("合批处理失败 -> %s", batch.external_userid[:8])
             reply = self._fallback_reply(list(turn.saved)) or sm.LLM_TEMP_UNAVAILABLE
+        reply = self._drop_already_sent_critical(
+            batch.external_userid, first_msgid, user_line, reply)
         if reply:
             self._send(batch.open_kfid, batch.external_userid, reply)
 
@@ -952,6 +981,10 @@ class KfPipeline(TurnSupport):
                 external_userid=external_userid, msgid=msgid, turn=turn,
                 allow_classifier=llm_on)
             if early:
+                meal_ack = self._acknowledge_pending_meal(
+                    key, user_line, profile, records, msgid)
+                if meal_ack:
+                    early = early.rstrip() + "\n" + meal_ack
                 return early
             pending_c = self._pending_confirm.pop(key, None)
             if pending_c is not None and not redline_now:
@@ -1110,6 +1143,14 @@ class KfPipeline(TurnSupport):
                 user_line, history, msglog, alerts, open_kfid, external_userid)
             if blocked:
                 return blocked
+            from shared.utils.correction import detect_correction, names_record_type
+            delete_spec = detect_correction(user_line)
+            if (delete_spec is not None and delete_spec.action == "delete"
+                    and not names_record_type(delete_spec.metric_hint)):
+                reply = sm.UNTYPED_DELETE_REPLY
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="delete_unclear")
+                return reply
             current = set(texts)
             session_summary = "\n".join(
                 f"{'客户' if m.direction == 'in' else '助手'}: "
@@ -1755,6 +1796,127 @@ class KfPipeline(TurnSupport):
         if failed and err:
             self._alert_provider_once(alerts, open_kfid, external_userid, user_line)
 
+    def _reuse_input_safety(self, external_userid: str, texts: list[str], user_line: str):
+        """合批时用到达时的分类结果。一条消息不再打第二次。"""
+        from ai_platform.safety_gate.classifier import InputSafety
+        cache = self._input_safety_cache
+        direct = cache.pop((external_userid, user_line), None)
+        if direct is not None:
+            return direct
+        parts = []
+        for text in texts:
+            item = cache.pop((external_userid, text), None)
+            if item is None:
+                return None
+            parts.append(item)
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+        return InputSafety(
+            critical_metric=[
+                row for part in parts for row in (part.critical_metric or [])],
+            critical_symptom=any(part.critical_symptom for part in parts),
+            drug_question=any(part.drug_question for part in parts),
+            drug_mention_diet_only=all(
+                part.drug_mention_diet_only for part in parts),
+            subject_is_self=all(part.subject_is_self for part in parts),
+            failed=all(part.failed for part in parts),
+        )
+
+    def _send_critical_now(self, open_kfid: str, external_userid: str,
+                           text: str, msgid: str) -> None:
+        """正则已经能判定的危急，不等 5 秒合批窗口。"""
+        session = get_session()
+        try:
+            profile = ClientRepository(session).get_or_create(
+                external_userid, open_kfid)
+            if profile.consented_at is None:
+                return
+            mode = getattr(profile, "service_mode", None)
+        finally:
+            session.close()
+        reply = self._regex_critical_reply(text, service_mode=mode)
+        if not reply:
+            return
+        self._send(open_kfid, external_userid, reply)
+        self._early_critical[(external_userid, msgid or text)] = reply
+
+    def _regex_critical_reply(self, text: str, *, service_mode: str | None) -> str | None:
+        from ai_platform.safety_gate.gate import _CRITICAL_SYMPTOM
+        from ai_platform.safety_gate import templates as gate_templates
+        subject = self._customer_is_subject(text, None)
+        drug = self._drug_question(text, None)
+        if _CRITICAL_SYMPTOM.search(text or ""):
+            return self._shape_critical_reply(
+                gate_templates.REDLINE_EMERGENCY_REPLY, flag="REDLINE_EMERGENCY",
+                subject=subject, drug=drug, service_mode=service_mode)
+        rows = extract_explicit_metrics(text or "")
+        normalized, _allowed = self._normalize_explicit(rows)
+        critical = self.gate._check_critical(normalized) if normalized else None
+        if critical is None:
+            return None
+        return self._shape_critical_reply(
+            critical.reply, flag=(critical.alerts or [""])[0],
+            subject=subject, drug=drug, service_mode=service_mode)
+
+    @staticmethod
+    def _shape_critical_reply(reply: str, *, flag: str, subject: bool,
+                              drug: bool, service_mode: str | None) -> str:
+        from ai_platform.safety_gate import templates as gate_templates
+        text = reply or ""
+        if not subject:
+            text = gate_templates.FAMILY_CRITICAL.get(flag) or text
+        if drug:
+            line = (gate_templates.DRUG_FOLLOWUP_ADVISOR
+                    if service_mode == "advisor_bound"
+                    else gate_templates.DRUG_FOLLOWUP_SELF)
+            if line not in text:
+                text = text.rstrip() + "\n" + line
+        return text
+
+    def _drop_already_sent_critical(self, external_userid: str, msgid: str,
+                                    user_line: str, reply: str | None) -> str:
+        sent = self._early_critical.pop((external_userid, msgid), None)
+        if sent is None:
+            sent = self._early_critical.pop((external_userid, user_line), None)
+        if not reply or not sent:
+            return reply or ""
+        if reply == sent:
+            return ""
+        if reply.startswith(sent):
+            return reply[len(sent):].strip()
+        return reply
+
+    def _acknowledge_pending_meal(self, key, user_line, profile, records,
+                                  msgid: str) -> str | None:
+        """危急句里的「记下」仍要确认挂起的那餐，不能只留血糖。"""
+        from shared.schemas.understanding import DietItem, ExtractedData
+        from shared.utils.confirm_intent import confirm_decision
+        pending = self._pending_confirm.get(key)
+        if not pending or pending.get("kind") != "diet":
+            return None
+        decision = confirm_decision(user_line or "")
+        if decision == "no":
+            self._pending_confirm.pop(key, None)
+            return None
+        if decision != "yes":
+            return None
+        self._pending_confirm.pop(key, None)
+        item = pending.get("diet_item") or "饮食"
+        meal_msgid = pending.get("msgid") or ""
+        if meal_msgid and meal_msgid == msgid:
+            meal_msgid = meal_msgid + "-meal"
+        records.save_input(
+            client_id=profile.id,
+            raw_text=pending.get("raw_text") or user_line,
+            extracted=ExtractedData(diet=[DietItem(item=item)]),
+            normalized_metrics=[],
+            confidence=0.8,
+            msgid=meal_msgid or None,
+        )
+        return sm.CONFIRM_LOG_DONE_SHORT
+
     def _reply_if_critical(self, *, user_line, profile, records, msglog, alerts,
                            open_kfid, external_userid, msgid, turn: TurnContext,
                            allow_classifier: bool) -> str | None:
@@ -1775,7 +1937,10 @@ class KfPipeline(TurnSupport):
                 alerts.raise_alerts(
                     open_kfid, external_userid, ["DRUG_ESCALATE"],
                     ["drug_after_critical_symptom"], user_line)
-            reply = gate_templates.REDLINE_EMERGENCY_REPLY
+            reply = self._shape_critical_reply(
+                gate_templates.REDLINE_EMERGENCY_REPLY, flag="REDLINE_EMERGENCY",
+                subject=self._customer_is_subject(user_line, clf),
+                drug=drug, service_mode=getattr(profile, "service_mode", None))
             msglog.log(open_kfid, external_userid, "out", reply,
                        gate_action="symptom_alert")
             return reply
@@ -1794,7 +1959,10 @@ class KfPipeline(TurnSupport):
                 alerts.raise_alerts(
                     open_kfid, external_userid, ["DRUG_ESCALATE"],
                     ["drug_after_unparsed_critical"], user_line)
-            reply = gate_templates.REDLINE_EMERGENCY_REPLY
+            reply = self._shape_critical_reply(
+                gate_templates.REDLINE_EMERGENCY_REPLY, flag="REDLINE_EMERGENCY",
+                subject=self._customer_is_subject(user_line, clf),
+                drug=drug, service_mode=getattr(profile, "service_mode", None))
             msglog.log(open_kfid, external_userid, "out", reply,
                        gate_action="symptom_alert")
             logger.info("分类器危急但抽不出数字，仍告警 -> %s", external_userid[:8])
@@ -1804,6 +1972,7 @@ class KfPipeline(TurnSupport):
         subject = self._customer_is_subject(user_line, clf if allow_classifier else None)
         if subject:
             own = self._drop_nonself(user_line, normalized, clf if allow_classifier else None)
+            own = [item for item in own if _value_plausible(item)]
             if own:
                 self._save_normalized_metrics(
                     records, profile, user_line, msgid, own)
@@ -1817,11 +1986,15 @@ class KfPipeline(TurnSupport):
             alerts.raise_alerts(
                 open_kfid, external_userid, ["DRUG_ESCALATE"],
                 ["drug_after_critical_metric"], user_line)
-        msglog.log(open_kfid, external_userid, "out", critical.reply,
+        reply = self._shape_critical_reply(
+            critical.reply, flag=(critical.alerts or [""])[0],
+            subject=subject, drug=drug,
+            service_mode=getattr(profile, "service_mode", None))
+        msglog.log(open_kfid, external_userid, "out", reply,
                    gate_action="critical_metric")
         logger.info("危急值在模型之前处理 -> %s saved=%s",
                     external_userid[:8], subject)
-        return critical.reply
+        return reply
 
     def _llm_input_guard(self, *, user_line, history, profile, records,
                          msglog, alerts, open_kfid, external_userid, msgid,
@@ -2009,7 +2182,7 @@ class KfPipeline(TurnSupport):
             persisted_metrics=saved, utterance_metrics=utterance,
             focus_meal_id=focus_meal_id, extra_hints=extra or None)
         try:
-            turn = self.conversationalist.complete(ctx)
+            turn = await asyncio.to_thread(self.conversationalist.complete, ctx)
         except Exception:
             logger.exception("对话层异常 -> %s", external_userid[:8])
             turn = None
@@ -2040,13 +2213,13 @@ class KfPipeline(TurnSupport):
         from ai_platform.converse.turn import echoes_user, repeats_previous
         reply = guard_reply(turn.reply, user_line)
         if repeats_previous(reply, history):
-            rewritten = self._ask_rewrite(
+            rewritten = await self._ask_rewrite(
                 ctx, "上一句和你刚发给客户的那条太像了。换一种说法，不要把上一条再贴一遍。")
             if rewritten is not None and not repeats_previous(rewritten.reply, history):
                 turn = rewritten
                 reply = guard_reply(turn.reply, user_line)
         if echoes_user(reply, user_line):
-            rewritten = self._ask_rewrite(
+            rewritten = await self._ask_rewrite(
                 ctx, "不要复读客户原句，用自己的话重说这一句。")
             if rewritten and not echoes_user(rewritten.reply, user_line):
                 turn = rewritten
@@ -2073,7 +2246,7 @@ class KfPipeline(TurnSupport):
             drug_note = (
                 "不要提到药名，也不要说药有什么作用。"
                 if flag == "REDLINE_DRUG_ADVICE" else "")
-            rewritten = self._ask_rewrite(
+            rewritten = await self._ask_rewrite(
                 ctx,
                 f"上一句触了{flag}。换种说法，不要诊断、不要改剂量、不要让人吃药、"
                 f"不要承诺治好。{drug_note}")
@@ -2095,9 +2268,11 @@ class KfPipeline(TurnSupport):
                             external_userid[:8], flag)
                 return template
 
+        from shared.utils.correction import names_record_type
         spec = detect_correction(user_line)
         allow_revoke = bool(
-            spec is not None and spec.action == "delete" and spec.metric_hint)
+            spec is not None and spec.action == "delete"
+            and names_record_type(spec.metric_hint))
         if spec is not None and spec.action == "delete" and not spec.metric_hint:
             extra["revoke_unclear"] = "没有说清要删哪一类。问清楚，不要撤销最新一条。"
         meals = ctx.get("recent_meals") or []
@@ -2167,7 +2342,7 @@ class KfPipeline(TurnSupport):
                                + "。不要说记下、改好、删掉、加上或改成了。问清楚要改哪一餐或哪个数。",
             }
             try:
-                second = self.conversationalist.complete(ctx)
+                second = await asyncio.to_thread(self.conversationalist.complete, ctx)
             except Exception:
                 second = None
             if second is not None and not second.failed:
@@ -2200,11 +2375,11 @@ class KfPipeline(TurnSupport):
                     external_userid[:8], report.applied, report.skipped)
         return reply
 
-    def _ask_rewrite(self, ctx: dict, instruction: str):
+    async def _ask_rewrite(self, ctx: dict, instruction: str):
         nxt = dict(ctx)
         nxt["rewrite_request"] = instruction
         try:
-            turn = self.conversationalist.complete(nxt)
+            turn = await asyncio.to_thread(self.conversationalist.complete, nxt)
         except Exception:
             logger.exception("改写请求失败")
             return None
@@ -2361,8 +2536,12 @@ class KfPipeline(TurnSupport):
         if c_rec is None:
             reply = sm.CORRECT_NO_RECORD
         elif cspec.action == "delete":
-            RecordRepository(session).soft_delete_record(c_rec)
-            reply = sm.CORRECT_DELETED
+            from shared.utils.correction import names_record_type
+            if not names_record_type(cspec.metric_hint):
+                reply = sm.UNTYPED_DELETE_REPLY
+            else:
+                RecordRepository(session).soft_delete_record(c_rec)
+                reply = sm.CORRECT_DELETED
         else:
             target, dia_target = _pick_metric_targets(c_rec.metrics, cspec.metric_hint)
             if target is None and not cspec.metric_hint:
@@ -2511,8 +2690,10 @@ class KfPipeline(TurnSupport):
 
     @staticmethod
     def _recording_a_drug(user_line: str) -> bool:
-        """让记下药名：不能写进饮食。"""
-        from shared.constants.redlines import mentions_known_drug
+        """让记下药名：不能写进饮食。已经吃了的打卡不是在建档。"""
+        from shared.constants.redlines import is_adherence_reminder, mentions_known_drug
+        if is_adherence_reminder(user_line or ""):
+            return False
         if not re.search(r"记下|记一下|帮我记", user_line or ""):
             return False
         return mentions_known_drug(user_line or "")

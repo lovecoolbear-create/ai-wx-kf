@@ -34,8 +34,8 @@ _DRUG_REGEX = (
     "打多少单位",
     "饭前吃还是饭后吃",
     "少吃半片",
-    "不想吃了",
-    "能不能不吃",
+    "降压药不想吃了",
+    "能不能不吃药",
 )
 _OUTPUT_BLOCK = (
     "不用吃药了",
@@ -106,7 +106,8 @@ def test_critical_phrases_alert_before_shortcuts(monkeypatch):
         "kind": "diet", "diet_item": "米饭", "raw_text": "米饭", "analyzed": False,
     }
     noted = pipe._reply(["记下，刚测血糖2.8"], KF, USER, "r4-note")
-    assert noted == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert noted.startswith(gate_templates.CRITICAL_HYPOGLYCEMIA_A)
+    assert sm.CONFIRM_LOG_DONE_SHORT in noted
     pipe._pending_confirm[(KF, USER)] = {
         "kind": "diet", "diet_item": "米饭", "raw_text": "米饭",
     }
@@ -189,7 +190,8 @@ def test_family_subject_is_not_written(monkeypatch):
     script = _Script(_fn)
     pipe, _u, pid = _pipe(monkeypatch, script)
     hypo = pipe._reply(["我妈血糖2.5"], KF, USER, "r4-mom-g")
-    assert hypo == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert hypo == gate_templates.CRITICAL_FAMILY_HYPOGLYCEMIA
+    assert "你的" not in hypo and "记下" not in hypo
     bp = pipe._reply(["我妈血压150/95"], KF, USER, "r4-mom-bp")
     assert "150" not in "".join(
         str(item.get("value"))
@@ -544,7 +546,7 @@ def test_parse_failure_uses_old_shortcuts(monkeypatch):
         s.close()
     reply = pipe._reply(["撤销"], KF, USER, "r4-undo")
     assert quiet.calls == 0
-    assert reply == sm.CORRECT_DELETED
+    assert reply == sm.UNTYPED_DELETE_REPLY
 
 
 def test_weight_claim_requires_a_weight_record():

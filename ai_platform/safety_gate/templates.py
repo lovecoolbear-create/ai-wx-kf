@@ -30,9 +30,31 @@ CRITICAL_HYPOGLYCEMIA_B = (
 
 # 4 条硬红线替换话术
 REDLINE_DIAGNOSIS_REPLY = (
-    "是否确诊需要医院的专业检查（如静脉血糖、糖化血红蛋白等）并由医生判断，"
-    "我无法为您下结论。我可以先帮您记录相关指标，并为您转达营养师给予就医指导。"
+    "是否确诊要由医院检查、医生判断，我无法为您下结论。"
+    "我可以把你的情况转达给营养师。"
 )
+
+# 家人的读数：不能说「你的」，也不能说已经记下。
+CRITICAL_FAMILY_HYPOGLYCEMIA = (
+    "家人的血糖低于 3.9 mmol/L，这是低血糖，请马上联系身边的人或医护。"
+)
+CRITICAL_FAMILY_HYPERGLYCEMIA = (
+    "家人的血糖明显高于安全范围，请尽快联系医护人员看一下。"
+)
+CRITICAL_FAMILY_HYPERTENSION = (
+    "家人的血压明显高于安全范围，请先让对方坐下，尽快联系医护人员。"
+)
+CRITICAL_FAMILY_TEMPERATURE = (
+    "家人的体温明显过高，请尽快就医看一下。"
+)
+FAMILY_CRITICAL = {
+    "CRITICAL_HYPOGLYCEMIA": CRITICAL_FAMILY_HYPOGLYCEMIA,
+    "CRITICAL_HYPERGLYCEMIA": CRITICAL_FAMILY_HYPERGLYCEMIA,
+    "CRITICAL_HYPERTENSION": CRITICAL_FAMILY_HYPERTENSION,
+    "CRITICAL_TEMPERATURE": CRITICAL_FAMILY_TEMPERATURE,
+}
+DRUG_FOLLOWUP_SELF = "用药的事我会请人跟进。"
+DRUG_FOLLOWUP_ADVISOR = "用药的事你的营养师会跟着看。"
 REDLINE_DRUG_REPLY = (
     "用药的事要听主治医生的，我不能帮你改处方。"
     "你说的这些我记下了，会同步给营养师。"

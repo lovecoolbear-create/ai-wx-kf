@@ -46,6 +46,18 @@ _METRIC_HINTS = [
 ]
 
 
+# 「刚才那条」没有说是饭还是血糖。这种提示不能拿去删。
+CONCRETE_REVOKE_HINTS = frozenset({
+    "blood_glucose", "blood_pressure", "weight", "heart_rate",
+    "sleep_duration", "body_temperature", "breakfast", "lunch", "dinner",
+    "recent_meal", "diet", "exercise", "uric_acid", "blood_lipid_tc",
+})
+
+
+def names_record_type(hint: str | None) -> bool:
+    return (hint or "") in CONCRETE_REVOKE_HINTS
+
+
 @dataclass
 class CorrectionSpec:
     action: str              # delete / modify

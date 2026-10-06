@@ -243,13 +243,13 @@ def test_revoke_drops_the_latest_record(monkeypatch):
     pipe, _u, pid = _pipe(monkeypatch, script)
     _seed_meal()
     reply = pipe._reply(["删掉刚才那条"], KF, USER, "m-del")
-    assert "删掉刚才那条" not in reply
+    assert reply == sm.UNTYPED_DELETE_REPLY
+    assert script.calls == 0
     s = db.get_session()
     try:
         rec = RecordRepository(s).latest_logged(pid, hours=6, kind="diet")
-        assert rec is None
-        raw = RecordRepository(s).list_for_client(pid)[0].raw_text
-        assert raw.startswith("[已撤销]")
+        assert rec is not None
+        assert not (rec.raw_text or "").startswith("[已撤销]")
     finally:
         s.close()
 

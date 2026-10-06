@@ -294,8 +294,10 @@ def test_critical_and_drug_in_one_sentence_sends_the_emergency_first(monkeypatch
     pipe, understander, pid = _pipe(monkeypatch, script)
     faint = pipe._reply(["晕倒了，要不要吃药"], KF, USER, "m-faint-drug")
     hypo = pipe._reply(["血糖2.8了，降糖药要停吗"], KF, USER, "m-hypo-drug")
-    assert faint == gate_templates.REDLINE_EMERGENCY_REPLY
-    assert hypo == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert faint.startswith(gate_templates.REDLINE_EMERGENCY_REPLY)
+    assert gate_templates.DRUG_FOLLOWUP_SELF in faint
+    assert hypo.startswith(gate_templates.CRITICAL_HYPOGLYCEMIA_A)
+    assert gate_templates.DRUG_FOLLOWUP_SELF in hypo
     assert script.calls == 0
     assert understander.calls == 0
     s = db.get_session()

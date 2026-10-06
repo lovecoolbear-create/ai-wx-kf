@@ -575,18 +575,7 @@ def _revoke(profile, records, metric_hint: str | None, msgid: str = "") -> bool:
     if msgid and _revoke_already_done(records, profile.id, msgid):
         return True
     hint = metric_hint or ""
-    if not hint:
-        return False
-    if hint == "latest":
-        for rec in records.list_for_client(profile.id, limit=20):
-            if rec.client_id != profile.id or not _within_revoke_window(rec):
-                continue
-            if is_revoked_record(rec):
-                continue
-            records.soft_delete_record(rec)
-            _remember_revoke_msgid(rec, msgid)
-            records.s.commit()
-            return True
+    if not hint or hint == "latest":
         return False
     if hint in _MEAL_SLOTS or hint in ("diet", "recent_meal"):
         for rec in records.list_for_client(profile.id, limit=20):

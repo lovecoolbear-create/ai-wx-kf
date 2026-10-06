@@ -15,8 +15,13 @@ _CN_DIGIT = {
 }
 _CN_UNIT = {"十": 10, "百": 100, "千": 1000}
 _CN_INT = r"[零〇一二两三四五六七八九十百千]"
+# 单个「一/两/十/百/千」不是完整读数。「一直」「两次」「十几」「千万」都不能当数字。
 _NUM_TOKEN = (
-    rf"(?:\d+\s*点\s*\d+|{_CN_INT}+点{_CN_INT}+|{_CN_INT}+|\d+(?:\.\d+)?)"
+    rf"(?:\d+\s*点\s*\d+|{_CN_INT}+点{_CN_INT}+|{_CN_INT}{{2,}}|\d+(?:\.\d+)?)"
+)
+_READING_PREFIX = re.compile(
+    r"(?:血糖|血压|高压|收缩压|低压|舒张压|体温|发烧|发热|高烧|"
+    r"烧了|烧到|烧至|空腹|餐后|随机|测了|到了|是|到|有|为)\s*$"
 )
 
 
@@ -85,6 +90,27 @@ def parse_spoken_number(token: str) -> float | None:
     return None if _spoken_int(text) is None else float(_spoken_int(text))
 
 
+def _complete_chinese_number(token: str) -> bool:
+    """完整的中文读数。单独一个「一」或「十」不算。"""
+    compact = re.sub(r"\s+", "", token or "")
+    if not compact or not re.search(rf"{_CN_INT}", compact):
+        return True
+    if "点" in compact:
+        left, right = compact.split("点", 1)
+        return bool(left and right)
+    return len(compact) >= 2
+
+
+def _chinese_reading_context(text: str, start: int, token: str) -> bool:
+    """中文数字只认指标名后面，或「是/到/有/测了」后面。"""
+    if not re.search(rf"{_CN_INT}", token or ""):
+        return True
+    if not _complete_chinese_number(token):
+        return False
+    prefix = (text or "")[max(0, start - 12):start]
+    return bool(_READING_PREFIX.search(prefix))
+
+
 def text_has_value(text: str, value: float) -> bool:
     """原句里有没有这个数。支持阿拉伯数字、N度M、中文数字。"""
     compact = re.sub(r"\s+", "", text or "")
@@ -102,6 +128,8 @@ def text_has_value(text: str, value: float) -> bool:
             return True
     for match in re.finditer(
             rf"{_CN_INT}+(?:点{_CN_INT}+)?|\d+点\d+", compact):
+        if not _complete_chinese_number(match.group(0)):
+            continue
         parsed = parse_spoken_number(match.group(0))
         if parsed is not None and abs(parsed - float(value)) < 0.051:
             return True
@@ -223,6 +251,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
         for match in re.finditer(pattern, text, re.IGNORECASE):
             if _number_is_duration(text, match, 1) or _number_is_quantity(text, match, 1):
                 continue
+            if not _chinese_reading_context(text, match.start(1), match.group(1)):
+                continue
             value = _capture_number(match.group(1))
             if value is None:
                 continue
@@ -243,6 +273,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
     for match in re.finditer(
             rf"(?:血压|高压|收缩压)\s*(?:是|有|到了|为)?\s*({_NUM_TOKEN})(?!\s*[/／])",
             text):
+        if not _chinese_reading_context(text, match.start(1), match.group(1)):
+            continue
         value = _capture_number(match.group(1))
         if value is None:
             continue
@@ -250,6 +282,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
             "blood_pressure_sys", value, "mmHg"))
     for match in re.finditer(
             rf"(?:低压|舒张压)\s*(?:是|有|到了|为)?\s*({_NUM_TOKEN})", text):
+        if not _chinese_reading_context(text, match.start(1), match.group(1)):
+            continue
         value = _capture_number(match.group(1))
         if value is None:
             continue
@@ -261,6 +295,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
             rf"\s*(?:℃|°C|度)?\s*(\d|[零〇一二两三四五六七八九])?",
             text):
         if _number_is_duration(text, match, 1):
+            continue
+        if not _chinese_reading_context(text, match.start(1), match.group(1)):
             continue
         value = _capture_number(match.group(1))
         if value is None:

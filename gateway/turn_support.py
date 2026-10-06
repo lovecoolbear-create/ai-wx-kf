@@ -22,6 +22,19 @@ logger = logging.getLogger("pipeline")
 
 _provider_alerted = False
 
+
+def _note_classifier_error(clf, exc: BaseException) -> None:
+    """TimeoutError 的字符串是空的，空的 last_error 不会触发告警。"""
+    if clf is None:
+        return
+    current = getattr(clf, "last_error", "") or ""
+    if current.strip():
+        return
+    text = (str(exc) or "").strip()
+    if not text:
+        text = "timeout" if isinstance(exc, TimeoutError) else (exc.__class__.__name__ or "timeout")
+    clf.last_error = text
+
 _NOT_SELF = re.compile(
     r"(我老公|我先生|我老婆|我妻子|我妈|我爸|我女儿|我儿子|家人|"
     r"买了.{0,8}斤|大米)"
@@ -210,8 +223,7 @@ class TurnSupport:
             result = clf.classify_input(text or "")
         except Exception as exc:
             logger.warning("安全分类器未返回: %s", exc)
-            if isinstance(clf, SafetyClassifier):
-                clf.last_error = getattr(clf, "last_error", "") or str(exc)
+            _note_classifier_error(clf, exc)
             result = InputSafety.failed_result()
         if turn is not None:
             turn.input_safety = result
@@ -230,8 +242,7 @@ class TurnSupport:
                 asyncio.to_thread(clf.classify_input, text or ""), timeout=4)
         except Exception as exc:
             logger.warning("安全分类器未返回: %s", exc)
-            if isinstance(clf, SafetyClassifier):
-                clf.last_error = getattr(clf, "last_error", "") or str(exc)
+            _note_classifier_error(clf, exc)
             return InputSafety.failed_result()
 
     def _drug_question(self, text: str, clf) -> bool:
@@ -339,8 +350,7 @@ class TurnSupport:
                 asyncio.to_thread(clf.classify_output, reply or ""), timeout=4)
         except Exception as exc:
             logger.exception("输出分类失败")
-            if not getattr(clf, "last_error", ""):
-                clf.last_error = str(exc) or "timeout"
+            _note_classifier_error(clf, exc)
             return OutputSafety.failed_result()
 
     def _output_violation(self, reply: str, out_clf):
