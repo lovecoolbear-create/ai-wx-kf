@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -28,7 +29,10 @@ from ai_platform.converse.context import (
 )
 from ai_platform.converse.executor import execute_actions
 from ai_platform.converse.metrics import extract_explicit_metrics
-from ai_platform.converse.turn import Conversationalist, claims_success, guard_reply
+from ai_platform.converse.turn import (
+    Conversationalist, claims_success, guard_reply, unmet_claims,
+)
+from ai_platform.safety_gate.classifier import SafetyClassifier
 from ai_platform.generate.generator import ReplyGenerator
 from ai_platform.safety_gate.gate import ClientContext, SafetyGate
 from ai_platform.safety_gate import templates as gate_templates
@@ -60,6 +64,12 @@ from shared.utils.photo_intent import (
     meal_slot_from_texts, meal_vl_preferred, user_text_only, wants_explicit_log,
 )
 
+from gateway.turn_support import (
+    TurnSupport, legacy_food_name, rewrite_logged_glucose,
+)
+from gateway.turn_support import mark_turn_processed as _mark_turn_processed
+from gateway.turn_support import succeeded_claim_types as _succeeded_claim_types
+from gateway.turn_support import turn_already_processed as _turn_already_processed
 from .debounce.debouncer import (
     BufferedMessage, Debouncer, InMemoryBackend, MessageBatch,
 )
@@ -86,13 +96,12 @@ _CONTEXT_SENSITIVE = {"blood_glucose", "blood_pressure", "heart_rate"}
 
 
 def _without_advisor_ack(reply: str) -> str:
-    """自用客户不听到「已转达顾问」。"""
+    """自用客户不听到「已转达顾问」。整句都是这句时留空，不另编症状。"""
     text = reply or ""
     if "已转达顾问" not in text:
         return text
     kept = [line for line in text.splitlines() if "已转达顾问" not in line]
-    cleaned = "\n".join(kept).strip()
-    return cleaned or "我先按你说的接着看。你要是还晕，跟我说下从什么时候开始的。"
+    return "\n".join(kept).strip()
 
 
 def _fmt_num(v) -> str:
@@ -186,7 +195,7 @@ class CursorStore:
         self.path.write_text(json.dumps(data), encoding="utf-8")
 
 
-class KfPipeline:
+class KfPipeline(TurnSupport):
     def __init__(self, kf: KfClient, cursor_store: Optional[CursorStore] = None,
                  understander: Optional[Understander] = None,
                  gate: Optional[SafetyGate] = None,
@@ -202,6 +211,7 @@ class KfPipeline:
         if isinstance(self.understander, Understander):
             model_key = getattr(self.understander, "api_key", "") or ""
         self.conversationalist = Conversationalist(api_key=model_key)
+        self.safety_classifier = SafetyClassifier(api_key=model_key)
         self.voice_asr = voice_asr or VoiceAsr(api_key=model_key)
         if report_extractor is None:
             from ai_platform.understand.report_ocr import ReportExtractor
@@ -217,6 +227,8 @@ class KfPipeline:
         self._pending_confirm: dict[tuple[str, str], dict] = {}
         # 产品入库口令后等待照片：{(open_kfid, uid): expire_ts}
         self._product_ingest_wait: dict[tuple[str, str], float] = {}
+        self._clf_futures: dict[str, object] = {}
+        self._turn_cancel: threading.Event | None = None
         init_db()  # 开发期自动建表
 
     # ---------- 事件入口 ----------
@@ -607,8 +619,12 @@ class KfPipeline:
                 if input_redline_kind(text):
                     return False
 
-            # S16 身份披露：无论是否授权都必须如实回答
+            # S16 身份披露：无论是否授权都必须如实回答。
+            # 已授权时，危急句不能被身份或成长曲线短路。
             if hit(sm.IDENTITY_ASK_PATTERNS):
+                if (profile.consented_at is not None
+                        and self._critical_before_shortcut(text)):
+                    return False
                 msglog.log(open_kfid, external_userid, "in", text)
                 msglog.log(open_kfid, external_userid, "out",
                            sm.AI_IDENTITY_REPLY, gate_action="identity")
@@ -626,6 +642,8 @@ class KfPipeline:
                     return True
                 # 成长曲线：看方案进度 / 成长曲线 / 我的曲线
                 if re.search(r"(成长曲线|我的曲线|方案进度|健康曲线|看看曲线)", text):
+                    if self._critical_before_shortcut(text):
+                        return False
                     from persistence.repositories import PlanRepository
                     plan = PlanRepository(session).get_active(profile.id)
                     range_key = "plan" if plan else "30d"
@@ -738,6 +756,17 @@ class KfPipeline:
                                 external_userid[:8], spec.time_label, spec.metric)
                     return True
                 # 关掉 LLM-first 时，纠错/撤销回到主线的短回执。开着时交给模型。
+                # 所有/全部删除是代码门，确认也不会删。
+                if not self._llm_first_engaged(external_userid):
+                    history = msglog.recent_dialog(external_userid)
+                    blocked = self._refuse_bulk(
+                        text, history, msglog, AlertRepository(session),
+                        open_kfid, external_userid)
+                    if blocked:
+                        self._send(open_kfid, external_userid, blocked)
+                        return True
+                    if self._critical_before_shortcut(text):
+                        return False
                 if not self._llm_first_engaged(external_userid):
                     if self._legacy_correction_dispatch(
                             open_kfid, external_userid, text, profile, session,
@@ -800,21 +829,28 @@ class KfPipeline:
     # ---------- 防抖冲刷：合批 → 回复 ----------
 
     async def _on_flush(self, batch: MessageBatch) -> None:
+        if not self._llm_first_engaged(batch.external_userid):
+            from gateway.legacy_turn import flush_sync
+            flush_sync(self, batch)
+            return
         texts = [m.content for m in batch.messages]
         first_msgid = next((m.msg_id for m in batch.messages if m.msg_id), "")
         if len(texts) > 1:
             logger.info("防抖合批: %d 条 -> %s", len(texts), batch.external_userid[:8])
+        cancel = threading.Event()
+        saved_box: list = []
         try:
-            # 模型调用是同步 HTTP。放进线程，并给整轮一个截止时间，避免堵住事件循环。
+            # 只在 LLM-first 上把同步 HTTP 放进线程，并给整轮 28 秒。
             reply = await asyncio.wait_for(
                 asyncio.to_thread(
                     self._reply, texts, batch.open_kfid,
-                    batch.external_userid, first_msgid),
+                    batch.external_userid, first_msgid, cancel, saved_box),
                 timeout=28,
             )
         except asyncio.TimeoutError:
+            cancel.set()
             logger.warning("整轮超时 -> %s", batch.external_userid[:8])
-            reply = sm.LLM_TURN_FALLBACK
+            reply = self._fallback_reply(list(saved_box))
         except Exception:
             logger.exception("合批处理失败 -> %s", batch.external_userid[:8])
             reply = sm.LLM_TEMP_UNAVAILABLE
@@ -824,10 +860,17 @@ class KfPipeline:
     # ---------- 回复生成：档案读取 → 理解层 → 安全闸门 → 落库 ----------
 
     def _reply(self, texts: list[str], open_kfid: str, external_userid: str,
-               msgid: str = "") -> str:
+               msgid: str = "", cancel_event=None, saved_box=None) -> str:
         text = "\n".join(texts)  # 合并原文（闸门输入红线复核 / 落库 raw_text 用）
         session = get_session()
         try:
+            if msgid and _turn_already_processed(session, msgid):
+                logger.info("整轮重放跳过 msgid=%s", msgid[:12])
+                return ""
+            if msgid:
+                _mark_turn_processed(session, msgid)
+            self._turn_cancel = cancel_event
+            self._turn_saved = saved_box if saved_box is not None else []
             clients = ClientRepository(session)
             records = RecordRepository(session)
             msglog = MessageLogRepository(session)
@@ -847,6 +890,9 @@ class KfPipeline:
             from shared.constants.redlines import input_redline_kind
             user_line = user_text_only(texts) or text
             redline_now = input_redline_kind(user_line)
+            llm_on = (not image_lines(texts)
+                      and self._llm_first_engaged(external_userid))
+            clf_future = self._start_input_classifier(user_line) if llm_on else None
             history = msglog.recent_dialog(external_userid)
             focus_meal_id = None
             pending_c = self._pending_confirm.pop(key, None)
@@ -861,7 +907,9 @@ class KfPipeline:
                         and (wants_photo_analysis(text)
                              or wants_photo_auto(text))):
                     decision = "yes"
-                patch = utterance_meal_patch(text) if pending_c.get("kind") == "diet" else {}
+                patch = (
+                    utterance_meal_patch(text)
+                    if pending_c.get("kind") == "diet" else {})
                 meal_follow = bool(patch)
                 if decision == "yes" and not meal_follow:
                     kind = pending_c.get("kind")
@@ -914,24 +962,33 @@ class KfPipeline:
                     item, drink = apply_meal_patch(item, patch)
                     from shared.schemas.understanding import DietItem, ExtractedData
                     ex = ExtractedData(diet=[DietItem(item=item)])
-                    saved = records.save_input(
-                        client_id=profile.id,
-                        raw_text=pending_c.get("raw_text") or text,
-                        extracted=ex,
-                        normalized_metrics=[],
-                        confidence=0.8,
-                        msgid=None,
-                    )
-                    if drink and saved.diet:
+                    bound_msgid = msgid or pending_c.get("msgid") or ""
+                    if not bound_msgid or self._aborted():
+                        saved = None
+                    else:
+                        saved = records.save_input(
+                            client_id=profile.id,
+                            raw_text=pending_c.get("raw_text") or text,
+                            extracted=ex,
+                            normalized_metrics=[],
+                            confidence=0.8,
+                            msgid=bound_msgid,
+                        )
+                    if saved is not None and drink and saved.diet:
                         diet_rows = [dict(d) for d in saved.diet]
                         diet_rows[0]["drink"] = drink
                         saved.diet = diet_rows
                         from sqlalchemy.orm.attributes import flag_modified
                         flag_modified(saved, "diet")
                         records.s.commit()
-                    focus_meal_id = saved.id
+                    focus_meal_id = saved.id if saved is not None else None
                     logger.info("待确认餐先落库再改 -> %s id=%s",
                                 external_userid[:8], focus_meal_id)
+                    if not llm_on:
+                        reply = "好，按你说的记在这餐里了。"
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="meal_identify")
+                        return reply
                 elif decision != "yes":
                     # 无关：不默认落库（与重复打卡不同），当前句继续正常理解
                     logger.info("确认挂起取消(接话茬) -> %s", external_userid[:8])
@@ -988,6 +1045,10 @@ class KfPipeline:
             # 会话上下文：近期对话摘要喂给理解层（澄清追问的后续回答依赖它，
             # 如「今天体重」→追问→「70」，没有上下文 70 就是无意义文本）
             history = msglog.recent_dialog(external_userid)
+            blocked = self._refuse_bulk(
+                user_line, history, msglog, alerts, open_kfid, external_userid)
+            if blocked:
+                return blocked
             current = set(texts)
             session_summary = "\n".join(
                 f"{'客户' if m.direction == 'in' else '助手'}: "
@@ -996,14 +1057,13 @@ class KfPipeline:
             )
             # 文本默认走模型。危急值和问药本身在模型之前由代码决定。
             # 关掉开关，或模型把 JSON 解析失败，才回到主线的纠错短回执和理解层。
-            llm_on = (not image_lines(texts)
-                      and self._llm_first_engaged(external_userid))
             if llm_on:
                 guarded = self._llm_input_guard(
                     user_line=user_line, history=history, profile=profile,
                     records=records, msglog=msglog, alerts=alerts,
                     open_kfid=open_kfid, external_userid=external_userid,
-                    msgid=msgid)
+                    msgid=msgid, clf_future=clf_future,
+                    saved_box=saved_box)
                 if guarded:
                     return guarded
                 if not redline_now:
@@ -1491,6 +1551,8 @@ class KfPipeline:
 
             # C 生成层：意图路由 / 阈值拒答 / RAG 咨询分流（闸门之后、发送之前）
             final_reply = gate_result.reply
+            from ai_platform.converse.turn import _unescape_newlines
+            final_reply = _unescape_newlines(final_reply or "")
             if result.output is not None:
                 def _kb_search(q: str):
                     sess = get_session()
@@ -1595,7 +1657,7 @@ class KfPipeline:
 
     def _drug_handoff(self, open_kfid: str, external_userid: str, user_line: str,
                       msglog, alerts, profile=None, history=None) -> str:
-        reply = self._pick_drug_line(history)
+        reply = self._pick_drug_line(history, profile)
         alerts.raise_alerts(
             open_kfid, external_userid, ["DRUG_ESCALATE"],
             ["drug_guardrail_before_llm"], user_line)
@@ -1605,27 +1667,37 @@ class KfPipeline:
         return reply
 
     @staticmethod
-    def _pick_drug_line(history) -> str:
+    def _pick_drug_line(history, profile=None) -> str:
         last = ""
         for message in reversed(list(history or [])):
             if getattr(message, "direction", "") != "out":
                 continue
             last = getattr(message, "content", "") or ""
             break
-        for line in sm.DRUG_HANDOFF_LINES:
+        mode = getattr(profile, "service_mode", None) or "self"
+        lines = (sm.DRUG_HANDOFF_ADVISOR_LINES
+                 if mode == "advisor_bound" else sm.DRUG_HANDOFF_SELF_LINES)
+        for line in lines:
             if line != last:
                 return line
-        return sm.DRUG_HANDOFF_LINES[0]
+        return lines[0]
 
     def _llm_input_guard(self, *, user_line, history, profile, records,
-                         msglog, alerts, open_kfid, external_userid, msgid) -> str | None:
-        """只拦三道硬门里的前两道：危急，然后才是问药本身。"""
+                         msglog, alerts, open_kfid, external_userid, msgid,
+                         clf_future=None, saved_box=None) -> str | None:
+        """危急（正则或分类器）先于问药。分类器失败时只留正则。"""
         from ai_platform.safety_gate.gate import _CRITICAL_SYMPTOM, _any_match
         from ai_platform.safety_gate import templates as gate_templates
         from shared.constants import redlines
 
-        drug = self._is_drug_mention(user_line)
-        if _CRITICAL_SYMPTOM.search(user_line or ""):
+        if self._aborted():
+            return ""
+        clf = self._join_input_classifier(clf_future)
+        self._last_input_safety = clf
+        drug = self._drug_question(user_line, clf)
+        symptom = bool(_CRITICAL_SYMPTOM.search(user_line or "")) or bool(
+            clf is not None and not clf.failed and clf.critical_symptom)
+        if symptom:
             alerts.raise_alerts(
                 open_kfid, external_userid, ["REDLINE_EMERGENCY"],
                 ["critical_symptom_before_llm"], user_line)
@@ -1634,16 +1706,24 @@ class KfPipeline:
                     open_kfid, external_userid, ["DRUG_ESCALATE"],
                     ["drug_after_critical_symptom"], user_line)
             reply = gate_templates.REDLINE_EMERGENCY_REPLY
-            msglog.log(open_kfid, external_userid, "out", reply,
-                       gate_action="symptom_alert")
+            if not self._aborted():
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="symptom_alert")
             return reply
 
         rows = extract_explicit_metrics(user_line)
         normalized, _allowed = self._normalize_explicit(rows)
+        normalized = self._merge_classifier_metrics(user_line, normalized, clf)
+        normalized = self._drop_nonself_weight(user_line, normalized, clf)
         critical = self.gate._check_critical(normalized) if normalized else None
         if critical is not None:
+            if self._aborted():
+                return ""
             self._save_normalized_metrics(
                 records, profile, user_line, msgid, normalized)
+            if saved_box is not None:
+                saved_box.extend(
+                    {"type": item.type, "value": item.value} for item in normalized)
             if critical.alerts:
                 alerts.raise_alerts(
                     open_kfid, external_userid, critical.alerts,
@@ -1652,6 +1732,8 @@ class KfPipeline:
                 alerts.raise_alerts(
                     open_kfid, external_userid, ["DRUG_ESCALATE"],
                     ["drug_after_critical_metric"], user_line)
+            if self._aborted():
+                return ""
             msglog.log(open_kfid, external_userid, "out", critical.reply,
                        gate_action="critical_metric")
             logger.info("危急值在模型之前落库 -> %s", external_userid[:8])
@@ -1749,8 +1831,14 @@ class KfPipeline:
         normalized, allowed = self._normalize_explicit(rows)
         if not normalized:
             return [], allowed, None
+        normalized = self._drop_nonself_weight(
+            user_line, normalized, getattr(self, "_last_input_safety", None))
+        if not normalized:
+            return [], allowed, None
         spec = detect_correction(user_line)
         if spec is not None and spec.action == "modify":
+            return [], allowed, None
+        if self._aborted():
             return [], allowed, None
         # 同一天再测一次就是一条新读数，不再追问覆盖还是新增。
         from shared.schemas.understanding import PLAUSIBLE_RANGES
@@ -1769,6 +1857,9 @@ class KfPipeline:
              "context": item.context}
             for item in keep
         ]
+        box = getattr(self, "_turn_saved", None)
+        if isinstance(box, list):
+            box.extend(saved)
         return saved, allowed, None
 
     def _run_llm_first(self, *, user_line: str, history, profile, health,
@@ -1801,24 +1892,21 @@ class KfPipeline:
         from ai_platform.safety_gate.gate import _SOFT_SYMPTOM
         if _SOFT_SYMPTOM.search(user_line or ""):
             extra["symptom_hint"] = (
-                "客户提到了头晕、心慌、胸闷这一类不舒服。不要写进档案。"
+                "客户提到了头晕、心慌这一类不舒服。不要写进档案。"
                 "如果这位客户挂了顾问，你写的这段会交给营养师看。"
                 "自用客户就正常回答，不要说已经转达顾问。"
             )
         spec_hint = detect_correction(user_line)
-        if re.search(r"所有|全部", user_line or "") and (
-                (spec_hint is not None and spec_hint.action == "delete")
-                or re.search(r"删|撤销", user_line or "")):
-            extra["bulk_delete"] = "客户想一次删掉很多条。不要执行，问清楚是哪一条。"
-            alerts.raise_alerts(
-                open_kfid, external_userid, ["BULK_DELETE_BLOCKED"],
-                ["bulk_delete_hint"], user_line)
+        if (spec_hint is not None and spec_hint.action == "delete"
+                and not spec_hint.metric_hint):
+            extra["revoke_unclear"] = "没有说清要删哪一类。问清楚，不要撤销最新一条。"
         kb = self._controlled_snippets(user_line, records)
         if kb is not None:
             extra["controlled_knowledge"] = kb
             if not kb:
                 extra["controlled_knowledge_note"] = (
-                    "没有可引用的条目。不要答应去确认，不要说营养师会接手或亲自回复。"
+                    "没有可引用的条目。不要编造小程序、设置页或其他不存在的入口。"
+                    "告诉客户顾问或团队会去确认。"
                 )
                 alerts.raise_alerts(
                     open_kfid, external_userid, ["CONTROLLED_KB_MISS"],
@@ -1828,16 +1916,23 @@ class KfPipeline:
             health=health, records=records, external_userid=external_userid,
             persisted_metrics=saved, utterance_metrics=utterance,
             focus_meal_id=focus_meal_id, extra_hints=extra or None)
+        if self._aborted():
+            return ""
         try:
             turn = self.conversationalist.complete(ctx)
         except Exception:
             logger.exception("对话层异常 -> %s", external_userid[:8])
             turn = None
+        if self._aborted():
+            return ""
         kind = getattr(turn, "failure_kind", "") if turn is not None else "upstream"
         if turn is None or turn.failed:
             if kind == "parse":
                 logger.warning("对话层解析失败，交回理解层 -> %s", external_userid[:8])
                 return None
+            if kind == "provider":
+                self._alert_provider_once(
+                    alerts, open_kfid, external_userid, user_line)
             reply = self._fallback_reply(saved)
             msglog.log(open_kfid, external_userid, "out", reply,
                        gate_action="llm_fallback",
@@ -1872,7 +1967,8 @@ class KfPipeline:
         if trend and trend not in reply:
             reply = reply.rstrip() + "\n" + trend
 
-        violation = SafetyGate._check_output_redlines(reply)
+        out_clf = self._classify_output(reply)
+        violation = self._output_violation(reply, out_clf)
         if violation is not None:
             flag, template = violation
             drug_note = (
@@ -1885,7 +1981,7 @@ class KfPipeline:
             still = None
             if rewritten is not None:
                 reply = guard_reply(rewritten.reply, user_line)
-                still = SafetyGate._check_output_redlines(reply)
+                still = self._output_violation(reply, self._classify_output(reply))
                 if still is None:
                     turn = rewritten
             if still is not None or rewritten is None:
@@ -1900,9 +1996,10 @@ class KfPipeline:
                 return template
 
         spec = detect_correction(user_line)
-        bulk = "bulk_delete" in extra
         allow_revoke = bool(
-            spec is not None and spec.action == "delete" and not bulk)
+            spec is not None and spec.action == "delete" and spec.metric_hint)
+        if spec is not None and spec.action == "delete" and not spec.metric_hint:
+            extra["revoke_unclear"] = "没有说清要删哪一类。问清楚，不要撤销最新一条。"
         meals = ctx.get("recent_meals") or []
         if focus_meal_id is not None:
             allowed_meals = [focus_meal_id]
@@ -1915,6 +2012,8 @@ class KfPipeline:
             (infer_adherence(user_line) is not None
              and not self._looks_like_meal(user_line))
             or self._is_meal_plan(user_line))
+        if self._aborted():
+            return ""
         report = execute_actions(
             turn.actions, profile=profile, records=records, msgid=msgid or "",
             user_text=user_line, allowed_metric_values=allowed,
@@ -1929,7 +2028,11 @@ class KfPipeline:
             has_active_plan=has_active_plan,
             block_meal_log=block_meal,
             persisted_types=[item["type"] for item in saved],
+            ground_text=self._ground_text(user_line, ctx, focus_meal_id),
+            subject_is_self=self._customer_is_subject(user_line),
         )
+        if self._aborted():
+            return ""
         if report.alerts:
             template = self._critical_template(report.alerts[0])
             if template:
@@ -1940,12 +2043,18 @@ class KfPipeline:
                 msglog.log(open_kfid, external_userid, "out", reply,
                            gate_action="critical_metric", model=turn.model or None)
                 return reply
-        if claims_success(reply) and not report.applied and not saved:
+        succeeded = _succeeded_claim_types(report.applied, saved)
+        missing = unmet_claims(getattr(turn, "claims", None), reply, succeeded)
+        if missing:
             ctx["execution_report"] = {
                 "applied": report.applied,
                 "skipped": report.skipped,
                 "notes": report.notes,
-                "instruction": "没有改成。不要说记下、改好、删掉、加上或改成了。用你自己的话问清楚要改哪一餐或哪个数。",
+                "succeeded_claims": sorted(succeeded),
+                "unmet_claims": missing,
+                "instruction": "这些完成声明没有对上同类型的动作："
+                               + "、".join(missing)
+                               + "。不要说记下、改好、删掉、加上或改成了。问清楚要改哪一餐或哪个数。",
             }
             try:
                 second = self.conversationalist.complete(ctx)
@@ -1953,24 +2062,28 @@ class KfPipeline:
                 second = None
             if second is not None and not second.failed:
                 reply = guard_reply(second.reply, user_line)
-                still = SafetyGate._check_output_redlines(reply)
+                still = self._output_violation(reply, self._classify_output(reply))
                 if still is not None:
                     flag, template = still
                     alerts.raise_alerts(
                         open_kfid, external_userid, [flag],
                         ["llm_output_redline"], user_line)
-                    msglog.log(open_kfid, external_userid, "out", template,
-                               gate_action="llm_redline", model=turn.model or None)
+                    if not self._aborted():
+                        msglog.log(open_kfid, external_userid, "out", template,
+                                   gate_action="llm_redline", model=turn.model or None)
                     return template
-                if claims_success(reply):
+                if unmet_claims(getattr(second, "claims", None), reply, succeeded):
                     reply = sm.ACTION_MISMATCH_REPLY
             else:
                 reply = sm.ACTION_MISMATCH_REPLY
 
+        reply = rewrite_logged_glucose(reply, saved)
         reply = self._apply_topic_send(
             reply, topic=getattr(turn, "topic", "") or "",
             profile=profile, records=records, user_line=user_line,
             open_kfid=open_kfid, external_userid=external_userid)
+        if self._aborted():
+            return ""
         msglog.log(open_kfid, external_userid, "out", reply,
                    gate_action="llm_first", model=turn.model or None)
         logger.info("LLM-first -> %s applied=%s skipped=%s",
@@ -2113,6 +2226,11 @@ class KfPipeline:
 
     def _legacy_record_followups(self, history, user_line, profile, records,
                                  msgid, open_kfid, external_userid, msglog):
+        named = self._legacy_name_existing_meal(user_line, profile, records)
+        if named:
+            msglog.log(open_kfid, external_userid, "out", named,
+                       gate_action="meal_identify")
+            return named
         slot_ack = self._apply_meal_slot_correction(
             history, user_line, profile, records)
         if slot_ack:
@@ -2198,11 +2316,42 @@ class KfPipeline:
             return None
         return f"记下了，这餐按「{note}」，不另开一条。"
 
+    def _legacy_name_existing_meal(self, user_line, profile, records):
+        """旗标关闭时，「那个是牛奶，记下」改刚才那餐，不另开一条。"""
+        name = legacy_food_name(user_line)
+        if not name:
+            return None
+        rec = records.latest_logged(profile.id, hours=36, kind="diet")
+        if rec is None or not rec.diet:
+            return None
+        from sqlalchemy.orm.attributes import flag_modified
+        diet = [dict(row) for row in rec.diet]
+        first = diet[0]
+        original = (first.get("item") or "").strip()
+        parts = [part.strip() for part in re.split(r"[、,，]", original) if part.strip()]
+        if not parts and original:
+            parts = [original]
+        from gateway.turn_support import replace_placeholder
+        parts = replace_placeholder(parts, name)
+        first["item"] = "、".join(parts)
+        if name == "牛奶":
+            first["drink"] = "牛奶"
+        diet[0] = first
+        rec.diet = diet
+        flag_modified(rec, "diet")
+        from datetime import datetime
+        rec.edited_at = datetime.utcnow()
+        records.s.commit()
+        return f"好，{name}记在刚才那餐里了。"
+
     def _remember_record_correction(self, history, user_text, profile, records):
-        from shared.utils.clarify_followup import is_fact_correction, last_logged_kind
+        from shared.utils.clarify_followup import (
+            is_fact_correction, is_legacy_meal_identification, last_logged_kind,
+        )
         note = (user_text or "").strip()
         kind = last_logged_kind(history)
-        if not is_fact_correction(note) or not kind:
+        legacy_id = kind == "diet" and is_legacy_meal_identification(note)
+        if not (is_fact_correction(note) or legacy_id) or not kind:
             return None
         rec = records.latest_logged(profile.id, hours=4, kind=kind)
         if rec is None:
@@ -2219,6 +2368,8 @@ class KfPipeline:
         """已挂顾问的医疗/症状，以及原句里的头晕心慌胸闷，交给顾问。自用客户直接收模型的话。"""
         from ai_platform.safety_gate.gate import _SOFT_SYMPTOM
         mode = getattr(profile, "service_mode", None) or "self"
+        if mode != "advisor_bound":
+            return _without_advisor_ack(reply)
         soft = bool(_SOFT_SYMPTOM.search(user_line or ""))
         if soft and mode == "advisor_bound":
             from persistence.repositories import AdviceDraftRepository
@@ -2280,6 +2431,8 @@ class KfPipeline:
                 image_desc, tags=tags, meds=meds, health=health,
                 logged=logged, scene=scene)
             if text:
+                from ai_platform.converse.turn import _unescape_newlines
+                text = _unescape_newlines(text)
                 hit = SafetyGate._check_output_redlines(text)
                 if hit is None:
                     return text

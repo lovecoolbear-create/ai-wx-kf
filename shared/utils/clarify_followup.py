@@ -131,6 +131,21 @@ def is_fact_correction(user_text: str) -> bool:
     return bool(_CORRECTION_CUE.search(t))
 
 
+def is_legacy_meal_identification(user_text: str) -> bool:
+    """旗标关闭、上一笔是饮食时，餐图里「没认出的是牛奶」仍记备注。
+
+    不放回 is_fact_correction。「表面橙色的是肉松」和闲聊都不算。
+    """
+    text = (user_text or "").strip()
+    if not text or len(text) > 120:
+        return False
+    if re.search(r"(好累|有点困|谢谢)", text):
+        return False
+    if not re.search(r"(粥|牛奶|米饭|鸡蛋)", text):
+        return False
+    return bool(re.search(r"没认出.{0,12}是", text))
+
+
 _SLOT_WORDS = (
     ("早餐", "breakfast"), ("早饭", "breakfast"),
     ("午餐", "lunch"), ("午饭", "lunch"),

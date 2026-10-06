@@ -155,7 +155,13 @@ def asks_about_drug(text: str) -> bool:
     """在问这味药本身（剂量、停换、副作用、能不能一起吃）。只是说自己在吃、转而问饮食，不算。"""
     if is_adherence_reminder(text or ""):
         return False
-    return _first_match(DRUG_ASK_PATTERNS, _mask_drug_whitelist(text or "")) is not None
+    blob = text or ""
+    # 「打胰岛素的人晚饭怎么吃」问的是饭，不是剂量。中间不能把「怎么吃」算到药上。
+    if (re.search(r"(晚饭|早餐|午饭|午餐|吃什么).{0,6}怎么", blob)
+            or re.search(r"的人.{0,8}(晚饭|早餐|午饭|怎么吃)", blob)):
+        if not re.search(r"(剂量|停药|换药|副作用|几片|几粒|单位|减量|加量)", blob):
+            return False
+    return _first_match(DRUG_ASK_PATTERNS, _mask_drug_whitelist(blob)) is not None
 
 
 def is_adherence_reminder(text: str) -> bool:

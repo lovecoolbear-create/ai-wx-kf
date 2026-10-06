@@ -16,6 +16,12 @@ def _number_is_duration(text: str, match: re.Match, group: int = 1) -> bool:
     return bool(_TIME_UNIT_TAIL.match(text[end:end + 6]))
 
 
+def _number_is_quantity(text: str, match: re.Match, group: int = 1) -> bool:
+    """「1杯水」是份量，不是血糖读数。"""
+    end = match.end(group)
+    return bool(re.match(r"\s*(?:杯|碗|片|个|颗|口)", text[end:end + 3]))
+
+
 @dataclass
 class ExplicitMetric:
     type: str
@@ -97,7 +103,7 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
             rf"(?:又测|再测)\s*(\d+(?:\.\d+)?)\s*(?:{_UNIT})?")
     for pattern in glucose_pats:
         for match in re.finditer(pattern, text, re.IGNORECASE):
-            if _number_is_duration(text, match, 1):
+            if _number_is_duration(text, match, 1) or _number_is_quantity(text, match, 1):
                 continue
             unit = _glucose_unit(match.group(2) if match.lastindex and match.lastindex >= 2 else None)
             _add_span(
@@ -128,6 +134,9 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
         _add_span(found, spans, match.start(1), match.end(1), ExplicitMetric(
             "body_temperature", float(match.group(1)), "℃"))
     for match in re.finditer(r"(?<![0-9.])(\d{2}(?:\.\d+)?)\s*(?:℃|°C)", text):
+        prefix = text[max(0, match.start(1) - 2):match.start(1)]
+        if prefix in ("外面", "气温", "天气"):
+            continue
         _add_span(found, spans, match.start(1), match.end(1), ExplicitMetric(
             "body_temperature", float(match.group(1)), "℃"))
     return found

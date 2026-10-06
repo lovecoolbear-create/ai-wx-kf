@@ -182,6 +182,15 @@ class ProductDraft(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 
+class ProcessedTurn(Base):
+    """整轮入口的 msgid。重放直接跳过，不再落库、不再回复。"""
+
+    __tablename__ = "processed_turn"
+
+    msgid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
 class MessageLog(Base):
     """消息审计日志：双向全量（Harness 复盘 / 合规留痕）"""
 

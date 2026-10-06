@@ -224,7 +224,7 @@ def test_drug_mention_escalates_without_calling_the_model(monkeypatch):
     assert understander.calls == 0
     assert reply == sm.DRUG_HANDOFF_SELF
     assert "主治医生" in reply
-    assert "专属营养师会亲自回复" in reply
+    assert "专属营养师会亲自回复" not in reply
     assert "几片" not in reply
     s = db.get_session()
     try:

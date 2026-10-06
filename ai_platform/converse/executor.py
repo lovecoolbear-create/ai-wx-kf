@@ -40,10 +40,17 @@ _METRIC_HINTS = {
     },
     "heart_rate": {"heart_rate"},
     "body_temperature": {"body_temperature"},
+    "sleep_duration": {"sleep_duration"},
+    "uric_acid": {"uric_acid"},
+}
+_MEAL_SLOTS = {
+    "breakfast": ("早餐", "早饭", "breakfast"),
+    "lunch": ("午饭", "午餐", "lunch"),
+    "dinner": ("晚饭", "晚餐", "dinner"),
 }
 _QTY_PREFIX = re.compile(
     r"^(?:一大碗|大碗|一小碗|小碗|一碗|两碗|半碗|"
-    r"一杯|两杯|一小杯|白色饮品|饮品|"
+    r"一杯|两杯|一小杯|"
     r"一个|两个|一颗|两颗|一份)+"
 )
 _REVOKE_HOURS = 24
@@ -72,6 +79,8 @@ def execute_actions(
     has_active_plan: bool = False,
     block_meal_log: bool = False,
     persisted_types: list | None = None,
+    ground_text: str = "",
+    subject_is_self: bool = True,
 ) -> ExecReport:
     report = ExecReport()
     actions = []
@@ -96,6 +105,8 @@ def execute_actions(
             has_active_plan=has_active_plan,
             block_meal_log=block_meal_log,
             persisted_types=set(persisted_types or []),
+            ground_text=ground_text or user_text,
+            subject_is_self=subject_is_self,
         )
         if ok and action.op == "revoke_record":
             revoked += 1
@@ -111,10 +122,16 @@ def _dispatch(action: ConversationAction, *, profile, records, msgid: str,
               allowed_meal_ids: set, allow_revoke: bool,
               revoke_metric_hint: str | None, exercise_correction: bool,
               has_active_plan: bool, block_meal_log: bool,
-              persisted_types: set | None = None) -> bool:
+              persisted_types: set | None = None,
+              ground_text: str = "",
+              subject_is_self: bool = True) -> bool:
     if action.op == "update_meal_record":
-        return _update_meal(action, profile, records, allowed_meal_ids)
+        return _update_meal(
+            action, profile, records, allowed_meal_ids, ground_text=ground_text)
     if action.op == "log_metric":
+        if action.type == "weight" and not subject_is_self:
+            report.notes.append("not_self_weight")
+            return False
         return _log_metric(
             action, profile, records, msgid, user_text, allowed_metric_values,
             persisted_types or set())
@@ -127,12 +144,22 @@ def _dispatch(action: ConversationAction, *, profile, records, msgid: str,
             return False
         return _revoke(profile, records, revoke_metric_hint, msgid)
     if action.op == "log_exercise":
+        if not _items_grounded(
+                [action.activity or ""], ground_text):
+            report.notes.append("exercise_not_in_utterance")
+            return False
         return _log_exercise(
             action, profile, records, msgid,
             overwrite=exercise_correction)
     if action.op == "log_meal":
         if block_meal_log:
             report.notes.append("meal_blocked")
+            return False
+        names = [add.name for add in action.add_items]
+        if action.drink:
+            names.append(action.drink)
+        if names and not _items_grounded(names, ground_text):
+            report.notes.append("meal_not_in_utterance")
             return False
         return _log_meal(action, profile, records, msgid)
     if action.op == "log_adherence":
@@ -201,10 +228,27 @@ def _dedupe_parts(parts: list[str]) -> list[str]:
     return out
 
 
+def _mentioned(name: str, text: str) -> bool:
+    blob = text or ""
+    raw = (name or "").strip()
+    core = _core_name(raw)
+    if not core:
+        return False
+    if core in blob or raw in blob:
+        return True
+    stem = re.sub(r"(路|步|泳)$", "", core)
+    return bool(stem and stem != core and stem in blob)
+
+
+def _items_grounded(names: list[str], text: str) -> bool:
+    return all(_mentioned(name, text) for name in names if (name or "").strip())
+
+
 def _update_meal(action: ConversationAction, profile, records,
-                 allowed_meal_ids: set) -> bool:
+                 allowed_meal_ids: set, *, ground_text: str = "") -> bool:
+    from gateway.turn_support import replace_placeholder
     target_id = action.meal_id
-    if target_id is None and len(allowed_meal_ids) == 1:
+    if target_id not in allowed_meal_ids and len(allowed_meal_ids) == 1:
         target_id = next(iter(allowed_meal_ids))
     if target_id is None or target_id not in allowed_meal_ids:
         return False
@@ -229,6 +273,8 @@ def _update_meal(action: ConversationAction, profile, records,
         dst = (rename.to_name or "").strip()
         if not src or not dst:
             continue
+        if ground_text and not _mentioned(dst, ground_text):
+            continue
         updated = []
         for part in parts:
             if _same_food(part, src):
@@ -249,24 +295,24 @@ def _update_meal(action: ConversationAction, profile, records,
         bit = _food_bit(add.amount, add.name)
         if not bit:
             continue
+        if ground_text and not _mentioned(add.name, ground_text):
+            continue
+        parts = replace_placeholder(parts, bit)
         if any(_same_food(part, bit) for part in parts):
             parts = [_prefer_food(part, bit) if _same_food(part, bit) else part
                      for part in parts]
-            food_changed = True
-            continue
-        parts.append(bit)
         food_changed = True
     parts = _dedupe_parts(parts)
     if "、".join(parts) == original:
         food_changed = False
     # 只改备注时不要把原文里的逗号重拼成顿号。
     item = "、".join(parts) if food_changed else original
-    if action.drink and first.get("drink") != action.drink:
+    if action.drink and first.get("drink") != action.drink and (
+            not ground_text or _mentioned(action.drink, ground_text)):
         first["drink"] = action.drink
-        if action.drink not in parts:
-            parts.append(action.drink)
-            item = "、".join(parts)
-            food_changed = True
+        parts = replace_placeholder(parts, action.drink)
+        item = "、".join(parts) if parts else original
+        food_changed = item != original or food_changed
         changed = True
     if action.meal and first.get("meal") != action.meal:
         first["meal"] = action.meal
@@ -482,11 +528,49 @@ def _marked_removed(rec, types: set[str]) -> bool:
     return any(f"[已去掉{typ}]" in raw for typ in types)
 
 
+def _diet_matches_slot(rec, hint: str) -> bool:
+    if not rec.diet or is_revoked_record(rec):
+        return False
+    if hint in ("diet", "recent_meal"):
+        return True
+    marks = _MEAL_SLOTS.get(hint) or ()
+    for item in rec.diet or []:
+        blob = " ".join([
+            str(item.get("meal") or ""),
+            str(item.get("item") or ""),
+            rec.raw_text or "",
+        ])
+        if any(mark in blob for mark in marks):
+            return True
+    return False
+
+
 def _revoke(profile, records, metric_hint: str | None, msgid: str = "") -> bool:
-    """只动最近 1 天。多指标记录只去掉对上的那一项。同一条消息重放不再往下删。"""
+    """只动最近 1 天。类型不清楚时不删最新一条。同一条消息重放不再往下删。"""
     if msgid and _revoke_already_done(records, profile.id, msgid):
         return True
     hint = metric_hint or ""
+    if not hint:
+        return False
+    if hint == "latest":
+        for rec in records.list_for_client(profile.id, limit=20):
+            if rec.client_id != profile.id or not _within_revoke_window(rec):
+                continue
+            if is_revoked_record(rec):
+                continue
+            records.soft_delete_record(rec)
+            _remember_revoke_msgid(rec, msgid)
+            records.s.commit()
+            return True
+        return False
+    if hint in _MEAL_SLOTS or hint in ("diet", "recent_meal"):
+        for rec in records.list_for_client(profile.id, limit=20):
+            if rec.client_id != profile.id or not _within_revoke_window(rec):
+                continue
+            if not _diet_matches_slot(rec, hint):
+                continue
+            return _drop_section(records, rec, "diet", msgid)
+        return False
     types = _METRIC_HINTS.get(hint)
     for rec in records.list_for_client(profile.id, limit=20):
         if rec.client_id != profile.id or not _within_revoke_window(rec):
@@ -512,11 +596,7 @@ def _revoke(profile, records, metric_hint: str | None, msgid: str = "") -> bool:
             if _marked_removed(rec, types):
                 return True
             continue
-        if is_revoked_record(rec):
-            return True
-        _remember_revoke_msgid(rec, msgid)
-        records.soft_delete_record(rec)
-        return True
+        return False
     return False
 
 

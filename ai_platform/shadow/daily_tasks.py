@@ -59,6 +59,8 @@ FLAG_TITLE = {
     "DRUG_CONFLICT_TRANSFER": "用药与补充剂可能冲突，需人工判断",
     "DRUG_ESCALATE": "客户在问用药，需人工把关",
     "BULK_DELETE_BLOCKED": "客户要求删除全部记录，需人工确认",
+    "LLM_PROVIDER_DOWN": "对话模型账户不可用，已改发兜底，请检查额度",
+    "LLM_PROVIDER_DOWN": "对话模型账户不可用，已改发兜底，请检查额度",
     "PROFILE_INCOMPLETE": "客户档案还不完整，建议先补基本信息",
     "MISSING_CHECKIN": "今日尚未打卡",
     "PLAN_MISS": "方案今日未确认服用",

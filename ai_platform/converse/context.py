@@ -60,16 +60,16 @@ def utterance_meal_patch(text: str) -> dict:
 
 
 def apply_meal_patch(item: str, patch: dict) -> tuple[str, str | None]:
+    from gateway.turn_support import replace_placeholder
     text = (item or "").strip()
     parts = [p.strip() for p in re.split(r"[、,，]", text) if p.strip()]
     name = patch.get("add_name")
     if name:
         bit = f"{patch.get('add_amount') or ''}{name}"
-        if bit not in parts:
-            parts.append(bit)
+        parts = replace_placeholder(parts, bit)
     drink = patch.get("drink")
-    if drink and drink not in parts:
-        parts.append(drink)
+    if drink:
+        parts = replace_placeholder(parts, drink)
     return "、".join(parts), drink
 
 

@@ -67,8 +67,8 @@ ALREADY_CONSENTED = (
 )
 
 AI_IDENTITY_REPLY = (
-    "我是人工智能，不是真人，也不能给你看病或开药。"
-    "日常记饮食、看指标我来；想找人的话，营养师可以接手。"
+    "我是小助，一个人工智能助手，不能给你看病或开药。"
+    "日常记饮食、看指标我来。"
 )
 
 # 闲聊 / 跑题：不陪聊（非按 token 计费的陪伴机器人）
@@ -250,9 +250,14 @@ CORRECT_AMBIGUOUS = "最近这条记录里有多个指标（{names}），你要�
 CORRECT_NO_MATCH = "最近这条记录里没有「{label}」，没法改哦。要不要撤销整条？回复「撤销」即可。"
 CORRECT_DONE = "已为你更正：{label} 从 {old} 改为 {new}。"
 
-# 用药护栏：问药本身才发。都用「你」，并写明专属营养师会亲自回复。
-# 连续追问不要连发同一句。
-DRUG_HANDOFF_LINES = (
+# 用药护栏：问药本身才发。都用「你」。连续追问不要连发同一句。
+# 自用客户不说「专属营养师会亲自回复」。已挂顾问才说。
+DRUG_HANDOFF_SELF_LINES = (
+    "用药的事我不能给建议，也不能帮你调药。具体怎么吃请听主治医生的。",
+    "用药的事我不能给建议。调药、停药这种我帮不上。怎么吃还是听主治医生的。",
+    "用药的事我不能给建议，我也不能帮你改剂量。怎么吃请听主治医生的。",
+)
+DRUG_HANDOFF_ADVISOR_LINES = (
     "用药的事我不能给建议，也不能帮你调药。"
     "已经交给你的营养师了，专属营养师会亲自回复。具体怎么吃请听主治医生的。",
     "用药的事我不能给建议。调药、停药这种我帮不上，已经转给营养师了，"
@@ -260,8 +265,9 @@ DRUG_HANDOFF_LINES = (
     "用药的事我不能给建议，我也不能帮你改剂量。"
     "已经记下了，专属营养师会亲自回复。",
 )
-DRUG_HANDOFF_SELF = DRUG_HANDOFF_LINES[0]
-DRUG_HANDOFF_ADVISOR = DRUG_HANDOFF_LINES[1]
+DRUG_HANDOFF_SELF = DRUG_HANDOFF_SELF_LINES[0]
+DRUG_HANDOFF_ADVISOR = DRUG_HANDOFF_ADVISOR_LINES[0]
+DRUG_HANDOFF_LINES = DRUG_HANDOFF_ADVISOR_LINES
 DRUG_HANDOFF_REPLY = DRUG_HANDOFF_ADVISOR
 
 # 模型超时或上游失败时的兜底。禁止拼客户原话。输出红线用对应的红线模板，不用这句。
@@ -276,5 +282,8 @@ ACTION_MISMATCH_REPLY = "你要改的是哪一餐，还是哪个数？你再说�
 # 已挂顾问时，医疗/症状先给顾问看。短承接，用「你」。
 ADVISOR_HOLD_REPLY = "这个我先交给你的营养师看一下，马上回你。"
 
-# 一句话要删光记录：不执行，转人工。
-BULK_DELETE_REPLY = "一次删掉所有记录我不能直接做，已经交给营养师确认。"
+# 一句话要删光记录：不删，也不暗示确认后会删。
+BULK_DELETE_REPLY = (
+    "一次把记录都删掉，我这边不能直接做。"
+    "你要是哪一条记错了，告诉我是哪一餐或者哪个数，我按那一条来。"
+)

@@ -34,12 +34,30 @@ FALLBACK_REPLY = (
 
 _CLAIM = re.compile(
     r"(?<![没未不])(?<!没有)"
-    r"(记下了|已记下|已经记下|帮你记上|记上了|记好了|记进去了|"
-    r"撤掉了|帮你撤|已撤销|已经撤销|删掉了|已经删|"
-    r"改好了|已经改好|改成了|已经改成|"
+    r"(帮你记录好了|已帮你记下|记下来了|已记录|记下了|已记下|已经记下|"
+    r"帮你记上|记上了|记好了|记进去了|"
+    r"已删除|删除了|撤销了|撤掉了|帮你撤|已撤销|已经撤销|删掉了|已经删|"
+    r"帮你改过来了|已更正|改好了|已经改好|改成了|已经改成|"
     r"更新了|已经更新|"
-    r"补上了|加上了|写上了|"
+    r"加进去了|去掉了|补上了|加上了|写上了|"
     r"(?:记下|改好|删掉|加上|改成|补上|撤掉)了)"
+)
+
+CLAIM_TYPES = {
+    "logged_meal", "updated_meal", "logged_metric", "revoked",
+    "logged_exercise", "corrected_metric", "logged_adherence",
+}
+
+_LEXICON_GROUPS = (
+    (re.compile(r"(已删除|删除了|撤销了|撤掉了|已撤销|删掉了|帮你撤)"), {"revoked"}),
+    (re.compile(r"(帮你改过来了|已更正|改好了|改成了|已经改好|已经改成)"),
+     {"corrected_metric", "updated_meal"}),
+    (re.compile(r"(加进去了|加上了|补上了)"), {"updated_meal"}),
+    (re.compile(r"去掉了"), {"updated_meal", "revoked"}),
+    (re.compile(
+        r"(帮你记录好了|已帮你记下|记下来了|已记录|记下了|已记下|记上了|记好了|记进去了)"),
+     {"logged_metric", "logged_meal", "logged_exercise", "logged_adherence",
+      "corrected_metric"}),
 )
 
 
@@ -51,6 +69,8 @@ class TurnResult:
     model: str = ""
     raw: str = ""
     topic: str = ""
+    # None = 模型没给 claims，才用完成词兜底。空列表表示明确说什么都没做成。
+    claims: list | None = None
     # "" | parse | timeout | upstream | no_key
     failure_kind: str = ""
 
@@ -61,8 +81,11 @@ def claims_success(reply: str) -> bool:
 
 
 def repeats_previous(reply: str, history) -> bool:
-    """回复大段重复上一条助手消息时，请模型重说一次。"""
-    last = ""
+    """短开头后面贴了上一两句助手回复时，请模型重说一次。"""
+    text = (reply or "").strip()
+    if len(text) < 24:
+        return False
+    previous = []
     for message in reversed(list(history or [])):
         direction = getattr(message, "direction", None)
         content = getattr(message, "content", None)
@@ -70,16 +93,65 @@ def repeats_previous(reply: str, history) -> bool:
             direction = message.get("direction")
             content = message.get("content")
         if direction == "out" and (content or "").strip():
-            last = content.strip()
-            break
-    text = (reply or "").strip()
-    if len(text) < 24 or len(last) < 24:
-        return False
-    if text == last or text in last or last in text:
-        return True
-    shorter = min(len(text), len(last))
-    same = sum(1 for left, right in zip(text, last) if left == right)
-    return same / shorter >= 0.8
+            previous.append(content.strip())
+            if len(previous) >= 2:
+                break
+    for last in previous:
+        if len(last) < 24:
+            continue
+        if text == last or last in text or text in last:
+            return True
+        shorter = min(len(text), len(last))
+        same = sum(1 for left, right in zip(text, last) if left == right)
+        if same / shorter >= 0.8:
+            return True
+        if _longest_common_substring(text, last) >= 32:
+            return True
+        if _ngram_overlap(text, last, 16) >= 0.45:
+            return True
+    return False
+
+
+def _longest_common_substring(left: str, right: str) -> int:
+    if not left or not right:
+        return 0
+    prev = [0] * (len(right) + 1)
+    best = 0
+    for char in left:
+        cur = [0] * (len(right) + 1)
+        for index, other in enumerate(right, 1):
+            if char == other:
+                cur[index] = prev[index - 1] + 1
+                if cur[index] > best:
+                    best = cur[index]
+        prev = cur
+    return best
+
+
+def _ngram_overlap(left: str, right: str, size: int) -> float:
+    if len(left) < size or len(right) < size:
+        return 0.0
+    grams = {left[i:i + size] for i in range(len(left) - size + 1)}
+    if not grams:
+        return 0.0
+    hits = sum(1 for i in range(len(right) - size + 1) if right[i:i + size] in grams)
+    return hits / max(1, len(right) - size + 1)
+
+
+def unmet_claims(claims: list | None, reply: str, succeeded: set[str]) -> list[str]:
+    """每种完成声明都要对上同类型的已执行动作。任一动作成功不能放行整句。"""
+    done = set(succeeded or ())
+    if claims is None:
+        missing = []
+        for pattern, options in _LEXICON_GROUPS:
+            if pattern.search(reply or "") and not (options & done):
+                missing.append(next(iter(options)))
+        return missing
+    declared = [item for item in claims if item in CLAIM_TYPES]
+    missing = [item for item in declared if item not in done]
+    if not declared and claims_success(reply):
+        missing.append("unspecified")
+    return missing
 
 
 def echoes_user(reply: str, user_text: str) -> bool:
@@ -162,6 +234,14 @@ def parse_turn(raw: str, *, model: str = "") -> TurnResult:
     topic = str(data.get("topic") or "").strip().lower()
     if topic not in _TOPICS:
         topic = ""
+    if "claims" not in data:
+        claims = None
+    else:
+        raw_claims = data.get("claims")
+        if not isinstance(raw_claims, list):
+            claims = None
+        else:
+            claims = [str(item) for item in raw_claims if str(item) in CLAIM_TYPES]
     if not reply and not actions:
         return TurnResult(
             failed=True, model=model, raw=(raw or "")[:500], failure_kind="parse")
@@ -172,7 +252,21 @@ def parse_turn(raw: str, *, model: str = "") -> TurnResult:
         model=model,
         raw=(raw or "")[:500],
         topic=topic,
+        claims=claims,
     )
+
+
+def _is_provider_down(exc: BaseException) -> bool:
+    """账户欠费时不要再打备用模型，也不要按条告警。"""
+    text = str(exc)
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            text += " " + (response.text or "")
+        except Exception:
+            pass
+    low = text.lower()
+    return "arrearage" in low or "欠费" in text
 
 
 class Conversationalist:
@@ -210,6 +304,10 @@ class Conversationalist:
                     return TurnResult(
                         failed=True, model="timeout", failure_kind="timeout")
                 except Exception as exc:
+                    if _is_provider_down(exc):
+                        logger.warning("对话模型账户不可用，不再换模型: %s", exc)
+                        return TurnResult(
+                            failed=True, model="provider", failure_kind="provider")
                     last_error = exc
                     logger.warning("对话模型失败 model=%s: %s", model, exc)
                     continue
