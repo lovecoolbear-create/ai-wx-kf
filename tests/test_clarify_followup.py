@@ -44,7 +44,8 @@ def test_dialog_excerpt_keeps_the_later_judgment():
 
 
 def test_meal_fact_followup_is_not_a_question():
-    assert is_fact_correction("表面橙色的是肉松")
+    # 「的是」单独出现不再算更正；「其实是 / 不是」仍是弱提示。
+    assert not is_fact_correction("表面橙色的是肉松")
     assert is_fact_correction("那盘其实是鸡胸")
     assert is_fact_correction("跑的是五公里不是三公里")
     assert not is_fact_correction("这样吃对稳血糖有帮助吗")
@@ -66,7 +67,7 @@ def test_nutrient_summary_and_meal_label_are_not_corrections():
     assert not is_fact_correction("总结营养素")
     assert not is_fact_correction("我的晚餐")
     assert not is_fact_correction("这是我的午餐")
-    assert is_fact_correction("表面橙色的是肉松")
+    assert not is_fact_correction("表面橙色的是肉松")
     assert is_fact_correction("那盘其实是鸡胸")
 
 

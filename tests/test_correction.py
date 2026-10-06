@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
+from ai_platform.converse.turn import TurnResult
 from ai_platform.understand.understander import UnderstandResult
 from gateway.debounce.debouncer import Debouncer
 from gateway.pipeline import CursorStore, KfPipeline
@@ -60,6 +61,32 @@ class FakeKf:
         raise NotImplementedError
 
 
+class _CorrectionScript:
+    """模型替身：把识别结果译成动作。执行器负责拒绝含糊或对不上的修改。"""
+
+    force = True
+    available = True
+
+    def complete(self, ctx):
+        spec = detect_correction(ctx.get("user_text") or "")
+        if spec is None:
+            return TurnResult(reply="嗯，我在。", actions=[], model="stub")
+        if spec.action == "delete":
+            return TurnResult(
+                reply="那条我帮你撤掉了，别的记录不动。",
+                actions=[{"op": "revoke_record"}], model="stub")
+        action = {"op": "correct_metric"}
+        if spec.metric_hint:
+            action["type"] = spec.metric_hint
+        if spec.value is not None:
+            action["value"] = spec.value
+        if spec.value_dia is not None:
+            action["value_dia"] = spec.value_dia
+        return TurnResult(
+            reply="最近这条我按数字看过了。",
+            actions=[action], model="stub")
+
+
 class ChatUnderstander:
     def understand(self, message_batch, client_context, session_summary=""):
         return UnderstandResult(
@@ -77,6 +104,7 @@ def env(monkeypatch):
     u = ChatUnderstander()
     pipe = KfPipeline(kf=kf, understander=u,
                       cursor_store=CursorStore(Path(workdir) / "c.json"))
+    pipe.conversationalist = _CorrectionScript()
     s = db.get_session()
     ClientRepository(s).set_consent(USER, KF, sm.CONSENT_VERSION)
     s.close()
@@ -116,8 +144,9 @@ def test_correct_modify_single_metric(env):
     pipe, kf, _ = env
     _seed_record([{"type": "blood_glucose", "value": 6.5, "unit": "mmol/L"}])
     _say(pipe, "刚才记错了，是7.8", "m1")
-    assert any("已为你更正" in m and "血糖" in m and "6.5" in m and "7.8" in m
-               for m in kf.sent)
+    assert kf.sent
+    assert not any("刚才记错了，是7.8" in m for m in kf.sent)
+    assert not any("已为你更正" in m for m in kf.sent)
     rec = _latest()
     assert rec.metrics[0]["value"] == 7.8
     assert rec.original_metrics and rec.original_metrics[0]["value"] == 6.5  # 留痕
@@ -128,7 +157,8 @@ def test_correct_delete(env):
     pipe, kf, _ = env
     _seed_record([{"type": "blood_glucose", "value": 6.5, "unit": "mmol/L"}])
     _say(pipe, "撤销刚才那条", "m1")
-    assert any("已撤销" in m for m in kf.sent)
+    assert kf.sent
+    assert not any("撤销刚才那条" in m for m in kf.sent)
     rec = _latest()
     assert rec.metrics == []                       # 软删：清空当前指标
     assert rec.original_metrics and rec.original_metrics[0]["value"] == 6.5
@@ -143,7 +173,8 @@ def test_correct_ambiguous_multiple_metrics(env):
         {"type": "weight", "value": 70, "unit": "kg"},
     ])
     _say(pipe, "记错了，是7.8", "m1")
-    assert any("多个指标" in m and "血糖" in m and "体重" in m for m in kf.sent)
+    assert kf.sent
+    assert not any("记错了，是7.8" in m for m in kf.sent)
     rec = _latest()
     assert rec.metrics[0]["value"] == 6.5           # 未改，等客户指明
 
@@ -152,7 +183,8 @@ def test_correct_hint_mismatch(env):
     pipe, kf, _ = env
     _seed_record([{"type": "weight", "value": 70, "unit": "kg"}])
     _say(pipe, "血糖记错了，是7.8", "m1")
-    assert any("没有「血糖」" in m for m in kf.sent)
+    assert kf.sent
+    assert not any("血糖记错了，是7.8" in m for m in kf.sent)
     rec = _latest()
     assert rec.metrics[0]["value"] == 70           # 未改
 
@@ -160,13 +192,16 @@ def test_correct_hint_mismatch(env):
 def test_correct_no_record(env):
     pipe, kf, _ = env
     _say(pipe, "记错了 7.8", "m1")
-    assert any("没找到" in m for m in kf.sent)
+    assert kf.sent
+    assert not any("记错了 7.8" in m for m in kf.sent)
+    assert _latest() is None
 
 
 def test_correct_need_value(env):
     pipe, kf, _ = env
     _seed_record([{"type": "blood_glucose", "value": 6.5, "unit": "mmol/L"}])
     _say(pipe, "血糖记错了", "m1")
-    assert any("要改成多少" in m for m in kf.sent)
+    assert kf.sent
+    assert not any("血糖记错了" in m for m in kf.sent)
     rec = _latest()
     assert rec.metrics[0]["value"] == 6.5           # 没给数，未改

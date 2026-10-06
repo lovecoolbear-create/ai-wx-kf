@@ -200,6 +200,23 @@ def test_meal_correction_rewrites_diet_record(env):
     finally:
         s.close()
 
+    from ai_platform.converse.turn import TurnResult
+
+    class _MealScript:
+        force = True
+        available = True
+
+        def complete(self, ctx):
+            text = ctx["user_text"]
+            if "稳血糖" in text:
+                return TurnResult(reply="这顿对稳血糖还行，主食别再加了。", actions=[], model="stub")
+            return TurnResult(
+                reply="橙色那层是肉松，我按这个改了。",
+                actions=[{"op": "update_meal_record", "note": "表面橙色的是肉松"}],
+                model="stub",
+            )
+
+    pipe.conversationalist = _MealScript()
     _say(pipe, "表面橙色的是肉松", "m-fix")
     s = db.get_session()
     try:
@@ -207,12 +224,12 @@ def test_meal_correction_rewrites_diet_record(env):
         rec = RecordRepository(s).latest_with_diet(profile.id)
         assert rec.diet[0]["item"] == "菠萝炒饭，表面撒橙黄色粉"
         assert rec.diet[0]["note"] == "客户更正：表面橙色的是肉松"
-        assert "客户更正：表面橙色的是肉松" in rec.raw_text
         assert RecordRepository(s).latest(profile.id).id == rec.id
     finally:
         s.close()
     assert not u.calls
-    assert any("更正记下" in m for m in kf.sent)
+    assert not any("更正记下" in m for m in kf.sent)
+    assert not any("表面橙色的是肉松" in m for m in kf.sent)
 
     _say(pipe, "这样吃对稳血糖有帮助吗", "m-q")
     s = db.get_session()
@@ -244,13 +261,31 @@ def test_exercise_correction_rewrites_same_record(env):
             KF, USER, "out", "已记下这次运动。跑了三公里。")
     finally:
         s.close()
+    from ai_platform.converse.turn import TurnResult
+
+    class _ExScript:
+        force = True
+        available = True
+
+        def complete(self, _ctx):
+            return TurnResult(
+                reply="距离按五公里记。",
+                actions=[{
+                    "op": "log_exercise", "activity": "跑步",
+                    "distance_text": "五公里",
+                }],
+                model="stub",
+            )
+
+    pipe.conversationalist = _ExScript()
     _say(pipe, "跑的是五公里不是三公里", "m-ex")
     s = db.get_session()
     try:
         profile = ClientRepository(s).get_or_create(USER, KF)
         rec = RecordRepository(s).latest_logged(profile.id, kind="exercise")
         assert rec.exercise[0]["activity"] == "跑步"
-        assert "五公里" in rec.exercise[0]["feeling"]
+        assert rec.exercise[0]["distance_text"] == "五公里"
         assert RecordRepository(s).latest(profile.id).id == rec.id
     finally:
         s.close()
+    assert not any("跑的是五公里不是三公里" in m for m in kf.sent)

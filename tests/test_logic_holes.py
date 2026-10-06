@@ -324,7 +324,9 @@ def test_today_duplicate_matches_newest():
 def test_nutrition_powder_is_a_correction_not_a_nutrient_question():
     assert is_fact_correction("营养粉不是奶粉")
     assert is_fact_correction("那盘其实是鸡胸")
-    assert is_fact_correction("表面橙色的是肉松")
+    # 「的是」过宽，会把「没认出的是牛奶」整句判成更正，已从提示里拿掉。
+    assert not is_fact_correction("表面橙色的是肉松")
+    assert not is_fact_correction("最靠下是一大碗粥，这个你没说。然后那个你没认出的是牛奶")
     assert not is_fact_correction("我今天好累")
     assert not is_fact_correction("有点困")
     assert not is_fact_correction("血糖 6.5")
@@ -395,6 +397,26 @@ def _pipe(monkeypatch, output):
     return pipe, stub
 
 
+class _Script:
+    """测试用对话层：force=True 时管道走 LLM-first，不碰理解层。"""
+
+    def __init__(self, fn):
+        from ai_platform.converse.turn import TurnResult
+        self._TurnResult = TurnResult
+        self.fn = fn
+        self.calls = 0
+        self.force = True
+        self.available = True
+
+    def complete(self, ctx):
+        self.calls += 1
+        result = self.fn(ctx)
+        if isinstance(result, self._TurnResult):
+            return result
+        reply, actions = result
+        return self._TurnResult(reply=reply, actions=actions, model="stub")
+
+
 def _say(pipe, text, msgid):
     msg = {"msgtype": "text", "origin": 3, "external_userid": USER,
            "msgid": msgid, "text": {"content": text}}
@@ -407,7 +429,9 @@ def test_early_exit_does_not_swallow_drug_ask(monkeypatch):
                                draft_reply="成长曲线在这里")
     pipe, stub = _pipe(monkeypatch, chat)
     _say(pipe, "看看我的成长曲线，能不能把药停了", "m-drug")
-    assert stub.calls >= 1
+    # 用药在模型之前被拦住，理解层不应被叫来出建议。
+    assert stub.calls == 0
+    assert any("专属营养师会亲自回复" in m for m in pipe.kf.sent)
     assert any("主治医生" in m for m in pipe.kf.sent)
     assert not any("成长曲线" in m and "http" in m for m in pipe.kf.sent)
 
@@ -453,6 +477,16 @@ def test_portion_note_does_not_open_second_diet_record(monkeypatch):
         pid = profile.id
     finally:
         s.close()
+    from ai_platform.converse.turn import TurnResult
+
+    def _portion(ctx):
+        return TurnResult(
+            reply="分量记在这餐上了，不另开一条。",
+            actions=[{"op": "update_meal_record", "amount_text": ctx["user_text"]}],
+            model="stub",
+        )
+
+    pipe.conversationalist = _Script(_portion)
     _say(pipe, "一家三口的量", "m-portion")
     _say(pipe, "加了蛋白粉", "m-supp")
     s = db.get_session()
@@ -484,9 +518,29 @@ def test_fact_correction_short_ack_and_meal_slot(monkeypatch):
         pid = profile.id
     finally:
         s.close()
+    from ai_platform.converse.turn import TurnResult
+
+    def _fix(ctx):
+        text = ctx["user_text"]
+        if "晚餐" in text:
+            return TurnResult(
+                reply="这餐我改到晚餐了。",
+                actions=[{"op": "update_meal_record", "meal": "dinner"}],
+                model="stub",
+            )
+        return TurnResult(
+            reply="营养粉我改过来了，不当成奶粉。",
+            actions=[{"op": "update_meal_record", "note": text}],
+            model="stub",
+        )
+
+    script = _Script(_fix)
+    pipe.conversationalist = script
     _say(pipe, "营养粉不是奶粉", "m-fix")
     assert stub.calls == 0
-    assert any("更正记下" in m and "营养粉" in m for m in pipe.kf.sent)
+    assert script.calls >= 1
+    assert not any("更正记下" in m for m in pipe.kf.sent)
+    assert not any("营养粉不是奶粉" in m for m in pipe.kf.sent)
     _say(pipe, "改成晚餐", "m-slot")
     s = db.get_session()
     try:
@@ -566,11 +620,23 @@ def test_real_corrections_still_rewrite_the_meal(monkeypatch):
                                draft_reply="模型不该再点评")
     pipe, stub = _pipe(monkeypatch, chat)
     pid = _seed_acked_meal()
+    from ai_platform.converse.turn import TurnResult
+
+    def _fix(ctx):
+        return TurnResult(
+            reply="食材我按刚说的改好了。",
+            actions=[{"op": "update_meal_record", "note": ctx["user_text"]}],
+            model="stub",
+        )
+
+    script = _Script(_fix)
+    pipe.conversationalist = script
     _say(pipe, "那盘其实是鸡胸", "m-chicken")
     _say(pipe, "营养粉不是奶粉", "m-powder")
     assert stub.calls == 0
-    assert any("更正记下" in m and "鸡胸" in m for m in pipe.kf.sent)
-    assert any("更正记下" in m and "营养粉" in m for m in pipe.kf.sent)
+    assert script.calls == 2
+    assert not any("更正记下" in m for m in pipe.kf.sent)
+    assert not any("那盘其实是鸡胸" in m for m in pipe.kf.sent)
     s = db.get_session()
     try:
         rec = RecordRepository(s).latest_with_diet(pid)
@@ -600,9 +666,23 @@ def test_bp_correction_updates_sys_and_dia(monkeypatch):
         )
     finally:
         s.close()
+    from ai_platform.converse.turn import TurnResult
+
+    def _bp(_ctx):
+        return TurnResult(
+            reply="血压改成 128/82 了。",
+            actions=[{
+                "op": "correct_metric", "type": "blood_pressure",
+                "value": 128, "value_dia": 82,
+            }],
+            model="stub",
+        )
+
+    pipe.conversationalist = _Script(_bp)
     _say(pipe, "血压记错了，其实是128/82", "m-bp")
     assert stub.calls == 0
     assert any("128/82" in m for m in pipe.kf.sent)
+    assert not any("血压记错了，其实是128/82" in m for m in pipe.kf.sent)
     s = db.get_session()
     try:
         profile = ClientRepository(s).get_or_create(USER, KF)
