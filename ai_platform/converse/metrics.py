@@ -9,6 +9,118 @@ _DELTA_BEFORE = re.compile(r"(?:瘦了|减了|降了|胖了|轻了|重了|掉了
 _NOW_BEFORE = re.compile(r"(?:现在|目前|如今)\s*$")
 _GLUCOSE_TOPIC = re.compile(r"血糖|空腹|餐后|空臹")
 _UNIT = r"(mmol/?L|mg/?dL|mg/dl|mg)"
+_CN_DIGIT = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_UNIT = {"十": 10, "百": 100, "千": 1000}
+_CN_INT = r"[零〇一二两三四五六七八九十百千]"
+_NUM_TOKEN = (
+    rf"(?:\d+\s*点\s*\d+|{_CN_INT}+点{_CN_INT}+|{_CN_INT}+|\d+(?:\.\d+)?)"
+)
+
+
+def _spoken_int(token: str) -> int | None:
+    """一百九是 190，一百零九是 109，三十九是 39。"""
+    if not token:
+        return None
+    total = 0
+    num: int | None = None
+    last_unit = 0
+    saw_zero = False
+    seen = False
+    for ch in token:
+        if ch in _CN_DIGIT:
+            seen = True
+            if _CN_DIGIT[ch] == 0 and ch in ("零", "〇"):
+                saw_zero = True
+                num = None
+                continue
+            num = _CN_DIGIT[ch]
+            continue
+        if ch in _CN_UNIT:
+            seen = True
+            unit = _CN_UNIT[ch]
+            total += (1 if num is None else num) * unit
+            num = None
+            last_unit = unit
+            saw_zero = False
+            continue
+        return None
+    if not seen:
+        return None
+    if num is not None:
+        if last_unit >= 100 and not saw_zero:
+            total += num * (last_unit // 10)
+        else:
+            total += num
+    return total
+
+
+def parse_spoken_number(token: str) -> float | None:
+    """阿拉伯数字、二点八、2点8、三十九。"""
+    text = re.sub(r"\s+", "", token or "")
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    mixed = re.fullmatch(r"(\d+)点(\d+)", text)
+    if mixed:
+        return float(f"{mixed.group(1)}.{mixed.group(2)}")
+    if "点" in text:
+        left, right = text.split("点", 1)
+        whole = _spoken_int(left) if left else 0
+        if whole is None:
+            return None
+        frac = []
+        for ch in right:
+            if ch not in _CN_DIGIT and not ch.isdigit():
+                return None
+            frac.append(str(_CN_DIGIT[ch]) if ch in _CN_DIGIT else ch)
+        if not frac:
+            return None
+        return float(f"{whole}.{''.join(frac)}")
+    if re.fullmatch(r"\d+", text):
+        return float(text)
+    return None if _spoken_int(text) is None else float(_spoken_int(text))
+
+
+def text_has_value(text: str, value: float) -> bool:
+    """原句里有没有这个数。支持阿拉伯数字、N度M、中文数字。"""
+    compact = re.sub(r"\s+", "", text or "")
+    if abs(value - round(value)) < 1e-9:
+        token = str(int(round(value)))
+        if re.search(rf"(?<!\d){re.escape(token)}(?:\.\d+)?(?!\d)", compact):
+            return True
+    else:
+        shown = f"{value:.10f}".rstrip("0").rstrip(".")
+        if shown in compact:
+            return True
+        whole = int(value)
+        tenths = int(round((value - whole) * 10))
+        if tenths and re.search(rf"{whole}(?:度|点){tenths}(?!\d)", compact):
+            return True
+    for match in re.finditer(
+            rf"{_CN_INT}+(?:点{_CN_INT}+)?|\d+点\d+", compact):
+        parsed = parse_spoken_number(match.group(0))
+        if parsed is not None and abs(parsed - float(value)) < 0.051:
+            return True
+    for match in re.finditer(rf"(\d+|{_CN_INT}+)度(\d|{_CN_INT})", compact):
+        whole = parse_spoken_number(match.group(1))
+        frac_token = match.group(2)
+        frac = int(frac_token) if frac_token.isdigit() else _CN_DIGIT.get(frac_token)
+        if whole is None or frac is None:
+            continue
+        if abs(whole - round(whole)) > 1e-9:
+            continue
+        parsed = int(round(whole)) + frac / 10.0
+        if abs(parsed - float(value)) < 0.051:
+            return True
+    return False
+
+
+def _capture_number(token: str) -> float | None:
+    return parse_spoken_number(token)
 
 
 def _number_is_duration(text: str, match: re.Match, group: int = 1) -> bool:
@@ -17,9 +129,14 @@ def _number_is_duration(text: str, match: re.Match, group: int = 1) -> bool:
 
 
 def _number_is_quantity(text: str, match: re.Match, group: int = 1) -> bool:
-    """「1杯水」是份量，不是血糖读数。"""
+    """「1杯水」是份量，不是血糖读数。「18口干」「3个点多」仍是读数。"""
     end = match.end(group)
-    return bool(re.match(r"\s*(?:杯|碗|片|个|颗|口)", text[end:end + 3]))
+    tail = text[end:end + 4]
+    if re.match(r"\s*口(?:干|渴|苦|腔)", tail):
+        return False
+    if re.match(r"\s*个点", tail):
+        return False
+    return bool(re.match(r"\s*(?:杯|碗|片|个|颗|口)", tail))
 
 
 @dataclass
@@ -94,22 +211,26 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
             "weight", float(match.group(1)), _weight_unit(match.group(2))))
 
     glucose_hit = bool(_GLUCOSE_TOPIC.search(text))
+    _not_num = "0-9零〇一二两三四五六七八九十百千点"
     glucose_pats = [
-        rf"(?:空腹|餐后|随机|空臹)?血糖[^0-9]{{0,6}}(\d+(?:\.\d+)?)\s*(?:{_UNIT})?",
-        rf"(?:空腹|餐后|随机|空臹)\s*(\d+(?:\.\d+)?)\s*(?:{_UNIT})?",
+        rf"(?:空腹|餐后|随机|空臹)?血糖[^{_not_num}]{{0,6}}({_NUM_TOKEN})\s*({_UNIT})?",
+        rf"(?:空腹|餐后|随机|空臹)\s*({_NUM_TOKEN})\s*({_UNIT})?",
     ]
     if glucose_hit:
         glucose_pats.append(
-            rf"(?:又测|再测)\s*(\d+(?:\.\d+)?)\s*(?:{_UNIT})?")
+            rf"(?:又测|再测)\s*({_NUM_TOKEN})\s*({_UNIT})?")
     for pattern in glucose_pats:
         for match in re.finditer(pattern, text, re.IGNORECASE):
             if _number_is_duration(text, match, 1) or _number_is_quantity(text, match, 1):
+                continue
+            value = _capture_number(match.group(1))
+            if value is None:
                 continue
             unit = _glucose_unit(match.group(2) if match.lastindex and match.lastindex >= 2 else None)
             _add_span(
                 found, spans, match.start(1), match.end(1),
                 ExplicitMetric(
-                    "blood_glucose", float(match.group(1)), unit,
+                    "blood_glucose", value, unit,
                     _glucose_context_at(text, match.start(1))))
 
     for match in re.finditer(r"(\d{2,3})\s*[/／]\s*(\d{2,3})", text):
@@ -119,20 +240,38 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
             "blood_pressure_sys", float(match.group(1)), "mmHg"))
         _add_span(found, spans, match.start(2), match.end(2), ExplicitMetric(
             "blood_pressure_dia", float(match.group(2)), "mmHg"))
-    for match in re.finditer(r"(?:血压|高压|收缩压)\s*(\d{2,3})(?!\s*[/／])", text):
+    for match in re.finditer(
+            rf"(?:血压|高压|收缩压)\s*(?:是|有|到了|为)?\s*({_NUM_TOKEN})(?!\s*[/／])",
+            text):
+        value = _capture_number(match.group(1))
+        if value is None:
+            continue
         _add_span(found, spans, match.start(1), match.end(1), ExplicitMetric(
-            "blood_pressure_sys", float(match.group(1)), "mmHg"))
-    for match in re.finditer(r"(?:低压|舒张压)\s*(\d{2,3})", text):
+            "blood_pressure_sys", value, "mmHg"))
+    for match in re.finditer(
+            rf"(?:低压|舒张压)\s*(?:是|有|到了|为)?\s*({_NUM_TOKEN})", text):
+        value = _capture_number(match.group(1))
+        if value is None:
+            continue
         _add_span(found, spans, match.start(1), match.end(1), ExplicitMetric(
-            "blood_pressure_dia", float(match.group(1)), "mmHg"))
+            "blood_pressure_dia", value, "mmHg"))
 
     for match in re.finditer(
-            r"(?:体温|发烧|发热|烧到|烧至)\s*(\d+(?:\.\d+)?)\s*(℃|°C|度)?",
+            rf"(?:体温|发烧|发热|高烧|烧了|烧到|烧至)\s*({_NUM_TOKEN})"
+            rf"\s*(?:℃|°C|度)?\s*(\d|[零〇一二两三四五六七八九])?",
             text):
         if _number_is_duration(text, match, 1):
             continue
+        value = _capture_number(match.group(1))
+        if value is None:
+            continue
+        extra = match.group(2)
+        if extra and abs(value - round(value)) < 1e-9:
+            frac = int(extra) if extra.isdigit() else _CN_DIGIT.get(extra)
+            if frac is not None:
+                value = int(round(value)) + frac / 10.0
         _add_span(found, spans, match.start(1), match.end(1), ExplicitMetric(
-            "body_temperature", float(match.group(1)), "℃"))
+            "body_temperature", value, "℃"))
     for match in re.finditer(r"(?<![0-9.])(\d{2}(?:\.\d+)?)\s*(?:℃|°C)", text):
         prefix = text[max(0, match.start(1) - 2):match.start(1)]
         if prefix in ("外面", "气温", "天气"):

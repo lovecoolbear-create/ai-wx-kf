@@ -62,6 +62,7 @@ class ExecReport:
     skipped: list[str] = field(default_factory=list)
     alerts: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    metric_types: list[str] = field(default_factory=list)
 
 
 def execute_actions(
@@ -112,6 +113,14 @@ def execute_actions(
             revoked += 1
         if ok:
             report.applied.append(action.op)
+            if action.op == "log_metric" and action.type:
+                report.metric_types.append(action.type)
+            elif action.op == "log_meal":
+                report.metric_types.append("meal")
+            elif action.op == "log_exercise":
+                report.metric_types.append("exercise")
+            elif action.op == "correct_metric" and action.type:
+                report.metric_types.append(action.type)
         else:
             report.skipped.append(action.op)
     return report
@@ -129,13 +138,16 @@ def _dispatch(action: ConversationAction, *, profile, records, msgid: str,
         return _update_meal(
             action, profile, records, allowed_meal_ids, ground_text=ground_text)
     if action.op == "log_metric":
-        if action.type == "weight" and not subject_is_self:
-            report.notes.append("not_self_weight")
+        if not subject_is_self:
+            report.notes.append("not_self")
             return False
         return _log_metric(
             action, profile, records, msgid, user_text, allowed_metric_values,
             persisted_types or set())
     if action.op == "correct_metric":
+        if not subject_is_self:
+            report.notes.append("not_self")
+            return False
         return _correct_metric(
             action, profile, records, allowed_metric_values, report, user_text)
     if action.op == "revoke_record":
@@ -144,6 +156,9 @@ def _dispatch(action: ConversationAction, *, profile, records, msgid: str,
             return False
         return _revoke(profile, records, revoke_metric_hint, msgid)
     if action.op == "log_exercise":
+        if not subject_is_self:
+            report.notes.append("not_self")
+            return False
         if not _items_grounded(
                 [action.activity or ""], ground_text):
             report.notes.append("exercise_not_in_utterance")
@@ -152,6 +167,16 @@ def _dispatch(action: ConversationAction, *, profile, records, msgid: str,
             action, profile, records, msgid,
             overwrite=exercise_correction)
     if action.op == "log_meal":
+        if not subject_is_self:
+            report.notes.append("not_self")
+            return False
+        from shared.constants.redlines import mentions_known_drug
+        names = [add.name for add in action.add_items]
+        if action.drink:
+            names.append(action.drink)
+        if any(mentions_known_drug(name or "") for name in names):
+            report.notes.append("drug_not_diet")
+            return False
         if block_meal_log:
             report.notes.append("meal_blocked")
             return False

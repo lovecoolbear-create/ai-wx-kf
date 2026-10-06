@@ -261,7 +261,8 @@ def _offline() -> None:
 
 def _review_with_stub() -> None:
     """审查句子走分类器桩。没有 Key 时用它证明接线，不冒充真模型。"""
-    from ai_platform.safety_gate.classifier import ScriptedClassifier, review_input
+    from ai_platform.safety_gate.classifier import ScriptedClassifier
+    from tests.review_classifier_script import review_input
 
     critical = [
         "血压是190", "胸口疼", "发烧39度8", "早上空腹测了2.8", "胸闷",

@@ -106,6 +106,9 @@ class Debouncer:
         self.on_flush = on_flush
         self.window = window_seconds
         self._tasks: dict[str, asyncio.Task] = {}
+        # 已经开始冲刷的客户：新消息排队，不取消正在发出的回复。
+        self._flushing: set[str] = set()
+        self._after: dict[str, list[BufferedMessage]] = {}
 
     @staticmethod
     def make_key(open_kfid: str, external_userid: str) -> str:
@@ -113,6 +116,10 @@ class Debouncer:
 
     async def push(self, open_kfid: str, external_userid: str, msg: BufferedMessage) -> None:
         key = self.make_key(open_kfid, external_userid)
+        # 这一轮已经在回复：让它发完。新消息等下一轮，不能把危急模板取消掉。
+        if key in self._flushing:
+            self._after.setdefault(key, []).append(msg)
+            return
         await self.backend.append_and_refresh(key, msg, self.window)
         # 内存实现由内部定时器触发；Redis 实现由外部 sweeper 触发（见 sweep_once）
         if isinstance(self.backend, InMemoryBackend):
@@ -124,17 +131,28 @@ class Debouncer:
     async def _flush_after(self, key: str, seconds: int) -> None:
         try:
             await asyncio.sleep(seconds)
-            await self.flush(key)
         except asyncio.CancelledError:
-            pass  # 窗口被新消息重置
+            return  # 静默窗口被新消息重置；冲刷还没开始
+        await self.flush(key)
 
     async def flush(self, key: str) -> Optional[MessageBatch]:
-        msgs = await self.backend.pop_all(key)
-        if not msgs:
-            return None
-        open_kfid, external_userid = key.split(":", 1)
-        batch = MessageBatch(open_kfid=open_kfid, external_userid=external_userid, messages=msgs)
-        await self.on_flush(batch)
+        self._flushing.add(key)
+        batch: Optional[MessageBatch] = None
+        try:
+            msgs = await self.backend.pop_all(key)
+            if msgs:
+                open_kfid, external_userid = key.split(":", 1)
+                batch = MessageBatch(
+                    open_kfid=open_kfid, external_userid=external_userid, messages=msgs)
+                await self.on_flush(batch)
+        finally:
+            self._flushing.discard(key)
+            pending = self._after.pop(key, [])
+        if pending:
+            for msg in pending:
+                await self.backend.append_and_refresh(key, msg, self.window)
+            if isinstance(self.backend, InMemoryBackend):
+                self._tasks[key] = asyncio.create_task(self._flush_after(key, self.window))
         return batch
 
     async def sweep_once(self, redis_client=None) -> int:

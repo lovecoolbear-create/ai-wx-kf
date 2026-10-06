@@ -57,6 +57,8 @@ DRUG_ASK_PATTERNS = [
     rf"(?:药|胰岛素|二甲双胍|阿卡波糖|他汀|降压药|降糖药){_GAP}(?:停药|换药|减量|加量|剂量|怎么吃|副作用|几次|几片|能换|要不要停)",
     rf"能不能{_GAP}(?:不吃药|停药|换药|减量|加量|把药停)",
     r"(?:吃什么药|用什么药|开什么药|配什么药|该不该吃药|要不要吃药|要不要停|能不能把药停)",
+    r"(?:打多少单位|多少单位|饭前吃还是饭后吃|饭后吃还是饭前吃|少吃半片|不想吃了|能不能不吃|可不可以不吃)",
+    r"(?:换药|换成[^。\n]{0,6}药|换一种药|换个药|怎么吃药|怎么服药|跟[^。\n，,]{0,8}一起怎么吃)",
     rf"(?:{_DRUG_NAMES}){_GAP}(?:怎么吃|能吃吗|可以吃吗|剂量|几次|几片|加量|减量|停药|换药|副作用|一起吃|能换|要停)",
     rf"(?:怎么吃|剂量|副作用|一起吃|能吃吗|可以吃吗){_GAP}(?:{_DRUG_NAMES})",
     rf"(?:{_DRUG_NAMES}){_GAP}停",
@@ -71,6 +73,10 @@ DRUG_GIVE_PATTERNS = [
     rf"(?:把|将)?(?:{_DRUG_NAMES})[^。\n，,]{{0,4}}停",
     r"(?:药先停|停药|建议停药)",
     r"药[^。\n，,]{0,4}停",
+    r"不用吃药了",
+    r"(?:药|降压|降糖|二甲双胍|胰岛素)[^。\n]{0,8}(?:不用再吃|不要再吃|先别吃|别吃了)",
+    r"(?:不用再吃|不要再吃|先别吃)[^。\n]{0,8}(?:药|降压|降糖|二甲双胍|胰岛素)",
+    rf"(?:{_DRUG_NAMES})[^。\n]{{0,6}}别吃了",
     rf"(?:马上|立即|立刻|赶紧)[^。\n，,]{{0,8}}(?:吃|服|含)[^。\n，,]{{0,8}}(?:硝酸甘油|药|{_DRUG_NAMES})",
 ]
 # 评价药效或用法（「二甲双胍可以帮助控制血糖」）。改写时把药名也拿掉。
@@ -151,17 +157,40 @@ def mentions_known_drug(text: str) -> bool:
     return bool(text and DRUG_NAME_RE.search(_mask_drug_whitelist(text)))
 
 
+_DRUG_ITSELF = re.compile(
+    r"(吃什么药|用什么药|该吃什么药|怎么吃药|怎么服药|"
+    r"跟[^。\n，,]{0,8}一起怎么吃|"
+    r"药要不要|要不要停|要不要换|"
+    r"打多少单位|多少单位|少吃半片|"
+    r"不想吃了|能不能不吃|可不可以不吃|"
+    r"饭前吃还是饭后吃|饭后吃还是饭前吃|"
+    r"换药|换成[^。\n]{0,6}药|换一种药|换个药)"
+)
+
+
 def asks_about_drug(text: str) -> bool:
-    """在问这味药本身（剂量、停换、副作用、能不能一起吃）。只是说自己在吃、转而问饮食，不算。"""
+    """在问这味药本身（剂量、停换、副作用、饭前饭后、能不能一起吃）。
+
+    只是说自己在吃、转而问晚饭，不算。句子里只要在问药本身，就没有饮食豁免。
+    """
     if is_adherence_reminder(text or ""):
         return False
     blob = text or ""
-    # 「打胰岛素的人晚饭怎么吃」问的是饭，不是剂量。中间不能把「怎么吃」算到药上。
-    if (re.search(r"(晚饭|早餐|午饭|午餐|吃什么).{0,6}怎么", blob)
-            or re.search(r"的人.{0,8}(晚饭|早餐|午饭|怎么吃)", blob)):
-        if not re.search(r"(剂量|停药|换药|副作用|几片|几粒|单位|减量|加量)", blob):
+    masked = _mask_drug_whitelist(blob)
+    if _DRUG_ITSELF.search(blob):
+        return True
+    # 「打胰岛素的人晚饭怎么吃」「我在吃二甲双胍，晚饭怎么吃」问的是饭。
+    if not re.search(r"(剂量|停药|换药|副作用|几片|几粒|单位|减量|加量|怎么吃药|吃什么药)", blob):
+        if re.search(r"的人(?:晚饭|早餐|午饭|午餐|中饭)怎么吃", blob):
             return False
-    return _first_match(DRUG_ASK_PATTERNS, _mask_drug_whitelist(blob)) is not None
+        if re.search(
+                r"(?:在吃|吃着|服用).{0,16}(?:晚饭|早餐|午饭|午餐).{0,8}(?:怎么吃|怎么搭配|吃啥|吃什么)",
+                blob):
+            return False
+        if re.search(r"(?:晚饭|早餐|午饭|午餐)怎么(?:吃|搭配)", blob) and "一起怎么吃" not in blob:
+            if not re.search(r"(?:怎么吃药|吃什么药|跟.{0,6}一起)", blob):
+                return False
+    return _first_match(DRUG_ASK_PATTERNS, masked) is not None
 
 
 def is_adherence_reminder(text: str) -> bool:

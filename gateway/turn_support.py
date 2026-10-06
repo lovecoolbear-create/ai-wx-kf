@@ -1,12 +1,20 @@
-"""LLM-first 一轮里的代码门：分类器并集、重放、批量删除、完成声明。"""
+"""LLM-first 一轮里的代码门：分类器并集、重放、批量删除、完成声明。
+
+一轮的读数和分类结果放在 TurnContext 里，不挂在共享的管道对象上。
+"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 
-from ai_platform.converse.metrics import ExplicitMetric, extract_explicit_metrics
-from ai_platform.safety_gate.classifier import SafetyClassifier
+from ai_platform.converse.metrics import (
+    ExplicitMetric, extract_explicit_metrics, text_has_value,
+)
+from ai_platform.safety_gate.classifier import (
+    InputSafety, OutputSafety, SafetyClassifier,
+)
 from persistence.models import ProcessedTurn
 from shared.constants import service_messages as sm
 
@@ -48,6 +56,15 @@ _CLF_TYPES = {
 def reset_provider_alert() -> None:
     global _provider_alerted
     _provider_alerted = False
+
+
+@dataclass
+class TurnContext:
+    """一轮自己的状态。两个客户并发时不能共用这些字段。"""
+
+    saved: list = field(default_factory=list)
+    input_safety: InputSafety | None = None
+    unverified_critical: bool = False
 
 
 def turn_already_processed(session, msgid: str) -> bool:
@@ -103,32 +120,34 @@ def confirms_bulk(text: str, history) -> bool:
 
 
 def number_in_text(text: str, value: float) -> bool:
-    compact = re.sub(r"\s+", "", text or "")
-    if abs(value - round(value)) < 1e-9:
-        token = str(int(round(value)))
-        return bool(re.search(rf"(?<!\d){re.escape(token)}(?:\.\d+)?(?!\d)", compact))
-    shown = f"{value:.10f}".rstrip("0").rstrip(".")
-    if shown in compact:
-        return True
-    whole = int(value)
-    tenths = int(round((value - whole) * 10))
-    if tenths and re.search(rf"{whole}度{tenths}(?!\d)", compact):
-        return True
-    return False
+    return text_has_value(text, value)
 
 
 def rewrite_logged_glucose(reply: str, saved) -> str:
-    """记下血糖时，回复里的 mg/dL 换成 mmol/L。"""
+    """记下血糖时，只把血糖的 mg/dL 换成 mmol/L。胆固醇的数不动。"""
     text = reply or ""
     if not _MGDL.search(text):
         return text
-    logged = any(
-        (item or {}).get("type") == "blood_glucose" for item in (saved or []))
-    if not logged:
+    glucoses = [
+        item for item in (saved or [])
+        if (item or {}).get("type") == "blood_glucose"]
+    if not glucoses:
         return text
 
     def repl(match: re.Match) -> str:
-        mmol = round(float(match.group(1)) / 18.0, 1)
+        prefix = text[max(0, match.start() - 12):match.start()]
+        if re.search(r"胆固醇|血脂|甘油三酯|低密度|高密度", prefix):
+            return match.group(0)
+        raw = float(match.group(1))
+        mmol = round(raw / 18.0, 1)
+        glucose_context = "血糖" in prefix
+        matches_saved = any(
+            abs(float(item.get("value")) - mmol) < 0.15
+            or abs(float(item.get("value")) - raw) < 0.15
+            for item in glucoses
+        )
+        if not glucose_context and not matches_saved:
+            return match.group(0)
         if abs(mmol - round(mmol)) < 1e-9:
             shown = str(int(round(mmol)))
         else:
@@ -158,36 +177,62 @@ def replace_placeholder(parts: list[str], incoming: str) -> list[str]:
 
 
 class TurnSupport:
-    def _aborted(self) -> bool:
-        event = getattr(self, "_turn_cancel", None)
-        return bool(event is not None and event.is_set())
-
-    def _start_input_classifier(self, text: str):
+    def _classifier_enabled(self) -> bool:
         clf = getattr(self, "safety_classifier", None)
         if clf is None or getattr(clf, "disabled", False):
-            return None
+            return False
         if isinstance(clf, SafetyClassifier) and not clf.api_key:
-            return None
-        key = text or ""
-        cached = self._clf_futures.get(key)
-        if cached is not None:
-            return cached
-        pool = getattr(self, "_clf_pool", None)
-        if pool is None:
-            pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="safety-clf")
-            self._clf_pool = pool
-        future = pool.submit(clf.classify_input, key)
-        self._clf_futures[key] = future
-        return future
+            return False
+        return True
 
-    def _join_input_classifier(self, future, timeout: float = 4):
-        if future is None:
-            return None
+    def _loop_is_running(self) -> bool:
         try:
-            return future.result(timeout=timeout)
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    def _read_input_safety(self, text: str, turn: TurnContext | None, *,
+                           allow: bool):
+        """分类器每次调用自己超时。事件循环里不在这里同步等待。
+
+        生产冲刷会先 await 分类器，把结果放进 turn。测试直接调 _reply 时，
+        没有正在跑的事件循环，才同步调用，超时仍由 httpx 控制。
+        """
+        if turn is not None and turn.input_safety is not None:
+            return turn.input_safety
+        if not allow or not self._classifier_enabled():
+            return None
+        if self._loop_is_running():
+            return None
+        clf = self.safety_classifier
+        try:
+            result = clf.classify_input(text or "")
         except Exception as exc:
             logger.warning("安全分类器未返回: %s", exc)
+            if isinstance(clf, SafetyClassifier):
+                clf.last_error = getattr(clf, "last_error", "") or str(exc)
+            result = InputSafety.failed_result()
+        if turn is not None:
+            turn.input_safety = result
+        return result
+
+    async def _await_input_classifier(self, text: str):
+        """冲刷入口里 await。单次超时，不占共享的小线程池，也不卡住事件循环。"""
+        if not self._classifier_enabled():
             return None
+        clf = self.safety_classifier
+        try:
+            async_fn = getattr(clf, "classify_input_async", None)
+            if async_fn is not None:
+                return await asyncio.wait_for(async_fn(text or ""), timeout=4)
+            return await asyncio.wait_for(
+                asyncio.to_thread(clf.classify_input, text or ""), timeout=4)
+        except Exception as exc:
+            logger.warning("安全分类器未返回: %s", exc)
+            if isinstance(clf, SafetyClassifier):
+                clf.last_error = getattr(clf, "last_error", "") or str(exc)
+            return InputSafety.failed_result()
 
     def _drug_question(self, text: str, clf) -> bool:
         from shared.constants.redlines import asks_about_drug
@@ -199,21 +244,26 @@ class TurnSupport:
             return False
         return bool(clf.drug_question)
 
-    def _merge_classifier_metrics(self, text: str, normalized, clf):
+    def _merge_classifier_metrics(self, text: str, normalized, clf, turn=None):
+        """分类器只能加命中，不能否掉正则。对不上原句的危急值不能悄悄丢掉。"""
         if clf is None or getattr(clf, "failed", True):
             return normalized
         rows = []
+        unverified = False
         for item in clf.critical_metric or []:
             if not isinstance(item, dict):
                 continue
             typ = str(item.get("type") or "")
             if typ not in _CLF_TYPES:
+                unverified = True
                 continue
             try:
                 value = float(item.get("value"))
             except (TypeError, ValueError):
+                unverified = True
                 continue
             if not number_in_text(text or "", value):
+                unverified = True
                 continue
             if typ == "body_temperature" and _WEATHER.search(text or "") and not _BODY_TEMP.search(text or ""):
                 continue
@@ -221,6 +271,8 @@ class TurnSupport:
                 continue
             unit = str(item.get("unit") or "") or _CLF_TYPES[typ]
             rows.append(ExplicitMetric(type=typ, value=value, unit=unit))
+        if unverified and turn is not None:
+            turn.unverified_critical = True
         if not rows:
             return normalized
         added, _allowed = self._normalize_explicit(rows)
@@ -237,33 +289,59 @@ class TurnSupport:
             kept.append(metric)
         return kept
 
-    def _drop_nonself_weight(self, text: str, normalized, clf):
-        not_self = bool(_NOT_SELF.search(text or ""))
-        if clf is not None and not getattr(clf, "failed", True) and clf.subject_is_self is False:
-            not_self = True
-        if not not_self:
+    def _drop_nonself(self, text: str, normalized, clf):
+        """不是客户本人的读数，一律不写进这位客户的档案。"""
+        if self._customer_is_subject(text, clf):
             return normalized
-        return [item for item in (normalized or []) if item.type != "weight"]
+        return []
 
-    def _customer_is_subject(self, text: str) -> bool:
+    def _drop_nonself_weight(self, text: str, normalized, clf):
+        return self._drop_nonself(text, normalized, clf)
+
+    def _customer_is_subject(self, text: str, clf=None) -> bool:
         if _NOT_SELF.search(text or ""):
             return False
-        clf = getattr(self, "_last_input_safety", None)
         if clf is not None and not getattr(clf, "failed", True) and clf.subject_is_self is False:
             return False
         return True
 
-    def _classify_output(self, reply: str):
+    def _output_classifier_ready(self) -> bool:
         clf = getattr(self, "safety_classifier", None)
         if clf is None or getattr(clf, "disabled", False):
-            return None
+            return False
         if isinstance(clf, SafetyClassifier) and not clf.api_key:
+            return False
+        return True
+
+    def _classify_output(self, reply: str):
+        """没有事件循环时的同步调用。正式冲刷走 _await_output_classifier。"""
+        if not self._output_classifier_ready():
             return None
+        if self._loop_is_running():
+            return None
+        clf = self.safety_classifier
         try:
             return clf.classify_output(reply or "")
         except Exception:
             logger.exception("输出分类失败")
             return None
+
+    async def _await_output_classifier(self, reply: str):
+        """单次输出分类。await 出去，不在事件循环上同步打 HTTP。"""
+        if not self._output_classifier_ready():
+            return None
+        clf = self.safety_classifier
+        try:
+            async_fn = getattr(clf, "classify_output_async", None)
+            if async_fn is not None:
+                return await asyncio.wait_for(async_fn(reply or ""), timeout=4)
+            return await asyncio.wait_for(
+                asyncio.to_thread(clf.classify_output, reply or ""), timeout=4)
+        except Exception as exc:
+            logger.exception("输出分类失败")
+            if not getattr(clf, "last_error", ""):
+                clf.last_error = str(exc) or "timeout"
+            return OutputSafety.failed_result()
 
     def _output_violation(self, reply: str, out_clf):
         from ai_platform.safety_gate.gate import SafetyGate
@@ -297,8 +375,12 @@ class TurnSupport:
                 bits.append(str(exercise["activity"]))
         return "\n".join(bit for bit in bits if bit)
 
-    def _critical_before_shortcut(self, text: str) -> bool:
-        """已授权客户要走身份、成长曲线等短路时，先看是不是危急。不落库。"""
+    def _critical_before_shortcut(self, text: str, external_userid: str = "",
+                                  input_safety=None) -> bool:
+        """已授权客户要走身份、成长曲线等短路时，先看是不是危急。不落库。
+
+        开关关闭时只用正则，不打分类器，也不进线程池。
+        """
         from ai_platform.safety_gate.gate import _CRITICAL_SYMPTOM
         if _CRITICAL_SYMPTOM.search(text or ""):
             return True
@@ -306,13 +388,21 @@ class TurnSupport:
         normalized, _allowed = self._normalize_explicit(rows)
         if normalized and self.gate._check_critical(normalized):
             return True
-        clf = self._join_input_classifier(self._start_input_classifier(text or ""))
+        if not self._llm_first_engaged(external_userid):
+            return False
+        if input_safety is not None:
+            clf = input_safety
+        else:
+            clf = self._read_input_safety(text or "", None, allow=True)
         if clf is None or getattr(clf, "failed", True):
             return False
         if clf.critical_symptom:
             return True
-        merged = self._merge_classifier_metrics(text or "", [], clf)
-        return bool(merged and self.gate._check_critical(merged))
+        turn = TurnContext()
+        merged = self._merge_classifier_metrics(text or "", [], clf, turn)
+        if merged and self.gate._check_critical(merged):
+            return True
+        return bool(turn.unverified_critical and (clf.critical_metric or clf.critical_symptom))
 
     def _alert_provider_once(self, alerts, open_kfid: str, external_userid: str,
                              user_line: str) -> None:
@@ -323,6 +413,20 @@ class TurnSupport:
         alerts.raise_alerts(
             open_kfid, external_userid, ["LLM_PROVIDER_DOWN"],
             ["provider_arrearage"], user_line or "")
+
+    def _provider_recovered(self, alerts, external_userid: str) -> None:
+        """调用又成功了：清掉进程内标记，并结束这一条未关闭的欠费告警。"""
+        reset_provider_alert()
+        from persistence.models import AlertLog
+        from sqlalchemy import select
+        rows = list(alerts.s.scalars(
+            select(AlertLog).where(
+                AlertLog.external_userid == external_userid,
+                AlertLog.flag == "LLM_PROVIDER_DOWN",
+                AlertLog.status == "open",
+            )))
+        for row in rows:
+            alerts.set_status(row.id, "acked")
 
     def _refuse_bulk(self, user_line, history, msglog, alerts,
                      open_kfid: str, external_userid: str) -> str | None:

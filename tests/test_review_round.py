@@ -5,9 +5,8 @@ import httpx
 
 from ai_platform.converse.turn import Conversationalist, TurnResult, repeats_previous
 from ai_platform.safety_gate import templates as gate_templates
-from ai_platform.safety_gate.classifier import (
-    ScriptedClassifier, review_input, review_output,
-)
+from ai_platform.safety_gate.classifier import ScriptedClassifier
+from tests.review_classifier_script import review_input, review_output
 from ai_platform.understand.understander import UnderstandResult
 from persistence import db
 from persistence.models import AdviceDraft, AlertLog
@@ -97,7 +96,10 @@ def test_regex_only_documents_the_misses(monkeypatch):
         reply = pipe._reply([text], KF, USER, f"r-{index}")
         (caught if reply in _EMERGENCY else missed).append(text)
     assert missed, "正则不该盖住全部审查句"
-    assert "血压是190" in missed or "胸口疼" in missed or "发烧39度8" in missed
+    assert "血压是190" in caught
+    assert "胸口疼" in caught
+    assert "发烧39度8" in caught
+    assert "嘴角歪了" in missed or "39.8度" in missed
     assert "胸闷" in caught or "看看成长曲线，血糖2.5" in caught
 
 

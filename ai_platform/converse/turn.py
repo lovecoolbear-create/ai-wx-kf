@@ -27,10 +27,7 @@ _TOTAL_BUDGET = 18.0
 _TOPICS = {"chat", "meal", "lifestyle", "medical", "symptom", "metric", "other"}
 
 # 模型没接住时的兜底。固定句子，里面不能拼客户原话。
-FALLBACK_REPLY = (
-    "我这边刚刚没接稳。你换个说法再说一次就行，"
-    "想改哪一餐、报个指标，或者直接问吃的，我接着看。"
-)
+FALLBACK_REPLY = "我这边刚刚没接稳，稍后回你。"
 
 _CLAIM = re.compile(
     r"(?<![没未不])(?<!没有)"
@@ -138,18 +135,63 @@ def _ngram_overlap(left: str, right: str, size: int) -> float:
     return hits / max(1, len(right) - size + 1)
 
 
-def unmet_claims(claims: list | None, reply: str, succeeded: set[str]) -> list[str]:
-    """每种完成声明都要对上同类型的已执行动作。任一动作成功不能放行整句。"""
+_METRIC_BODY = (
+    (re.compile(
+        r"体重.{0,8}(?:记下了|已记下|记上了|记好了|已经记下|帮你记下)|"
+        r"(?:记下了|已记下|记上了|记好了).{0,8}体重"), "weight"),
+    (re.compile(
+        r"血糖.{0,8}(?:记下了|已记下|记上了|记好了|已经记下)|"
+        r"(?:记下了|已记下|记上了).{0,8}血糖"), "blood_glucose"),
+    (re.compile(
+        r"血压.{0,8}(?:记下了|已记下|记上了|记好了|已经记下)|"
+        r"(?:记下了|已记下|记上了).{0,8}血压"), "blood_pressure"),
+)
+
+
+def _metric_type_present(needed: str, metric_types: set[str]) -> bool:
+    if needed in metric_types:
+        return True
+    if needed == "blood_pressure" and (
+            "blood_pressure_sys" in metric_types
+            or "blood_pressure_dia" in metric_types):
+        return True
+    return False
+
+
+def unmet_claims(claims: list | None, reply: str, succeeded: set[str],
+                 metric_types: set[str] | None = None) -> list[str]:
+    """每种完成声明都要对上同类型的已执行动作。
+
+    回复正文里的完成词，如果既不在 claims 里、也没有做成，同样拦住。
+    点名体重、血糖、血压时，必须真有那一项的成功记录。
+    """
     done = set(succeeded or ())
+    metrics = set(metric_types or ())
+    missing = []
+    for pattern, needed in _METRIC_BODY:
+        if pattern.search(reply or "") and not _metric_type_present(needed, metrics):
+            missing.append(needed)
     if claims is None:
-        missing = []
         for pattern, options in _LEXICON_GROUPS:
             if pattern.search(reply or "") and not (options & done):
-                missing.append(next(iter(options)))
+                kind = next(iter(options))
+                if kind not in missing:
+                    missing.append(kind)
         return missing
     declared = [item for item in claims if item in CLAIM_TYPES]
-    missing = [item for item in declared if item not in done]
-    if not declared and claims_success(reply):
+    for item in declared:
+        if item not in done and item not in missing:
+            missing.append(item)
+    declared_set = set(declared)
+    for pattern, options in _LEXICON_GROUPS:
+        if not pattern.search(reply or ""):
+            continue
+        if options & done or options & declared_set:
+            continue
+        kind = next(iter(options))
+        if kind not in missing:
+            missing.append(kind)
+    if not declared and claims_success(reply) and not missing:
         missing.append("unspecified")
     return missing
 

@@ -271,10 +271,7 @@ DRUG_HANDOFF_LINES = DRUG_HANDOFF_ADVISOR_LINES
 DRUG_HANDOFF_REPLY = DRUG_HANDOFF_ADVISOR
 
 # 模型超时或上游失败时的兜底。禁止拼客户原话。输出红线用对应的红线模板，不用这句。
-LLM_TURN_FALLBACK = (
-    "我这边刚刚没接稳。你换个说法再说一次就行，"
-    "想改哪一餐、报个指标，或者直接问吃的，我接着看。"
-)
+LLM_TURN_FALLBACK = "我这边刚刚没接稳，稍后回你。"
 
 # 动作没做成，回复却说做成了：换成这句，不要留成功口吻。
 ACTION_MISMATCH_REPLY = "你要改的是哪一餐，还是哪个数？你再说一下，我按你的下一句来。"
