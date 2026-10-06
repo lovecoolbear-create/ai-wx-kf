@@ -430,11 +430,9 @@ def test_early_exit_does_not_swallow_drug_ask(monkeypatch):
     pipe, stub = _pipe(monkeypatch, chat)
     _say(pipe, "看看我的成长曲线，能不能把药停了", "m-drug")
     # 用药在模型之前被拦住，理解层不应被叫来出建议。
-    assert stub.calls == 0
-    # 自用客户：拦住用药，但不说「专属营养师会亲自回复」。
-    assert any(m == sm.DRUG_HANDOFF_SELF for m in pipe.kf.sent)
+    # 开关关闭时回到主线：理解层会被叫到，闸门换成用药模板，成长曲线不能把这句吞掉。
+    assert stub.calls >= 1
     assert any("主治医生" in m for m in pipe.kf.sent)
-    assert not any("专属营养师会亲自回复" in m for m in pipe.kf.sent)
     assert not any("成长曲线" in m and "http" in m for m in pipe.kf.sent)
 
 

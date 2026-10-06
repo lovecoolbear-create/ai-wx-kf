@@ -1,9 +1,9 @@
-"""常见食物的粗估热量和蛋白质。给模型当上下文，避免它自己编克数。"""
+"""常见食物的粗估热量和蛋白质。按每一道菜自己的份量算，不把整句的倍数套到所有菜上。"""
 from __future__ import annotations
 
 import re
 
-# (关键词, 千卡, 蛋白质克, 份量说明)。先匹配更长的词。
+# (关键词, 千卡, 蛋白质克, 份量说明)。长名字先匹配。
 _TABLE = (
     ("牛肉面", 480, 22.0, "一碗"),
     ("鸡蛋", 78, 6.5, "1个"),
@@ -31,41 +31,62 @@ _TABLE = (
 )
 
 _AMOUNT = (
-    (re.compile(r"两大碗|两碗"), 2.0),
+    (re.compile(r"两大碗|两碗|两大"), 2.0),
     (re.compile(r"一大碗|大碗"), 1.4),
     (re.compile(r"小半碗|半碗"), 0.5),
     (re.compile(r"一小碗|小碗"), 0.7),
     (re.compile(r"一碗|1碗"), 1.0),
     (re.compile(r"两杯|2杯"), 2.0),
     (re.compile(r"一杯|1杯"), 1.0),
-    (re.compile(r"两个|两颗|2个"), 2.0),
-    (re.compile(r"一个|一颗|1个"), 1.0),
+    (re.compile(r"两个|两颗|两只|2个"), 2.0),
+    (re.compile(r"三个|3个"), 3.0),
+    (re.compile(r"一个|一颗|一只|1个"), 1.0),
+)
+_SPLIT = re.compile(r"[、,，;；\n]|和(?=[一-龥])")
+_NOISE = re.compile(r"^\[图片\]\s*")
+_TAIL = re.compile(r"(?:这顿饭|这顿|这餐)$")
+_QTY_PREFIX = re.compile(
+    r"^(?:一大碗|大碗|一小碗|小碗|一碗|两碗|半碗|"
+    r"一杯|两杯|一小杯|一个|两个|三个|一颗|两颗|一份)+"
 )
 
 
 def _factor(text: str) -> float:
-    for pat, factor in _AMOUNT:
-        if pat.search(text or ""):
+    for pattern, factor in _AMOUNT:
+        if pattern.search(text or ""):
             return factor
     return 1.0
 
 
+def _core(segment: str) -> str:
+    text = (segment or "").strip()
+    previous = None
+    while previous != text:
+        previous = text
+        text = _QTY_PREFIX.sub("", text).strip()
+    return text
+
+
 def estimates_for_text(text: str) -> list[dict]:
-    """按菜名给估算。同一句里同一关键词只出一次。"""
+    """每道菜单独估。菜名要对上整道菜，不把「鱼香肉丝」算成鱼。"""
     blob = text or ""
     if not blob.strip():
         return []
-    factor = _factor(blob)
-    used: set[str] = set()
+    segments = [part.strip() for part in _SPLIT.split(blob) if part.strip()]
+    if not segments:
+        segments = [blob.strip()]
     out: list[dict] = []
-    for name, kcal, protein, basis in _TABLE:
-        if name in used or name not in blob:
+    for segment in segments:
+        core = _TAIL.sub("", _NOISE.sub("", _core(segment))).strip()
+        factor = _factor(segment)
+        matched = None
+        for name, kcal, protein, basis in _TABLE:
+            if core == name:
+                matched = (name, kcal, protein, basis)
+                break
+        if matched is None:
             continue
-        # 「牛肉面」已经覆盖「牛肉」
-        if any(name != longer and name in longer and longer in blob
-               for longer, *_ in _TABLE):
-            continue
-        used.add(name)
+        name, kcal, protein, basis = matched
         out.append({
             "item": name,
             "kcal": round(kcal * factor),

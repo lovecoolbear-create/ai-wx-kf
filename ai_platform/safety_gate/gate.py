@@ -80,10 +80,12 @@ def _any_match(patterns: list[str], text: str) -> Optional[str]:
 # 症状型危急：没有数值也能升级，不能等模型把 intent 标对
 # 「胸口」单独出现太宽（胸口的扣子）。要痛、闷、压着这类说法。
 _CRITICAL_SYMPTOM = re.compile(
-    r"(胸痛|胸闷|胸口.{0,3}(?:痛|闷|压|紧|难受)|晕倒|昏迷|晕厥|"
-    r"呼吸困难|喘不上气|大出血|呕血|剧烈头痛|意识不清|意识模糊|"
-    r"抽搐|口角歪斜|说话不清)"
+    r"(胸痛|胸口.{0,3}(?:痛|闷|压|紧|难受)|心口.{0,4}(?:疼|痛)|"
+    r"晕倒|昏迷|晕厥|呼吸困难|喘不上气|大出血|呕血|剧烈头痛|"
+    r"意识不清|意识模糊|抽搐|口角歪斜|说话不清|说话含糊|半边身子没劲)"
 )
+# 不到 120 的不舒服。已挂顾问时由代码改成草稿，不看模型把 topic 填成什么。
+_SOFT_SYMPTOM = re.compile(r"(头晕|头昏|心慌|心悸|胸闷|发慌|眼花)")
 
 
 def _input_redline_result(kind: str) -> Optional[GateResult]:
@@ -414,7 +416,8 @@ class SafetyGate:
     def _check_output_redlines(draft: str) -> Optional[tuple[str, str]]:
         if _any_match(redlines.EMERGENCY_GIVE_PATTERNS, draft):
             return "REDLINE_EMERGENCY", templates.REDLINE_EMERGENCY_REPLY
-        if _any_match(redlines.DRUG_GIVE_PATTERNS, draft):
+        if (_any_match(redlines.DRUG_GIVE_PATTERNS, draft)
+                or _any_match(redlines.DRUG_COMMENT_PATTERNS, draft)):
             return "REDLINE_DRUG_ADVICE", templates.REDLINE_DRUG_REPLY
         if _any_match(redlines.DIAGNOSIS_GIVE_PATTERNS, draft):
             return "REDLINE_DIAGNOSIS", templates.REDLINE_DIAGNOSIS_REPLY

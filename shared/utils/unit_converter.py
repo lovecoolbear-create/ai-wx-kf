@@ -19,7 +19,7 @@ _WEIGHT_FACTORS = {
 
 _GLUCOSE_FACTORS = {
     "mmol/L": 1.0, "mmol/l": 1.0,
-    "mg/dL": 1 / 18.0, "mg/dl": 1 / 18.0,
+    "mg/dL": 1 / 18.0, "mg/dl": 1 / 18.0, "mg": 1 / 18.0, "MG": 1 / 18.0,
 }
 
 _LIPID_FACTORS = {

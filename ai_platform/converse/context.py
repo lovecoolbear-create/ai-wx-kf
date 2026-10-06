@@ -83,7 +83,7 @@ def _meal_view(record) -> dict:
         "id": getattr(record, "id", None),
         "created_at": created.isoformat() if created is not None else None,
         "age_hours": age,
-        "this_meal": age is not None and age <= THIS_MEAL_HOURS,
+        "this_meal": False,
         "items": [
             {
                 "name": (d.get("item") or ""),
@@ -175,8 +175,17 @@ def build_turn_context(*, user_text: str, history: list, profile, health: dict |
                         extra_hints: dict | None = None) -> dict:
     """近期对话从旧到新；餐和运动最新在前。当前句单独放在 user_text。"""
     health = health or {}
+    current_bits = {
+        line.strip() for line in (user_text or "").splitlines() if line.strip()
+    }
+    current_bits.add((user_text or "").strip())
     turns = []
     for message in list(history or [])[-12:]:
+        content = (getattr(message, "content", None) or "")
+        if isinstance(message, dict):
+            content = message.get("content") or ""
+        if content.strip() in current_bits:
+            continue
         line = _turn_line(message)
         if line:
             turns.append(line)
@@ -201,6 +210,7 @@ def build_turn_context(*, user_text: str, history: list, profile, health: dict |
             if rec.metrics and open_metrics is None:
                 open_metrics = _metric_view(rec)
         _prefer_newer_photo(meals, history)
+        _mark_only_newest_meal(meals)
         if focus_meal_id is not None:
             for meal in meals:
                 meal["this_meal"] = meal.get("id") == focus_meal_id
@@ -228,8 +238,8 @@ def build_turn_context(*, user_text: str, history: list, profile, health: dict |
         "prior_turns_note": (
             "这些是已经回复过的旧对话，只帮你理解「这顿」「刚才」。"
             "不要回答它们，不要把它们的动作再做一遍。"
+            "当前要回答的只有 user_text，历史不会再出现第二遍。"
         ),
-        "recent_turns": turns,
         "recent_meals": meals,
         "recent_exercise": exercise,
         "profile": {
@@ -249,6 +259,27 @@ def build_turn_context(*, user_text: str, history: list, profile, health: dict |
         "focus_meal_id": focus_meal_id,
         "hints": hints,
     }
+
+
+def _mark_only_newest_meal(meals: list) -> None:
+    """「这一餐」只指最新的一餐，不是 36 小时里的每一餐。"""
+    if any(meal.get("this_meal") for meal in meals):
+        seen = False
+        for meal in meals:
+            if meal.get("this_meal") and not seen:
+                seen = True
+            else:
+                meal["this_meal"] = False
+        return
+    chosen = False
+    for meal in meals:
+        age = meal.get("age_hours")
+        if (not chosen and meal.get("id") is not None
+                and age is not None and age <= THIS_MEAL_HOURS):
+            meal["this_meal"] = True
+            chosen = True
+        else:
+            meal["this_meal"] = False
 
 
 def _prefer_newer_photo(meals: list, history: list) -> None:

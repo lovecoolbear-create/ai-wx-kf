@@ -34,6 +34,8 @@ _METRIC_HINTS = [
     (re.compile(r"心率|心跳"), "heart_rate"),
     (re.compile(r"睡眠|睡了|睡了多久"), "sleep_duration"),
     (re.compile(r"体温|发烧|发热"), "body_temperature"),
+    (re.compile(r"这餐|这顿|这一餐|饮食|那一餐|那餐"), "diet"),
+    (re.compile(r"运动|跑步|走路"), "exercise"),
     (re.compile(r"尿酸"), "uric_acid"),
     (re.compile(r"胆固醇|血脂"), "blood_lipid_tc"),
 ]

@@ -39,7 +39,14 @@ _METRIC_HINTS = {
         "blood_pressure", "blood_pressure_sys", "blood_pressure_dia",
     },
     "heart_rate": {"heart_rate"},
+    "body_temperature": {"body_temperature"},
 }
+_QTY_PREFIX = re.compile(
+    r"^(?:一大碗|大碗|一小碗|小碗|一碗|两碗|半碗|"
+    r"一杯|两杯|一小杯|白色饮品|饮品|"
+    r"一个|两个|一颗|两颗|一份)+"
+)
+_REVOKE_HOURS = 24
 
 
 @dataclass
@@ -64,6 +71,7 @@ def execute_actions(
     exercise_correction: bool = False,
     has_active_plan: bool = False,
     block_meal_log: bool = False,
+    persisted_types: list | None = None,
 ) -> ExecReport:
     report = ExecReport()
     actions = []
@@ -87,6 +95,7 @@ def execute_actions(
             exercise_correction=exercise_correction,
             has_active_plan=has_active_plan,
             block_meal_log=block_meal_log,
+            persisted_types=set(persisted_types or []),
         )
         if ok and action.op == "revoke_record":
             revoked += 1
@@ -101,19 +110,22 @@ def _dispatch(action: ConversationAction, *, profile, records, msgid: str,
               report: ExecReport, user_text: str, allowed_metric_values,
               allowed_meal_ids: set, allow_revoke: bool,
               revoke_metric_hint: str | None, exercise_correction: bool,
-              has_active_plan: bool, block_meal_log: bool) -> bool:
+              has_active_plan: bool, block_meal_log: bool,
+              persisted_types: set | None = None) -> bool:
     if action.op == "update_meal_record":
         return _update_meal(action, profile, records, allowed_meal_ids)
     if action.op == "log_metric":
         return _log_metric(
-            action, profile, records, msgid, user_text, allowed_metric_values)
+            action, profile, records, msgid, user_text, allowed_metric_values,
+            persisted_types or set())
     if action.op == "correct_metric":
-        return _correct_metric(action, profile, records)
+        return _correct_metric(
+            action, profile, records, allowed_metric_values, report, user_text)
     if action.op == "revoke_record":
         if not allow_revoke:
             report.notes.append("revoke_refused")
             return False
-        return _revoke(profile, records, revoke_metric_hint)
+        return _revoke(profile, records, revoke_metric_hint, msgid)
     if action.op == "log_exercise":
         return _log_exercise(
             action, profile, records, msgid,
@@ -148,6 +160,47 @@ def _food_bit(amount: str | None, name: str) -> str:
     return f"{amount or ''}{name}".strip()
 
 
+def _core_name(text: str) -> str:
+    value = (text or "").strip()
+    previous = None
+    while previous != value:
+        previous = value
+        value = _QTY_PREFIX.sub("", value).strip()
+    return value
+
+
+def _same_food(left: str, right: str) -> bool:
+    a, b = _core_name(left), _core_name(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return a in b or b in a
+
+
+def _prefer_food(current: str, incoming: str) -> str:
+    """同一道菜只留一份，不把「一大碗」叠成「一大碗一大碗粥」。"""
+    if current.count("一大碗") > 1 or current.count("一杯") > 1:
+        return incoming
+    if incoming.count("一大碗") > 1 or incoming.count("一杯") > 1:
+        return current
+    return incoming or current
+
+
+def _dedupe_parts(parts: list[str]) -> list[str]:
+    out: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        for index, existing in enumerate(out):
+            if _same_food(existing, part):
+                out[index] = _prefer_food(existing, part)
+                break
+        else:
+            out.append(part)
+    return out
+
+
 def _update_meal(action: ConversationAction, profile, records,
                  allowed_meal_ids: set) -> bool:
     target_id = action.meal_id
@@ -174,24 +227,38 @@ def _update_meal(action: ConversationAction, profile, records,
     for rename in action.rename:
         src = (rename.from_name or "").strip()
         dst = (rename.to_name or "").strip()
-        if src and dst and src in parts:
-            parts = [dst if p == src else p for p in parts]
-            food_changed = True
+        if not src or not dst:
+            continue
+        updated = []
+        for part in parts:
+            if _same_food(part, src):
+                updated.append(dst)
+                food_changed = True
+            else:
+                updated.append(part)
+        parts = updated
     for name in action.remove_items:
         name = (name or "").strip()
-        if not name:
+        if not name or name == original:
             continue
-        # 整串等于原文时，是模型把「删掉再加」写错了，不能把这餐清空。
-        if name == original:
-            continue
-        if name in parts:
-            parts = [p for p in parts if p != name]
+        kept = [part for part in parts if not _same_food(part, name)]
+        if len(kept) != len(parts):
+            parts = kept
             food_changed = True
     for add in action.add_items:
         bit = _food_bit(add.amount, add.name)
-        if bit and bit not in parts:
-            parts.append(bit)
+        if not bit:
+            continue
+        if any(_same_food(part, bit) for part in parts):
+            parts = [_prefer_food(part, bit) if _same_food(part, bit) else part
+                     for part in parts]
             food_changed = True
+            continue
+        parts.append(bit)
+        food_changed = True
+    parts = _dedupe_parts(parts)
+    if "、".join(parts) == original:
+        food_changed = False
     # 只改备注时不要把原文里的逗号重拼成顿号。
     item = "、".join(parts) if food_changed else original
     if action.drink and first.get("drink") != action.drink:
@@ -273,39 +340,69 @@ def _recent_same(records, profile, metric_type: str, value: float) -> bool:
     return False
 
 
-def _fresh_msgid(records, msgid: str) -> str | None:
-    if not msgid or records.already_saved(msgid):
-        return None
-    return msgid
+def _msgid_blocked(records, msgid: str) -> bool:
+    """这条微信消息已经落过库。不能丢掉 msgid 再插一条。"""
+    return bool(msgid and records.already_saved(msgid))
 
 
 def _log_metric(action: ConversationAction, profile, records, msgid: str,
-                user_text: str, allowed) -> bool:
+                user_text: str, allowed, persisted_types: set) -> bool:
     if action.type is None or action.value is None:
         return False
     if action.type == "blood_pressure":
         return False
-    if not _value_allowed(action.type, action.value, allowed):
-        return False
-    if not _plausible(action.type, float(action.value)):
-        return False
-    if _recent_same(records, profile, action.type, float(action.value)):
+    if action.type in persisted_types:
         return True
-    unit = action.unit or _DEFAULT_UNIT.get(action.type) or ""
-    if not unit:
+    if _msgid_blocked(records, msgid):
+        return True
+    from shared.utils.unit_converter import normalize
+    raw_value = float(action.value)
+    raw_unit = action.unit or _DEFAULT_UNIT.get(action.type) or ""
+    converted = normalize(action.type, raw_value, raw_unit)
+    if converted is None:
         return False
+    value, unit = converted
+    if not (_value_allowed(action.type, raw_value, allowed)
+            or _value_allowed(action.type, value, allowed)):
+        return False
+    if not _plausible(action.type, value):
+        return False
+    if _recent_same(records, profile, action.type, value):
+        return True
     ctx_name = _stated_context(user_text, action.context)
     ctx = MetricContext(ctx_name) if ctx_name else None
     extracted = ExtractedData(metrics=[Metric(
-        type=action.type, value=float(action.value), unit=unit, context=ctx)])
+        type=action.type, value=value, unit=unit, context=ctx)])
     records.save_input(
-        client_id=profile.id, raw_text=f"{action.type} {action.value}",
+        client_id=profile.id, raw_text=f"{action.type} {value}",
         extracted=extracted, normalized_metrics=None,
-        confidence=0.9, msgid=_fresh_msgid(records, msgid))
+        confidence=0.9, msgid=msgid or None)
     return True
 
 
-def _correct_metric(action: ConversationAction, profile, records) -> bool:
+def _critical_flag(metric_type: str, value: float) -> str | None:
+    from shared.constants.redlines import CRITICAL_THRESHOLDS
+    thresholds = CRITICAL_THRESHOLDS
+    if metric_type == "blood_glucose" and value < thresholds["blood_glucose_low"]:
+        return "CRITICAL_HYPOGLYCEMIA"
+    if metric_type == "blood_glucose" and value > thresholds["blood_glucose_high"]:
+        return "CRITICAL_HYPERGLYCEMIA"
+    if metric_type == "blood_pressure_sys" and value > thresholds["blood_pressure_sys_high"]:
+        return "CRITICAL_HYPERTENSION"
+    if metric_type == "blood_pressure_dia" and value > thresholds["blood_pressure_dia_high"]:
+        return "CRITICAL_HYPERTENSION"
+    if metric_type == "body_temperature" and value > thresholds["body_temperature_high"]:
+        return "CRITICAL_TEMPERATURE"
+    return None
+
+
+def _stated_number(value: float, text: str) -> bool:
+    token = f"{float(value):g}"
+    return re.search(rf"(?<!\d){re.escape(token)}(?!\d)", text or "") is not None
+
+
+def _correct_metric(action: ConversationAction, profile, records, allowed,
+                    report: ExecReport, user_text: str = "") -> bool:
     if action.value is None:
         return False
     rec = records.latest(profile.id, since_days=1)
@@ -322,37 +419,149 @@ def _correct_metric(action: ConversationAction, profile, records) -> bool:
     if hint and hint != "blood_pressure" and target.get("type") != hint:
         return False
     new_value = float(action.value)
-    metric_type = target.get("type") or hint
+    metric_type = target.get("type") or hint or ""
+    if not (_value_allowed(metric_type, new_value, allowed)
+            or (hint == "blood_pressure" and _value_allowed(
+                "blood_pressure_sys", new_value, allowed))
+            or _stated_number(new_value, user_text)):
+        return False
+    flag = _critical_flag(metric_type, new_value)
+    if flag:
+        report.alerts.append(flag)
+        return False
     if metric_type and not _plausible(metric_type, new_value):
         return False
     updates = [(target, new_value)]
     if dia is not None and action.value_dia is not None:
-        if not _plausible(dia.get("type") or "blood_pressure_dia", float(action.value_dia)):
+        dia_value = float(action.value_dia)
+        dia_type = dia.get("type") or "blood_pressure_dia"
+        if not (_value_allowed(dia_type, dia_value, allowed)
+                or _stated_number(dia_value, user_text)):
             return False
-        updates.append((dia, float(action.value_dia)))
+        dia_flag = _critical_flag(dia_type, dia_value)
+        if dia_flag:
+            report.alerts.append(dia_flag)
+            return False
+        if not _plausible(dia_type, dia_value):
+            return False
+        updates.append((dia, dia_value))
     records.correct_metric_values(rec, updates)
     return True
 
 
-def _newest_with_types(records, profile_id: int, types: set[str]):
+def _revoke_already_done(records, profile_id: int, msgid: str) -> bool:
+    mark = f"[msgid:{msgid}]"
     for rec in records.list_for_client(profile_id, limit=20):
-        if is_revoked_record(rec):
+        if mark in (rec.raw_text or ""):
+            return True
+    return False
+
+
+def _remember_revoke_msgid(rec, msgid: str) -> None:
+    if not msgid:
+        return
+    mark = f"[msgid:{msgid}]"
+    if mark not in (rec.raw_text or ""):
+        rec.raw_text = (rec.raw_text or "") + mark
+
+
+def _within_revoke_window(rec) -> bool:
+    age = _age_hours(rec)
+    return age is None or age <= _REVOKE_HOURS
+
+
+def _metric_types(rec) -> set[str]:
+    types = {m.get("type") for m in (rec.metrics or []) if m.get("type")}
+    original = getattr(rec, "original_metrics", None) or []
+    types.update(m.get("type") for m in original if m.get("type"))
+    return types
+
+
+def _marked_removed(rec, types: set[str]) -> bool:
+    raw = rec.raw_text or ""
+    return any(f"[已去掉{typ}]" in raw for typ in types)
+
+
+def _revoke(profile, records, metric_hint: str | None, msgid: str = "") -> bool:
+    """只动最近 1 天。多指标记录只去掉对上的那一项。同一条消息重放不再往下删。"""
+    if msgid and _revoke_already_done(records, profile.id, msgid):
+        return True
+    hint = metric_hint or ""
+    types = _METRIC_HINTS.get(hint)
+    for rec in records.list_for_client(profile.id, limit=20):
+        if rec.client_id != profile.id or not _within_revoke_window(rec):
             continue
-        if any((m.get("type") in types) for m in (rec.metrics or [])):
-            return rec
-    return None
+        if hint == "diet":
+            if is_revoked_record(rec) and "[已去掉diet]" in (rec.raw_text or ""):
+                return True
+            if rec.diet and not is_revoked_record(rec):
+                return _drop_section(records, rec, "diet", msgid)
+            continue
+        if hint == "exercise":
+            if is_revoked_record(rec) and "[已去掉exercise]" in (rec.raw_text or ""):
+                return True
+            if rec.exercise and not is_revoked_record(rec):
+                return _drop_section(records, rec, "exercise", msgid)
+            continue
+        if types:
+            present = {m.get("type") for m in (rec.metrics or [])}
+            if present & types:
+                return _drop_metrics(records, rec, types, msgid)
+            if is_revoked_record(rec) and (_metric_types(rec) & types or _marked_removed(rec, types)):
+                return True
+            if _marked_removed(rec, types):
+                return True
+            continue
+        if is_revoked_record(rec):
+            return True
+        _remember_revoke_msgid(rec, msgid)
+        records.soft_delete_record(rec)
+        return True
+    return False
 
 
-def _revoke(profile, records, metric_hint: str | None) -> bool:
-    types = _METRIC_HINTS.get(metric_hint or "")
-    if types:
-        rec = _newest_with_types(records, profile.id, types)
-    else:
-        rec = records.latest(profile.id, since_days=1)
-    if rec is None or rec.client_id != profile.id:
+def _drop_metrics(records, rec, types: set[str], msgid: str = "") -> bool:
+    if is_revoked_record(rec):
+        return True
+    kept = [m for m in (rec.metrics or []) if m.get("type") not in types]
+    if len(kept) == len(rec.metrics or []):
         return False
-    records.soft_delete_record(rec)
+    _remember_revoke_msgid(rec, msgid)
+    if not kept and not rec.diet and not rec.exercise:
+        records.soft_delete_record(rec)
+        return True
+    rec.metrics = kept
+    _stamp_removed(rec, types)
+    flag_modified(rec, "metrics")
+    records.s.commit()
     return True
+
+
+def _drop_section(records, rec, section: str, msgid: str = "") -> bool:
+    if is_revoked_record(rec):
+        return True
+    if section == "diet":
+        other = bool(rec.metrics or rec.exercise)
+        rec.diet = []
+        flag_modified(rec, "diet")
+    else:
+        other = bool(rec.metrics or rec.diet)
+        rec.exercise = []
+        flag_modified(rec, "exercise")
+    _remember_revoke_msgid(rec, msgid)
+    if not other:
+        records.soft_delete_record(rec)
+        return True
+    _stamp_removed(rec, {section})
+    records.s.commit()
+    return True
+
+
+def _stamp_removed(rec, types: set[str]) -> None:
+    raw = rec.raw_text or ""
+    extra = "".join(f"[已去掉{typ}]" for typ in sorted(types) if f"[已去掉{typ}]" not in raw)
+    if extra:
+        rec.raw_text = raw + extra
 
 
 def _log_exercise(action: ConversationAction, profile, records, msgid: str,
@@ -395,10 +604,12 @@ def _log_exercise(action: ConversationAction, profile, records, msgid: str,
         distance_text=action.distance_text,
         duration_text=action.duration_text,
     )])
+    if _msgid_blocked(records, msgid):
+        return True
     records.save_input(
         client_id=profile.id, raw_text=activity,
         extracted=extracted, normalized_metrics=[],
-        confidence=0.85, msgid=_fresh_msgid(records, msgid))
+        confidence=0.85, msgid=msgid or None)
     return True
 
 
@@ -419,10 +630,12 @@ def _log_meal(action: ConversationAction, profile, records, msgid: str) -> bool:
         amount_text=action.amount_text,
         meal=action.meal,
     )])
+    if _msgid_blocked(records, msgid):
+        return True
     rec = records.save_input(
         client_id=profile.id, raw_text=item,
         extracted=extracted, normalized_metrics=[],
-        confidence=0.85, msgid=_fresh_msgid(records, msgid))
+        confidence=0.85, msgid=msgid or None)
     if action.drink and rec.diet:
         diet = [dict(d) for d in rec.diet]
         diet[0]["drink"] = action.drink
@@ -439,10 +652,12 @@ def _log_adherence(action: ConversationAction, profile, records, msgid: str,
         taken = "没" not in (user_text or "")
     status = AdherenceStatus.YES if taken else AdherenceStatus.NO
     extracted = ExtractedData(adherence=status)
+    if _msgid_blocked(records, msgid):
+        return True
     records.save_input(
         client_id=profile.id, raw_text=user_text or ("吃了" if taken else "没吃"),
         extracted=extracted, normalized_metrics=[],
-        confidence=0.8, msgid=_fresh_msgid(records, msgid))
+        confidence=0.8, msgid=msgid or None)
     return True
 
 

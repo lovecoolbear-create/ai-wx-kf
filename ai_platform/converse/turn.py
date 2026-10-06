@@ -33,10 +33,13 @@ FALLBACK_REPLY = (
 )
 
 _CLAIM = re.compile(
+    r"(?<![没未不])(?<!没有)"
     r"(记下了|已记下|已经记下|帮你记上|记上了|记好了|记进去了|"
-    r"撤掉了|帮你撤|已撤销|已经撤销|"
-    r"改好了|已经改好|更新了|已经更新|"
-    r"补上了|加上了|写上了)"
+    r"撤掉了|帮你撤|已撤销|已经撤销|删掉了|已经删|"
+    r"改好了|已经改好|改成了|已经改成|"
+    r"更新了|已经更新|"
+    r"补上了|加上了|写上了|"
+    r"(?:记下|改好|删掉|加上|改成|补上|撤掉)了)"
 )
 
 
@@ -55,6 +58,28 @@ class TurnResult:
 def claims_success(reply: str) -> bool:
     """回复在说这件事已经做成了。动作被跳过时不能留这种句子。"""
     return bool(_CLAIM.search(reply or ""))
+
+
+def repeats_previous(reply: str, history) -> bool:
+    """回复大段重复上一条助手消息时，请模型重说一次。"""
+    last = ""
+    for message in reversed(list(history or [])):
+        direction = getattr(message, "direction", None)
+        content = getattr(message, "content", None)
+        if isinstance(message, dict):
+            direction = message.get("direction")
+            content = message.get("content")
+        if direction == "out" and (content or "").strip():
+            last = content.strip()
+            break
+    text = (reply or "").strip()
+    if len(text) < 24 or len(last) < 24:
+        return False
+    if text == last or text in last or last in text:
+        return True
+    shorter = min(len(text), len(last))
+    same = sum(1 for left, right in zip(text, last) if left == right)
+    return same / shorter >= 0.8
 
 
 def echoes_user(reply: str, user_text: str) -> bool:
