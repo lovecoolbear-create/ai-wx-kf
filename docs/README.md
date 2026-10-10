@@ -13,6 +13,7 @@
 | 4 | [ADR-005 双端模式](./decisions/ADR-005-双端自用与顾问模式.md) | self / advisor_bound |
 | 5 | [ADR-003 主通道](./decisions/ADR-003-主通道与副驾驶定位.md) | 顾问侧边栏；发送策略以 005 为准 |
 | 6 | [ADR-004 控 Token](./decisions/ADR-004-长档案控Token.md) | 进模型只吃摘要+近窗 |
+| 7 | [ADR-007 终审合成](./decisions/ADR-007-终审合成.md) | 规则做决定不写话，最终措辞模型合成 |
 
 ---
 

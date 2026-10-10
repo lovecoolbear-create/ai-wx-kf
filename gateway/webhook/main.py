@@ -21,8 +21,19 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("gateway")
 
 
+def _mask_token(t: str) -> str:
+    """P0-5：日志只打脱敏 token（前 4 后 4，中间打码），不打明文。"""
+    t = (t or "").strip()
+    if len(t) <= 8:
+        return "***"
+    return f"{t[:4]}…{t[-4:]}"
+
+
 def build_app():
     load_dotenv()
+    # P0-2：H5 签名缺密钥直接抛错拒绝启动（fail-closed）
+    from h5.sign import ensure_signing_secret
+    ensure_signing_secret()
     cfg = WeComKfConfig.from_env()
     crypt = WXBizMsgCrypt(cfg.token, cfg.encoding_aes_key, cfg.corpid)
     pipeline = KfPipeline(KfClient(AccessTokenManager(cfg)))
@@ -44,13 +55,18 @@ def build_app():
     # 营养师工作台（N1/N2/N3）：token 从 .env 读，缺省随机生成（重启即失效，仅开发期）
     from workbench.routes import create_workbench_router, new_token
     wb_token = os.environ.get("WORKBENCH_TOKEN", "") or new_token()
-    logger.info("工作台地址: /workbench/alerts?t=%s", wb_token)
+    logger.info("工作台地址: /workbench/alerts?t=%s", _mask_token(wb_token))
     app.include_router(create_workbench_router(wb_token, kf=pipeline.kf))
 
-    # 主路径侧边栏副驾驶
+    # 主路径侧边栏副驾驶：P0-1 独立 SIDEBAR_TOKEN，不再与工作台共用；
+    # 未配置时回退工作台 token（兼容旧部署）并打 WARNING 督促配置
     from sidebar import create_sidebar_router
-    app.include_router(create_sidebar_router(wb_token))
-    logger.info("侧边栏地址: /sidebar?t=%s&u=<external_userid>", wb_token)
+    sb_token = os.environ.get("SIDEBAR_TOKEN", "").strip() or wb_token
+    if not os.environ.get("SIDEBAR_TOKEN", "").strip():
+        logger.warning("SIDEBAR_TOKEN 未配置，侧边栏暂与工作台共用 token，请尽快配置独立值")
+    app.include_router(create_sidebar_router(sb_token))
+    logger.info("侧边栏地址: /sidebar?t=%s&u=<external_userid>&advisor=<顾问ID>",
+                _mask_token(sb_token))
 
     # 客户侧 H5（S9 画像自填）
     from h5.routes import router as h5_router

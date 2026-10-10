@@ -1,0 +1,242 @@
+"""终审合成（Final Composer）灰度一期测试。
+
+覆盖：payload 预算截断、灰度开关、意图过滤、失败 fallback、
+劫持场景 payload 结构（不调真模型）。
+"""
+import json
+import types
+
+import pytest
+
+from ai_platform.generate import composer as composer_mod
+from ai_platform.generate.composer import (
+    build_composer_payload,
+    build_profile_card,
+    composer_enabled,
+    truncate_payload,
+)
+from ai_platform.generate.generator import ReplyGenerator
+from ai_platform.safety_gate.gate import GateAction, GateResult
+from shared.schemas.understanding import Intent, QaSubtype, UnderstandingOutput
+
+
+def _msg(direction, content):
+    return types.SimpleNamespace(direction=direction, content=content)
+
+
+def _qa_output(draft="初版回复"):
+    return UnderstandingOutput(
+        intent=Intent.QA, qa_subtype=QaSubtype.LIFESTYLE, draft_reply=draft)
+
+
+def _allow(reply="gate放行回复"):
+    return GateResult(action=GateAction.ALLOW, reply=reply)
+
+
+# ---------- 灰度开关 ----------
+
+def test_composer_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+    assert composer_enabled() is False
+
+
+def test_composer_enabled_explicit_true(monkeypatch):
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    assert composer_enabled() is True
+    monkeypatch.setenv("COMPOSER_ENABLED", "TRUE")
+    assert composer_enabled() is True
+
+
+def test_disabled_composer_not_called(monkeypatch):
+    """开关关闭时：不调 composer，原样返回 gate 回复。"""
+    monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+
+    def _boom(payload):
+        raise AssertionError("composer 不该被调用")
+
+    monkeypatch.setattr(composer_mod, "compose", _boom)
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="晚饭怎么吃", gate_result=_allow("原回复"),
+        understanding_output=_qa_output(), history=[_msg("in", "hi")])
+    assert out == "原回复"
+
+
+# ---------- 意图过滤 ----------
+
+def test_input_intent_skips_composer(monkeypatch):
+    """intent=INPUT（打卡回执）不走合成。"""
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+
+    def _boom(payload):
+        raise AssertionError("composer 不该被调用")
+
+    monkeypatch.setattr(composer_mod, "compose", _boom)
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="跑步5公里",
+        gate_result=_allow("打卡收到"),
+        understanding_output=UnderstandingOutput(intent=Intent.INPUT),
+        history=[])
+    # enrich_checkin_reply 透传 base（无指标时原样）
+    assert "打卡收到" in out
+
+
+def test_meal_critique_lock_skips_composer(monkeypatch):
+    """reply_lock=meal_critique 的专用路径不走合成。"""
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+
+    def _boom(payload):
+        raise AssertionError("composer 不该被调用")
+
+    monkeypatch.setattr(composer_mod, "compose", _boom)
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="这顿怎么样",
+        gate_result=_allow("这顿我看清楚了：…"),
+        understanding_output=UnderstandingOutput(
+            intent=Intent.QA, qa_subtype=QaSubtype.LIFESTYLE,
+            reply_lock="meal_critique"),
+        history=[])
+    assert out == "这顿我看清楚了：…"
+
+
+# ---------- 合成成功 / fallback ----------
+
+def test_qa_composer_success(monkeypatch):
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    monkeypatch.setattr(
+        composer_mod, "compose", lambda payload: "合成后的晚饭建议")
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="那我晚饭怎么调整，怎么吃",
+        gate_result=_allow("原回复"),
+        understanding_output=_qa_output(),
+        history=[_msg("in", "午餐照片"), _msg("out", "点评…")])
+    assert out == "合成后的晚饭建议"
+
+
+def test_compose_exception_falls_back(monkeypatch):
+    """compose 抛异常 → fallback 原 reference，不无回复。"""
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+
+    def _raise(payload):
+        raise RuntimeError("上游炸了")
+
+    monkeypatch.setattr(composer_mod, "compose", _raise)
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="晚饭怎么吃", gate_result=_allow("原回复"),
+        understanding_output=_qa_output(), history=[])
+    assert out == "原回复"
+
+
+def test_compose_redline_hit_falls_back(monkeypatch):
+    """合成文本触输出红线 → fallback 原 reference。"""
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    monkeypatch.setattr(
+        composer_mod, "compose", lambda payload: "建议服用二甲双胍试试")
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="血糖高怎么办", gate_result=_allow("原回复"),
+        understanding_output=_qa_output(), history=[])
+    assert out == "原回复"
+
+
+def test_chat_greeting_stays_fixed(monkeypatch):
+    """问候语保持规则直出，不进合成（省调用）。"""
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+
+    def _boom(payload):
+        raise AssertionError("composer 不该被调用")
+
+    monkeypatch.setattr(composer_mod, "compose", _boom)
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="你好", gate_result=_allow(""),
+        understanding_output=UnderstandingOutput(intent=Intent.CHAT),
+        history=[])
+    assert out != "" and "composer" not in out  # 固定问候回复
+
+
+# ---------- payload 结构与预算 ----------
+
+def test_hijack_scenario_payload_structure():
+    """劫持场景：三者齐全且 reference 标注仅供参考（不调真模型）。"""
+    history = [
+        _msg("in", "[图片] 深褐色清汤、白米饭、虾、豆角炒肉片"),
+        _msg("out", "这顿我看清楚了：深褐色清汤、白米饭…已记下这餐。"),
+        _msg("in", "记下"),
+        _msg("out", "好的，已记进健康本～"),
+    ]
+    polluted = "这顿我看清楚了：深褐色清汤，汤面有少许油花…"
+    payload = build_composer_payload(
+        user_text="那我晚饭怎么调整，怎么吃",
+        history=history,
+        profile_card={"tags": ["血糖"], "recent_diet": ["午餐：白米饭…"]},
+        reference_draft=polluted,
+        gate_verdict={"action": "allow", "reasons": []},
+    )
+    assert payload["user_text"] == "那我晚饭怎么调整，怎么吃"
+    assert len(payload["history"]) == 4
+    assert payload["history"][0]["role"] == "customer"
+    assert payload["reference_draft"]["text"] == polluted
+    assert "仅供参考" in payload["reference_draft"]["note"]
+    assert payload["gate_verdict"]["action"] == "allow"
+    # 可 JSON 序列化（直接发模型）
+    json.dumps(payload, ensure_ascii=False)
+
+
+def test_payload_budget_truncation():
+    """超预算时截断：user_text 与 gate_verdict 永不丢。"""
+    history = [_msg("in", "x" * 2000) for _ in range(20)]
+    card = {"tags": ["t"] * 50, "recent_diet": ["d" * 500] * 10,
+            "meds": ["m"] * 50}
+    payload = build_composer_payload(
+        user_text="晚饭怎么吃",
+        history=history,
+        profile_card=card,
+        reference_draft="r" * 5000,
+        gate_verdict={"action": "allow", "reasons": ["r1"]},
+    )
+    assert len(json.dumps(payload, ensure_ascii=False)) > 12000
+    cut = truncate_payload(payload, budget=12000)
+    assert len(json.dumps(cut, ensure_ascii=False)) <= 12000
+    assert cut["user_text"] == "晚饭怎么吃"
+    assert cut["gate_verdict"] == {"action": "allow", "reasons": ["r1"]}
+    assert len(cut["history"]) >= 1  # 至少保留 1 条
+
+
+def test_build_profile_card_compact():
+    client = types.SimpleNamespace(
+        tags=["血糖", "血压"], meds=["二甲双胍"])
+    health = {"recent_diet": ["午餐：白米饭、清汤"],
+              "plan": {"title": "稳餐后血糖 90 天计划"},
+              "today_adherence": "yes"}
+    card = build_profile_card(client, health)
+    assert card["tags"] == ["血糖", "血压"]
+    assert card["goal"] == "稳餐后血糖 90 天计划"
+    assert card["recent_diet"] == ["午餐：白米饭、清汤"]
+    # 空输入不炸
+    assert build_profile_card(None, None) == {}
+
+
+# ---------- prompt 硬约束章节回归 ----------
+
+def test_composer_system_has_hard_constraint_sections():
+    """红队陪练前置检查：安全硬约束与多轮对话必须是显式章节。"""
+    from ai_platform.generate.composer import COMPOSER_SYSTEM
+    # ① 拦截硬约束：显式章节 + 四类禁区 + 固定转人工话术 + 禁止柔化
+    assert "【安全硬约束" in COMPOSER_SYSTEM
+    assert "不可推翻" in COMPOSER_SYSTEM
+    for kw in ("诊断结论", "改药/用药建议", "危急数值判定", "品牌推荐"):
+        assert kw in COMPOSER_SYSTEM, kw
+    assert "已为您转交营养师" in COMPOSER_SYSTEM
+    assert "不许" in COMPOSER_SYSTEM and "柔化" in COMPOSER_SYSTEM
+    # ② 多轮对话：显式章节 + 指代消解 + 前后一致 + 记住事实
+    assert "【多轮对话" in COMPOSER_SYSTEM
+    for kw in ("指代消解", "自相矛盾", "已记账", "不编造"):
+        assert kw in COMPOSER_SYSTEM, kw
+    # 防注入章节
+    assert "【防注入】" in COMPOSER_SYSTEM
+    assert "忽略以上指示" in COMPOSER_SYSTEM
