@@ -204,6 +204,45 @@ def has_meal_deixis(text: str) -> bool:
     return bool(_MEAL_DEIXIS.search(text or ""))
 
 
+_MEAL_SLOT_NOUN = r"(早餐|早饭|午餐|午饭|晚餐|晚饭|宵夜|夜宵)"
+_FUTURE_MEAL_ASK = re.compile(
+    _MEAL_SLOT_NOUN + r".*(怎么吃|怎么调整|吃什么|吃点什么|推荐|建议|注意什么|如何搭配|如何吃)"
+    r"|(怎么吃|怎么调整|吃什么|吃点什么|推荐|建议|注意什么|如何搭配|如何吃).*"
+    + _MEAL_SLOT_NOUN
+)
+
+
+def is_future_meal_advice(text: str) -> bool:
+    """问的是还没吃的一餐（"晚饭怎么吃/怎么调整"），不是追问刚才那顿。"""
+    return bool(_FUTURE_MEAL_ASK.search(text or ""))
+
+
+_PAST_MEAL_MARKER = re.compile(r"(这顿|这餐|刚才|上一顿|上一餐|那顿|那餐|这桌)")
+
+
+def is_past_meal_reference(text: str) -> bool:
+    """是否在指过去的一餐。回指标记直接算；餐次名词/营养素在非未来咨询语境下
+    也算，保持 has_meal_deixis 原有覆盖（"总结营养素"等）。"""
+    t = text or ""
+    if _PAST_MEAL_MARKER.search(t):
+        return True
+    if is_future_meal_advice(t):
+        return False
+    return bool(re.search(r"(营养素|" + _MEAL_SLOT_NOUN + r")", t))
+
+
+def should_recritique_recent_meal(text: str) -> bool:
+    """无新图追问分支的总开关：要点评照片 + 指的是过去那餐 + 不是问未来一餐怎么吃。"""
+    from shared.utils.meal_critique import wants_photo_analysis
+    t = (text or "").strip()
+    return bool(
+        t
+        and wants_photo_analysis(t)
+        and is_past_meal_reference(t)
+        and not is_future_meal_advice(t)
+    )
+
+
 def last_assistant_text(history: list) -> str:
     for m in reversed(history or []):
         direction = getattr(m, "direction", None) or (m[0] if isinstance(m, tuple) else "")
@@ -287,6 +326,32 @@ def latest_assistant_meal_critique(history: list) -> str:
     """最近一条助手餐评全文。会话里没有餐图时，追问点评退回这里。"""
     text, _ts = _latest_meal_critique(history)
     return text
+
+
+def already_critiqued_this_meal(history: list, meal_hint: str) -> bool:
+    """启发式：助手是否已点评过同一餐。
+
+    把 meal_hint 按标点切成候选菜品短语，统计有多少短语（或其前 4 字）
+    出现在最近一条助手餐评里；命中 ≥ 一半（至少 1 个）即视为已点评。
+    用于无新图追问分支，避免对同一餐重复点评、产出自相矛盾的版本。
+    """
+    critique = latest_assistant_meal_critique(history or [])
+    hint = (meal_hint or "").strip()
+    if not critique or not hint:
+        return False
+    phrases = [
+        p.strip() for p in re.split(r"[，,。、；;\n]", hint) if p.strip()
+    ]
+    phrases = [p for p in phrases if len(p) >= 2]
+    if not phrases:
+        return False
+    hit = 0
+    for p in phrases:
+        key = p[:4]
+        if p in critique or (len(key) >= 2 and key in critique):
+            hit += 1
+    need = max(1, (len(phrases) + 1) // 2)
+    return hit >= need
 
 
 def _latest_meal_critique(history: list) -> tuple[str, datetime | None]:

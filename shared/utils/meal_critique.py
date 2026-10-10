@@ -147,6 +147,7 @@ def rule_fallback_critique(
     focus: list[str] | None = None,
     logged: bool = True,
     scene: Scene = "meal",
+    followup: bool = False,
 ) -> str:
     """无 LLM 时的薄兜底；meal 按认菜+总评+大概热量，exercise 只点活动与恢复。"""
     if scene == "exercise":
@@ -174,7 +175,8 @@ def rule_fallback_critique(
     parts: list[str] = []
     if logged:
         parts.append("已记下这餐。")
-    parts.append(f"这顿家常饭我看清楚了：{dish}。")
+    head = "刚才那顿我记得：" if followup else "这顿家常饭我看清楚了："
+    parts.append(f"{head}{dish}。")
 
     oily_hit = bool(oily)
     collagen = any(k in desc for k in ("猪耳", "肥肠", "猪皮", "蹄"))
@@ -307,6 +309,7 @@ def build_critique_user_payload(
     health: dict | None = None,
     logged: bool = True,
     scene: Scene = "meal",
+    followup: bool = False,
 ) -> dict[str, Any]:
     focus = profile_focus_lines(tags=tags, meds=meds, health=health)
     scene = scene if scene in ("meal", "exercise", "other") else "meal"
@@ -332,6 +335,7 @@ def build_critique_user_payload(
         "recent_metrics_hint": _metric_hint(health),
         "already_logged": bool(logged),
         "framework": frameworks[scene],
+        "followup": bool(followup),  # 追问旧餐、无新图：开头用"刚才那顿我记得"
     }
 
 
@@ -404,6 +408,8 @@ PHOTO_CRITIQUE_SYSTEM = """你是「小助」——私域健康助理的图片�
 
 共通：
 - already_logged=true 时开头写「已记下…」；false 不假装已记账；
+- followup=true 表示追问的是旧餐、没有新照片：开头用「刚才那顿我记得：」，不许写「这顿我看清楚了」；
+- 描述里提到几道菜就点评几道，不许只挑其中一道写；只提到一道就只评这一道；
 - 餐图全文约 280～520 字（含换行）；运动图仍短一些。禁止诊断、改药、承诺疗效；
 - 只输出点评正文。"""
 

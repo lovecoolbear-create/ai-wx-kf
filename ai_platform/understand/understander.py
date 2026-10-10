@@ -216,6 +216,7 @@ class Understander:
         health: dict | None = None,
         logged: bool = True,
         scene: str = "meal",
+        followup: bool = False,
     ) -> Optional[str]:
         if not self.available or not (image_desc or "").strip():
             return None
@@ -226,7 +227,7 @@ class Understander:
         )
         payload_obj = build_critique_user_payload(
             image_desc, tags=tags, meds=meds, health=health,
-            logged=logged, scene=scene)
+            logged=logged, scene=scene, followup=followup)
         user_payload = json.dumps(payload_obj, ensure_ascii=False)
         last_err: Exception | None = None
         for model in (PRIMARY_MODEL, FALLBACK_MODEL):

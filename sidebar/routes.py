@@ -1,7 +1,14 @@
 """企微聊天侧边栏（主路径 Phase 1）
 
 顾问在客户对话框旁打开：
-  /sidebar?t=<WORKBENCH_TOKEN>&u=<external_userid>
+  /sidebar?t=<SIDEBAR_TOKEN>&u=<external_userid>&advisor=<顾问userid>
+
+鉴权（P0 修复 2026-10-11）：
+- 独立 SIDEBAR_TOKEN，不再与工作台共用 WORKBENCH_TOKEN；
+- 白名单（ADVISOR_USERIDS）启用时，调用者必须带合法 advisor 身份，
+  且只能读写自己绑定客户的档案（查 ClientProfile.bound_advisor_userid）；
+- bind/unbind 只能操作调用者自己的绑定。
+未配置白名单时为开发期行为（不隔离），与工作台一致。
 
 一屏：有数据才显示——禁忌红条、体征曲线、最近饮食/运动、待确认；
 「我最近怎么样」草稿区始终保留（操作面）。
@@ -9,6 +16,7 @@
 from __future__ import annotations
 
 import html
+import secrets
 from urllib.parse import quote
 
 from fastapi import APIRouter, Form, HTTPException, Query
@@ -17,20 +25,52 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from ai_platform.shadow.howami import generate_howami
 from h5.sign import bind_url, me_url
 from persistence.db import get_session, init_db
+from persistence.models import ProfilePending
 from persistence.repositories import (
     AdviceDraftRepository, ClientRepository, ShadowRepository,
 )
 from shared.constants.service_mode import MODE_ADVISOR_BOUND, normalize_service_mode
+from shared.utils.advisor_scope import client_in_advisor_scope
 from shared.utils.safety_conflict import find_safety_conflicts
 from shared.utils.shadow_trend import LABELS, render_shadow_trend_charts
 import os
+
+
+def _allowed_advisors() -> list[str]:
+    from ai_platform.shadow.advisor_bot import advisor_userids_from_env
+    return advisor_userids_from_env()
+
+
+def _resolve_advisor(advisor_q: str) -> str:
+    """返回白名单校验通过的顾问 userid；未配置白名单时返回空（不隔离，开发期行为）。"""
+    allowed = _allowed_advisors()
+    if not allowed:
+        return ""
+    cand = (advisor_q or "").strip()
+    return cand if cand in allowed else ""
+
+
+def _require_advisor(advisor_q: str) -> str:
+    """白名单启用时调用者必须携带合法顾问身份，否则 403。"""
+    adv = _resolve_advisor(advisor_q)
+    if _allowed_advisors() and not adv:
+        raise HTTPException(status_code=403, detail="缺少顾问身份（advisor 参数）")
+    return adv
+
+
+def _owned_client_or_none(session, u: str, adv: str):
+    """只读查客户并校验归属；客户已挂其他顾问时 403。不存在返回 None。"""
+    client = ClientRepository(session).get_by_external_userid(u)
+    if client is not None and adv and not client_in_advisor_scope(client, adv):
+        raise HTTPException(status_code=403, detail="该客户属于其他顾问")
+    return client
 
 
 def create_sidebar_router(token: str) -> APIRouter:
     router = APIRouter(prefix="/sidebar", tags=["sidebar"])
 
     def _auth(t: str) -> None:
-        if not t or t != token:
+        if not t or not secrets.compare_digest(t, token):
             raise HTTPException(status_code=403, detail="无效令牌")
 
     @router.get("", response_class=HTMLResponse)
@@ -38,19 +78,23 @@ def create_sidebar_router(token: str) -> APIRouter:
         t: str = Query(""),
         u: str = Query("", description="external_userid"),
         ok: str = Query(""),
+        advisor: str = Query("", description="顾问 userid（白名单启用时必填）"),
     ):
         _auth(t)
+        adv = _require_advisor(advisor)
         if not u:
             return HTMLResponse(_shell(
                 t, "",
                 "<p class='hint'>请带上客户 external_userid："
-                f"<code>/sidebar?t=…&amp;u=客户ID</code></p>"
+                f"<code>/sidebar?t=…&amp;u=客户ID&amp;advisor=顾问ID</code></p>"
                 "<p class='hint'>开发可用 "
                 "<code>POST /wecom/archive/dev/ingest</code> 写入演示数据。</p>",
             ))
         init_db()
         session = get_session()
         try:
+            # P0-1：先只读校验归属，归属他人直接 403（不建档）
+            _owned_client_or_none(session, u, adv)
             repo = ShadowRepository(session)
             client = repo.get_or_create_client(u)
             shadow = repo.get_shadow(u)
@@ -70,10 +114,19 @@ def create_sidebar_router(token: str) -> APIRouter:
                 meds=list(client.meds or []),
                 service_mode=getattr(client, "service_mode", None),
                 bound_advisor=getattr(client, "bound_advisor_userid", None),
+                advisor=adv,
             )
         finally:
             session.close()
         return HTMLResponse(_shell(t, u, body))
+
+    def _back_url(t: str, u: str, adv: str, ok: str = "") -> str:
+        base = f"/sidebar?t={quote(t)}&u={quote(u)}"
+        if adv:
+            base += f"&advisor={quote(adv)}"
+        if ok:
+            base += f"&ok={quote(ok)}"
+        return base
 
     @router.post("/pending/{pending_id}/resolve")
     def resolve_pending(
@@ -81,29 +134,38 @@ def create_sidebar_router(token: str) -> APIRouter:
         t: str = Form(...),
         u: str = Form(...),
         action: str = Form(...),
+        advisor: str = Query("", description="顾问 userid（白名单启用时必填）"),
     ):
         _auth(t)
+        adv = _require_advisor(advisor)
         init_db()
         session = get_session()
         try:
+            # P0-1：归属校验 + 待确认项必须属于请求的客户（防 pending_id 遍历）
+            _owned_client_or_none(session, u, adv)
+            row = session.get(ProfilePending, pending_id)
+            if row is None or (row.external_userid or "") != u:
+                raise HTTPException(status_code=404, detail="待确认项不存在")
             ok = ShadowRepository(session).resolve_pending(pending_id, action)
         finally:
             session.close()
         if not ok:
             raise HTTPException(status_code=400, detail="无法处理该待确认项")
-        return RedirectResponse(
-            url=f"/sidebar?t={quote(t)}&u={quote(u)}", status_code=303)
+        return RedirectResponse(url=_back_url(t, u, adv), status_code=303)
 
     @router.post("/howami")
     def gen_howami(
         t: str = Form(...),
         u: str = Form(...),
+        advisor: str = Query("", description="顾问 userid（白名单启用时必填）"),
     ):
         """生成「我最近怎么样」草稿并落库；不向客户发送。"""
         _auth(t)
+        adv = _require_advisor(advisor)
         init_db()
         session = get_session()
         try:
+            _owned_client_or_none(session, u, adv)
             srepo = ShadowRepository(session)
             client = srepo.get_or_create_client(u)
             shadow = srepo.get_shadow(u)
@@ -124,38 +186,71 @@ def create_sidebar_router(token: str) -> APIRouter:
         finally:
             session.close()
         return RedirectResponse(
-            url=f"/sidebar?t={quote(t)}&u={quote(u)}&ok=草稿已生成",
+            url=_back_url(t, u, adv, ok="草稿已生成"),
             status_code=303)
 
     @router.post("/bind")
     def sidebar_bind(
         t: str = Form(...),
         u: str = Form(...),
-        advisor: str = Form(...),
+        target_advisor: str = Form("", description="开发期手动指定绑定目标"),
+        legacy_advisor: str = Form("", alias="advisor",
+                                   description="兼容旧版表单字段名"),
+        advisor: str = Query("", description="调用者顾问身份（白名单启用时必填）"),
     ):
-        """内测：顾问侧一键把当前客户标为已挂顾问（亦可让客户点签名链接自助确认）。"""
+        """顾问侧一键把当前客户标为已挂顾问（亦可让客户点签名链接自助确认）。
+
+        P0-1：已鉴权身份的调用者只能把客户绑定到自己名下；
+        客户已挂其他顾问时拒绝改写。未配置白名单时保留旧行为（表单指定目标，
+        兼容旧字段名 advisor）。
+        """
         _auth(t)
+        adv = _resolve_advisor(advisor)
         init_db()
         session = get_session()
         try:
-            ClientRepository(session).bind_advisor(u, "", advisor.strip())
+            client = _owned_client_or_none(session, u, adv)
+            if adv:
+                target = adv
+            else:
+                target = (target_advisor or legacy_advisor or "").strip()
+                if client is not None:
+                    bound = (client.bound_advisor_userid or "").strip()
+                    if bound and bound != target:
+                        raise HTTPException(
+                            status_code=403, detail="该客户已挂其他顾问")
+            if not target:
+                raise HTTPException(status_code=400, detail="缺少顾问 ID")
+            ClientRepository(session).bind_advisor(u, "", target)
         finally:
             session.close()
         return RedirectResponse(
-            url=f"/sidebar?t={quote(t)}&u={quote(u)}&ok=已标记挂顾问",
+            url=_back_url(t, u, adv, ok="已标记挂顾问"),
             status_code=303)
 
     @router.post("/unbind")
-    def sidebar_unbind(t: str = Form(...), u: str = Form(...)):
+    def sidebar_unbind(
+        t: str = Form(...),
+        u: str = Form(...),
+        advisor: str = Query("", description="调用者顾问身份（白名单启用时必填）"),
+    ):
+        """P0-1：只能解除自己名下的绑定，他人的绑定拒绝操作。"""
         _auth(t)
+        adv = _resolve_advisor(advisor)
         init_db()
         session = get_session()
         try:
+            client = _owned_client_or_none(session, u, adv)
+            if adv and client is not None:
+                bound = (client.bound_advisor_userid or "").strip()
+                if bound and bound != adv:
+                    raise HTTPException(
+                        status_code=403, detail="该客户属于其他顾问，无权解绑")
             ClientRepository(session).unbind_advisor(u, "")
         finally:
             session.close()
         return RedirectResponse(
-            url=f"/sidebar?t={quote(t)}&u={quote(u)}&ok=已解除绑定",
+            url=_back_url(t, u, adv, ok="已解除绑定"),
             status_code=303)
 
     return router
@@ -313,7 +408,8 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
                    howami, flash: str = "", conflicts: list | None = None,
                    meds: list | None = None,
                    service_mode: str | None = None,
-                   bound_advisor: str | None = None) -> str:
+                   bound_advisor: str | None = None,
+                   advisor: str = "") -> str:
     """有数据才出板块；禁忌置顶红条；冲突仅顾问可见；体征优先曲线。"""
     vitals = shadow.get("vitals") or []
     meals = shadow.get("meals") or []
@@ -323,6 +419,8 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
     lifestyle = shadow.get("lifestyle") or []
     conflicts = conflicts or []
     meds = meds or []
+    # P0-1：调用者身份随表单 action 透传，后端据此做归属校验
+    adv_q = f"?advisor={quote(advisor)}" if advisor else ""
     mode = normalize_service_mode(service_mode)
     default_adv = (
         (bound_advisor or "").strip()
@@ -377,7 +475,7 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
                 f"<div class='red'>{html.escape(str(ed.get('kind', '')))} · "
                 f"{html.escape(str(ed.get('text', '')))}</div>"
                 f"<div class='hint'>置信度 {p.confidence:.2f}</div>"
-                f"<form method='post' action='/sidebar/pending/{p.id}/resolve'>"
+                f"<form method='post' action='/sidebar/pending/{p.id}/resolve{adv_q}'>"
                 f"<input type='hidden' name='t' value='{html.escape(t)}'>"
                 f"<input type='hidden' name='u' value='{html.escape(u)}'>"
                 f"<button class='ok' name='action' value='approve' type='submit'>确认写入</button>"
@@ -448,7 +546,7 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
 
     # 6) 草稿区始终保留
     gen_form = (
-        f"<form method='post' action='/sidebar/howami' class='row' id='howami-form'>"
+        f"<form method='post' action='/sidebar/howami{adv_q}' class='row' id='howami-form'>"
         f"<input type='hidden' name='t' value='{html.escape(t)}'>"
         f"<input type='hidden' name='u' value='{html.escape(u)}'>"
         f"<button class='primary' type='submit'>生成「我最近怎么样」</button>"
@@ -485,7 +583,7 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
             f"<p class='hint'>lifestyle 建议对客户 hold，草稿给你发。</p>"
             f"<div class='row'>"
             f"<a href='{html.escape(me)}' target='_blank'>客户健康本</a>"
-            f"<form method='post' action='/sidebar/unbind' style='display:inline'>"
+            f"<form method='post' action='/sidebar/unbind{adv_q}' style='display:inline'>"
             f"<input type='hidden' name='t' value='{html.escape(t)}'>"
             f"<input type='hidden' name='u' value='{html.escape(u)}'>"
             f"<button class='no' type='submit'>解除绑定</button></form>"
@@ -493,16 +591,27 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
         )
         mode_summary = "服务模式 · 已挂顾问"
     else:
+        # P0-1：已鉴权身份直接绑定到调用者本人，不再手填目标
+        if advisor:
+            bind_target_html = (
+                f"<p class='hint'>将绑定到您（<code>{html.escape(advisor)}</code>）</p>"
+                f"<input type='hidden' name='target_advisor' "
+                f"value='{html.escape(advisor)}'>"
+            )
+        else:
+            bind_target_html = (
+                f"<input name='target_advisor' value='{html.escape(default_adv)}' "
+                f"placeholder='顾问 ID' style='flex:1;min-width:120px;padding:6px'>"
+            )
         mode_inner = (
             f"<p class='hint'>当前自用：客户问通识会自动短答。"
             f"挂顾问后改为你本人发建议。</p>"
             f"<p class='hint'>发给客户的确认链接（签名）：</p>"
             f"<p><code style='word-break:break-all'>{html.escape(blink)}</code></p>"
-            f"<form method='post' action='/sidebar/bind' class='row'>"
+            f"<form method='post' action='/sidebar/bind{adv_q}' class='row'>"
             f"<input type='hidden' name='t' value='{html.escape(t)}'>"
             f"<input type='hidden' name='u' value='{html.escape(u)}'>"
-            f"<input name='advisor' value='{html.escape(default_adv)}' "
-            f"placeholder='顾问 ID' style='flex:1;min-width:120px;padding:6px'>"
+            f"{bind_target_html}"
             f"<button class='ok' type='submit'>一键标记已挂</button>"
             f"</form>"
             f"<div class='row'><a href='{html.escape(me)}' target='_blank'>预览客户健康本</a></div>"
