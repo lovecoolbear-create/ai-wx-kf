@@ -1,22 +1,46 @@
 """H5 个人链接签名（S9 / S10）：external_userid + HMAC-SHA256 防篡改
 
-密钥优先级：PROFILE_LINK_SECRET > WEWORK_SECRET > 开发兜底。
+密钥优先级：PROFILE_LINK_SECRET > WEWORK_SECRET。
+生产环境缺密钥直接抛错拒绝启动（fail-closed）；仅显式设置
+ALLOW_DEV_SECRET=true 时才允许开发兜底（会打 WARNING 日志）。
 链接形如 /h5/profile?u=<external_userid>&sig=<签名前16位>。
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 from urllib.parse import quote
 
+logger = logging.getLogger("h5.sign")
+
+DEV_FALLBACK_SECRET = "dev-only-secret"
+
+
+def _allow_dev_secret() -> bool:
+    return os.environ.get("ALLOW_DEV_SECRET", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
 
 def _secret() -> bytes:
-    return (
-        os.environ.get("PROFILE_LINK_SECRET")
-        or os.environ.get("WEWORK_SECRET")
-        or "dev-only-secret"
-    ).encode()
+    secret = (os.environ.get("PROFILE_LINK_SECRET")
+              or os.environ.get("WEWORK_SECRET"))
+    if secret:
+        return secret.strip().encode()
+    if _allow_dev_secret():
+        logger.warning(
+            "H5 签名使用开发兜底密钥（ALLOW_DEV_SECRET=true），"
+            "生产环境必须配置 PROFILE_LINK_SECRET")
+        return DEV_FALLBACK_SECRET.encode()
+    raise RuntimeError(
+        "H5 签名密钥未配置：请设置 PROFILE_LINK_SECRET（或 WEWORK_SECRET）；"
+        "仅开发调试可在显式设置 ALLOW_DEV_SECRET=true 后启动")
+
+
+def ensure_signing_secret() -> None:
+    """启动期调用：缺密钥直接抛错，阻止应用带 fail-open 配置上线。"""
+    _secret()
 
 
 def sign_uid(uid: str) -> str:

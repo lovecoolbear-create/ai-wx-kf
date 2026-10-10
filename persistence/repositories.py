@@ -29,6 +29,11 @@ class ClientRepository:
             self.s.commit()
         return client
 
+    def get_by_external_userid(self, external_userid: str) -> Optional[ClientProfile]:
+        """只读查询客户，不存在返回 None（不建档；供鉴权归属校验用）。"""
+        return self.s.scalar(
+            select(ClientProfile).where(ClientProfile.external_userid == external_userid))
+
     def set_nickname(self, external_userid: str, nickname: str) -> bool:
         """写入微信昵称（工作台展示用）；空串忽略。"""
         nick = (nickname or "").strip()
@@ -1963,9 +1968,14 @@ class ShadowRepository:
 
 
 def _beijing_today_start(now=None) -> datetime:
-    """北京时间当日 00:00（naive，便于与 SQLite naive 时间比较）"""
+    """北京时间当日 00:00 对应的 UTC 时刻（naive，便于与 SQLite naive UTC 时间比较）。
+
+    P0 修复（2026-10-11）：此前直接返回 naive 北京时间，与 created_at（naive UTC）
+    比较会导致每天 00:00–08:00（北京时间）的记录不计入"今日"。
+    """
     from datetime import timedelta, timezone as tz
     if now is None:
         now = datetime.now(tz(timedelta(hours=8)))
     bj = now.astimezone(tz(timedelta(hours=8)))
-    return bj.replace(hour=0, minute=0, second=0, microsecond=0)
+    bj_midnight = bj.replace(hour=0, minute=0, second=0, microsecond=0)
+    return bj_midnight.astimezone(tz.utc).replace(tzinfo=None)
