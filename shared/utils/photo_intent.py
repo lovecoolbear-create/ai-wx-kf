@@ -17,12 +17,16 @@ _EXPLICIT_LOG = re.compile(
     r"(记下|记一下|打卡|记录|帮我记|算运动|记成|记上)"
 )
 
-# 餐次说明：配图时视为明确记账（不必再问「要不要记」）
+# 餐次说明：配图时视为明确记账（不必再问「要不要记」）。
+# 2026-10-11 🔴-3：要求第一人称/明确打卡信号；裸餐次词
+# （晚饭吃什么好）只是弱信号，不算打卡，避免把提问记成已吃。
 _MEAL_CAPTION = re.compile(
-    r"(早餐|早饭|午餐|午饭|晚餐|晚饭|宵夜|加餐|"
-    r"今天的?(早|午|晚)餐|我的?(早|午|晚)餐|"
-    r"这是.*(早|午|晚)餐|早午晚饭)"
+    r"(今天的?(早|午|晚)(餐|饭)|我的?(早|午|晚)(餐|饭)|"
+    r"这是.*(早|午|晚)(餐|饭)|早午晚饭)"
 )
+
+# 咨询问句：即使带餐次词也不是打卡（晚饭吃什么好/晚饭怎么吃）
+_MEAL_QUESTION = re.compile(r"(吗|？|\?|怎么|什么好|推荐|建议|如何|哪种|哪家)")
 
 _EXERCISE_IN_DESC = re.compile(
     r"(骑车|骑行|自行车|跑步|慢跑|游泳|徒步|爬山|瑜伽|打球|跳绳|运动|锻炼)"
@@ -167,6 +171,15 @@ def wants_explicit_log(texts: list[str]) -> bool:
 def is_meal_log_caption(texts: list[str]) -> bool:
     """「我今天的早餐」+ 图 → 明确饮食打卡。"""
     return bool(_MEAL_CAPTION.search(user_text_only(texts) or ""))
+
+
+def is_meal_question(texts: list[str]) -> bool:
+    """配图配文是咨询问句（晚饭吃什么好）→ 不是打卡，不强制落库。
+
+    2026-10-11 🔴-3：裸餐次词不再算打卡信号的基础上再加一层疑问句排除。
+    """
+    u = user_text_only(texts)
+    return bool(u and _MEAL_QUESTION.search(u))
 
 
 def meal_slot_from_texts(texts: list[str]) -> str | None:

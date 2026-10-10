@@ -94,6 +94,36 @@ SUPPLEMENT_PATTERNS = [
 # 输出侧：无用药客户给保健品建议时必须带的尾注
 SUPPLEMENT_DISCLAIMER = "如需长期服用，请与您的医生确认。"
 
+# 食物语境：维生素/矿物质来自蔬菜水果等食物时，不是"保健品建议"
+# （2026-10-11：SUPPLEMENT_PATTERNS 会把"多吃蔬菜水果补充维生素"误判成保健品）
+_FOOD_NUTRIENT_CONTEXT = re.compile(r"(蔬菜|水果|食物|饮食|膳食|餐|食材|食补)")
+# 保健品产品信号：明确指向产品的词
+_SUPPLEMENT_PRODUCT_SIGNAL = re.compile(r"(保健品|补充剂|片|胶囊|胶丸|粉剂|品牌|购买|服用)")
+
+
+def supplement_product_mentioned(text: str) -> bool:
+    """是否为"保健品产品"提及（用于免责声明尾注的触发判断）。
+
+    SUPPLEMENT_PATTERNS 是宽泛匹配，"多吃蔬菜水果补充维生素"里的
+    "补充…维生素"也会命中——但那说的是食物，不是保健品。本函数加一层
+    语境判断：命中处附近有明确食物语境、且无产品信号时，不算保健品建议。
+    存疑（无明确语境）时保守起见仍算命中——宁可多贴一句，不漏贴。
+    """
+    import re as _re
+
+    t = text or ""
+    for p in SUPPLEMENT_PATTERNS:
+        m = _re.search(p, t)
+        if not m:
+            continue
+        start, end = m.span()
+        window = t[max(0, start - 24):end + 24]
+        if (_FOOD_NUTRIENT_CONTEXT.search(window)
+                and not _SUPPLEMENT_PRODUCT_SIGNAL.search(window)):
+            continue
+        return True
+    return False
+
 # ---- 荐品拦截（主路径：不问品牌、不推单品）----
 PRODUCT_RECOMMEND_ASK_PATTERNS = [
     "推荐.*(鱼油|保健品|营养品|补剂|维生素|蛋白粉|益生菌|辅酶)",

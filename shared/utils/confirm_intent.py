@@ -29,3 +29,24 @@ def confirm_decision(text: str) -> str | None:
     if re.search(r"(不用|不要|别记|不记)", t):
         return "no"
     return None
+
+
+# 疑问句式：即使带「分析/怎么样」也不视为确认记账（走正常理解链路回答问题）
+# 2026-10-11 🔴-2：pending 确认曾把「这个汤怎么样」强制记账，吞掉真问题
+_QUESTION_HINT = re.compile(r"(吗|？|\?|怎么样|怎么吃|为什么|多少|如何|是否)")
+
+# 明确确认组合：「分析完记下/直接记下/下次直接分析记下」类
+_EXPLICIT_CONFIRM_COMBO = re.compile(
+    r"(分析完.{0,8}(记下|记吧|记录)|点评完.{0,8}(记下|记吧|记录)|"
+    r"直接(帮我)?(分析|点评)?.{0,8}(记下|记吧|记录)|记下吧|确认(记|记录))"
+)
+
+
+def looks_like_question(text: str) -> bool:
+    """疑问句式 → 不视为确认，走正常理解链路。"""
+    return bool(_QUESTION_HINT.search(text or ""))
+
+
+def explicit_confirm_combo(text: str) -> bool:
+    """明确确认组合（分析完记下/直接记下类），可视为确认记账。"""
+    return bool(_EXPLICIT_CONFIRM_COMBO.search(text or ""))

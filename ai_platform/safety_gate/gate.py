@@ -255,8 +255,8 @@ class SafetyGate:
             if (draft and len(draft) >= 40 and not output.clarification_needed
                     and not (output.clarification_question or "").strip()):
                 reply = draft
-                if (not client.meds and _any_match(
-                        redlines.SUPPLEMENT_PATTERNS, raw_text + draft)):
+                if (not client.meds and redlines.supplement_product_mentioned(
+                        raw_text + draft)):
                     if redlines.SUPPLEMENT_DISCLAIMER not in reply:
                         reply = (reply.rstrip("。~!！") + "。"
                                  + redlines.SUPPLEMENT_DISCLAIMER)
@@ -283,7 +283,8 @@ class SafetyGate:
         # ---- 放行 ----
         reply = output.draft_reply
         # 保健品建议尾注（无用药客户）
-        if not client.meds and _any_match(redlines.SUPPLEMENT_PATTERNS, raw_text + output.draft_reply):
+        if not client.meds and redlines.supplement_product_mentioned(
+                raw_text + output.draft_reply):
             if redlines.SUPPLEMENT_DISCLAIMER not in reply:
                 reply = reply.rstrip("。~!！") + "。" + redlines.SUPPLEMENT_DISCLAIMER
         return GateResult(

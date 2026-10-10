@@ -14,9 +14,11 @@
 """
 from __future__ import annotations
 
+import logging
+import os
 import re
 
-from ai_platform.safety_gate.gate import GateAction
+from ai_platform.safety_gate.gate import GateAction, SafetyGate
 from shared.config.settings import (
     KB_CONTROLLED_CATEGORIES,
     RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT,
@@ -25,10 +27,37 @@ from shared.constants import service_messages as sm
 from shared.schemas.understanding import UnderstandingOutput
 from shared.utils.checkin_warmth import enrich_checkin_reply
 
+logger = logging.getLogger(__name__)
+
 # 简短寒暄（可回一句引导，不展开闲聊）
 _GREETING_PATTERNS = [
     r"^\s*(你好|您好|嗨|hi|hello|在吗|在不在|早上好|晚上好|午安)[啊呀吗？?~～！!。.\s]*$",
 ]
+
+# 鼓励句去重：模型会从 history 学上一轮的结尾（"继续保持"），每轮都来一句变复读机。
+# 2026-10-11：上一轮已鼓励过 → 本轮删掉重复的鼓励句。
+_ENCOURAGEMENT_RE = re.compile(r"(继续保持|坚持下去|为你(点赞|加油)|再接再厉)")
+
+
+def _dedup_encouragement(reply: str, history) -> str:
+    """去掉与上一轮重复的鼓励句。删完若为空则保留原文。"""
+    if not reply or not history:
+        return reply
+    last_out = ""
+    for m in reversed(history):
+        d = getattr(m, "direction", None) or (m[0] if isinstance(m, tuple) else "")
+        c = getattr(m, "content", None) or (m[1] if isinstance(m, tuple) else "")
+        if d == "out" and (c or "").strip():
+            last_out = c
+            break
+    if not last_out or not _ENCOURAGEMENT_RE.search(last_out):
+        return reply
+    parts = re.split(r"(?<=[。！？~～])", reply)
+    kept = [p for p in parts if not _ENCOURAGEMENT_RE.search(p)]
+    out = "".join(kept).strip()
+    if out != reply.strip():
+        logger.info("去重重复鼓励句")
+    return out if out else reply
 
 # 阈值拒答：识别「求数值阈值」类问题（不含「确诊/得了」等求诊断措辞，那由 B 闸门拦）
 THRESHOLD_PATTERNS = [
@@ -61,6 +90,12 @@ def is_controlled_topic(text: str, keywords=None) -> bool:
     return any(kw in text for kw in kws)
 
 
+def composer_enabled() -> bool:
+    """终审合成灰度开关：唯一口径在 composer 模块，此处直接复用。"""
+    from ai_platform.generate.composer import composer_enabled as _flag
+    return _flag()
+
+
 class ReplyGenerator:
     """生成层：把闸门结果 + 理解输出 + 知识检索整合成最终可发送文本。
 
@@ -82,6 +117,7 @@ class ReplyGenerator:
         client=None,
         knowledge_search=None,
         health: dict | None = None,
+        history: list | None = None,
     ) -> str:
         action = gate_result.action
         # 危急 / 澄清 / 转人工：已由闸门定调，生成层不改动
@@ -95,10 +131,17 @@ class ReplyGenerator:
                 and action == GateAction.ALLOW):
             return gate_result.reply
 
-        # 闲聊 / 跑题：固定短挡，不陪聊游戏八卦（省调用也守定位）
+        # 闲聊：问候固定短回；其他闲聊灰度期可走终审合成（否则沿用跑题挡回）
         if intent == "chat" and action == GateAction.ALLOW:
             if any(re.search(p, user_text or "", re.I) for p in _GREETING_PATTERNS):
                 return sm.CHAT_GREETING_REPLY
+            if composer_enabled():
+                composed = self._try_compose(
+                    user_text=user_text, history=history, client=client,
+                    health=health, reference_draft=gate_result.reply or "",
+                    gate_result=gate_result)
+                if composed:
+                    return _dedup_encouragement(composed, history)
             return sm.CHAT_OFFTOPIC_REPLY
 
         # 打卡回执：基于档案事实补一句情绪价值（不另调 LLM）
@@ -114,10 +157,12 @@ class ReplyGenerator:
 
         # 仅在「qa 且闸门放行(ALLOW)」时做咨询类增强，避免覆盖红线/告警话术
         if intent == "qa" and action == GateAction.ALLOW:
-            # 1) 阈值拒答：求数值阈值 → 硬拒答（不输出数字）
+            # 1) 阈值拒答：求数值阈值 → 硬拒答（不输出数字）【确定性，不进合成】
             if is_threshold_question(user_text):
                 return THRESHOLD_REFUSAL
             # 2) RAG 咨询分流（受控内容优先）：知识库命中 → 注入知识要点
+            #    reference 即"规则按老逻辑会发出的文本"，合成成功则被终审措辞替代
+            reference = gate_result.reply or ""
             search = knowledge_search or self.knowledge_search
             if search is not None:
                 try:
@@ -130,11 +175,58 @@ class ReplyGenerator:
                     controlled = [h for h in hits
                                   if h[0].category in KB_CONTROLLED_CATEGORIES]
                     pick = (controlled or hits)[0]
-                    return self._rag_enrich([pick], gate_result.reply)
+                    enriched = self._rag_enrich([pick], gate_result.reply)
+                    reference = self._rescan_rag_output(enriched, gate_result.reply)
                 # 无受控命中：属受控话题（品牌/合规/FAQ）→ 转人工，不让 LLM 自由答
-                if is_controlled_topic(user_text):
+                elif is_controlled_topic(user_text):
                     return CONTROLLED_DEFER
+            # 3) 终审合成（灰度）：无 reply_lock 的 QA 由模型做最终措辞；
+            #    失败/命中红线 → fallback 上面算好的 reference
+            if composer_enabled():
+                composed = self._try_compose(
+                    user_text=user_text, history=history, client=client,
+                    health=health, reference_draft=reference,
+                    gate_result=gate_result)
+                if composed:
+                    return _dedup_encouragement(composed, history)
+            return _dedup_encouragement(reference, history)
+        # 兜底：其他意图/裁决组合原样透传闸门回复（与重构前一致）
         return gate_result.reply
+
+    def _try_compose(self, *, user_text: str, history, client,
+                     health: dict | None, reference_draft: str,
+                     gate_result) -> str | None:
+        """终审合成：成功返回合成文本；失败/空/触输出红线 → None（调用方 fallback）。
+
+        灰度期仅 QA/CHAT 且无 reply_lock 的调用方会走到这里；meal_critique
+        等专用路径在 generate() 上游已直接返回，不经过本方法。
+        """
+        from ai_platform.generate import composer as composer_mod
+        try:
+            payload = composer_mod.build_composer_payload(
+                user_text=user_text,
+                history=history,
+                profile_card=composer_mod.build_profile_card(client, health),
+                reference_draft=reference_draft or "",
+                gate_verdict={
+                    "action": gate_result.action.value,
+                    "reasons": list(getattr(gate_result, "reasons", None) or [])[:5],
+                },
+            )
+            text = composer_mod.compose(composer_mod.truncate_payload(payload))
+        except Exception:
+            logger.exception("终审合成异常，fallback 原路径")
+            return None
+        if not (text or "").strip():
+            return None
+        # 合成文本是模型新文本：再过一遍输出红线，命中则 fallback（不整段 hold，
+        # 原 reference 是闸门放行过的）
+        hit = SafetyGate._check_output_redlines(text)
+        if hit is not None:
+            kind, _tmpl = hit
+            logger.warning("终审合成触输出红线 kind=%s，fallback 原路径", kind)
+            return None
+        return text.strip()
 
     @staticmethod
     def _rag_enrich(hits: list, base_reply: str) -> str:
@@ -144,3 +236,18 @@ class ReplyGenerator:
             snippet = snippet[:120] + "…"
         head = f"📚 参考知识库《{top.title}》：{snippet}\n\n"
         return head + base_reply
+
+    @staticmethod
+    def _rescan_rag_output(enriched: str, base_reply: str) -> str:
+        """RAG 片段是模型外来源：最终文本再过一遍输出红线。
+
+        2026-10-11 🔴-4：知识库由工作台写入，片段直达用户会架空闸门输出红线。
+        命中 → 去掉片段只发原回复（原回复是闸门放行过的，不整段 hold），
+        并记 warning 日志（含红线类型，不记片段原文）。
+        """
+        hit = SafetyGate._check_output_redlines(enriched)
+        if hit is None:
+            return enriched
+        kind, _tmpl = hit
+        logger.warning("RAG 片段触输出红线 kind=%s，已去掉片段只发原回复", kind)
+        return base_reply
