@@ -33,13 +33,16 @@ from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import infer_adherence
 from shared.utils.clarify_followup import (
-    dialog_excerpt, followup_kind, followup_meal_hint, has_meal_deixis,
-    is_clarify_prompt, is_fact_correction, is_meal_annotation,
-    is_meal_critique, is_meal_portion_note, last_assistant_text,
-    last_logged_kind, latest_meal_desc, meal_already_acked,
-    meal_slot_correction, recent_portion_note,
+    already_critiqued_this_meal, dialog_excerpt, followup_kind,
+    followup_meal_hint, is_clarify_prompt, is_fact_correction,
+    is_meal_annotation, is_meal_critique, is_meal_portion_note,
+    last_assistant_text, last_logged_kind, latest_meal_desc,
+    meal_already_acked, meal_slot_correction, recent_portion_note,
+    should_recritique_recent_meal,
 )
-from shared.utils.confirm_intent import confirm_decision
+from shared.utils.confirm_intent import (
+    confirm_decision, explicit_confirm_combo, looks_like_question,
+)
 from shared.utils.exercise import infer_exercise
 from shared.utils.meal_critique import (
     photo_auto_enabled, profile_focus_lines, rule_fallback_critique,
@@ -49,7 +52,7 @@ from shared.utils.photo_intent import (
     critique_image_text, desc_suggests_diet, desc_suggests_exercise,
     description_looks_like_meal, diet_hint_from_texts,
     guess_activity_from_texts, image_lines, is_image_only_batch,
-    is_meal_log_caption, is_photo_opinion_ask, meal_label_cn,
+    is_meal_log_caption, is_meal_question, is_photo_opinion_ask, meal_label_cn,
     meal_slot_from_texts, meal_vl_preferred, user_text_only, wants_explicit_log,
 )
 
@@ -187,6 +190,12 @@ class KfPipeline:
         from ai_platform.understand.product_ocr import ProductExtractor
         self.product_extractor = ProductExtractor()
         self.debouncer = Debouncer(InMemoryBackend(), on_flush=self._on_flush)
+        # P0-4（2026-10-11）：游标只在防抖冲刷完成后才写盘。
+        # _unflushed[open_kfid] = 已进防抖缓冲、尚未冲刷的消息数；
+        # _pending_cursor[open_kfid] = 等待"无未冲刷消息"时再写盘的游标。
+        # 重启会重放未冲刷消息（打卡落库有 msgid 去重），好过静默丢消息。
+        self._unflushed: dict[str, int] = {}
+        self._pending_cursor: dict[str, str] = {}
         # 重复打卡待确认：{(open_kfid, external_userid): pending dict}
         # 内存态，重启丢失——最坏情况是客户重发一次，生产应落库（技术债）
         self._pending_overwrite: dict[tuple[str, str], dict] = {}
@@ -220,9 +229,24 @@ class KfPipeline:
             cursor = resp.get("next_cursor", cursor)
             for msg in resp.get("msg_list", []):
                 await self._process_msg(open_kfid, msg)
-            self.cursors.set(open_kfid, cursor)
+            # P0-4：先暂存游标；真正写盘推迟到该客服号无未冲刷消息时
+            # （_on_flush 完成后经 _maybe_persist_cursor 写盘）
+            self._pending_cursor[open_kfid] = cursor
+            self._maybe_persist_cursor(open_kfid)
             if not resp.get("has_more"):
                 break
+
+    def _maybe_persist_cursor(self, open_kfid: str) -> None:
+        """P0-4：无未冲刷消息时才把暂存游标写盘；否则等 _on_flush 完成后写盘。"""
+        if self._unflushed.get(open_kfid, 0) > 0:
+            return
+        cursor = self._pending_cursor.pop(open_kfid, None)
+        if cursor is not None:
+            self.cursors.set(open_kfid, cursor)
+
+    def _track_buffered(self, open_kfid: str) -> None:
+        """P0-4：消息成功进入防抖缓冲后计数（冲刷完成时扣减）。"""
+        self._unflushed[open_kfid] = self._unflushed.get(open_kfid, 0) + 1
 
     async def _process_msg(self, open_kfid: str, msg: dict) -> None:
         msgtype = msg.get("msgtype")
@@ -262,6 +286,7 @@ class KfPipeline:
             self._log_incoming(open_kfid, external_userid, text)
             await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
                 type="text", content=text, timestamp=time.time(), msg_id=msgid))
+            self._track_buffered(open_kfid)  # P0-4：游标等冲刷完成再推进
             return
         if msgtype == "image":
             media_id = msg.get("image", {}).get("media_id", "")
@@ -359,6 +384,17 @@ class KfPipeline:
             if not audio_bytes:
                 self._send(open_kfid, external_userid, sm.VOICE_ASR_FAIL)
                 return
+            # 授权门：未授权不转写、不存储（与图片/文本同口径）。
+            # 2026-10-11 🔴-5：转写必须在门后，音频不得先上传第三方 ASR。
+            session = get_session()
+            try:
+                consented = ClientRepository(session).get_or_create(
+                    external_userid, open_kfid).consented_at is not None
+            finally:
+                session.close()
+            if not consented:
+                self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
+                return
             text = None
             try:
                 text = self.voice_asr.transcribe(audio_bytes)
@@ -379,6 +415,7 @@ class KfPipeline:
             await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
                 type="voice_asr", content=text,
                 timestamp=time.time(), msg_id=msgid))
+            self._track_buffered(open_kfid)  # P0-4：游标等冲刷完成再推进
             return
         self._send(open_kfid, external_userid,
                    "这种消息类型我暂时还处理不了，用文字告诉我吧～")
@@ -835,18 +872,25 @@ class KfPipeline:
     # ---------- 防抖冲刷：合批 → 回复 ----------
 
     async def _on_flush(self, batch: MessageBatch) -> None:
-        texts = [m.content for m in batch.messages]
-        first_msgid = next((m.msg_id for m in batch.messages if m.msg_id), "")
-        if len(texts) > 1:
-            logger.info("防抖合批: %d 条 -> %s", len(texts), batch.external_userid[:8])
+        # P0-4：无论处理成功与否，finally 里扣减未冲刷计数并尝试推进游标，
+        # 避免计数泄漏导致游标永久不推进（无限重放）。
         try:
-            reply = self._reply(texts, batch.open_kfid, batch.external_userid,
-                                first_msgid)
-        except Exception:
-            logger.exception("合批处理失败 -> %s", batch.external_userid[:8])
-            reply = sm.LLM_TEMP_UNAVAILABLE
-        if reply:
-            self._send(batch.open_kfid, batch.external_userid, reply)
+            texts = [m.content for m in batch.messages]
+            first_msgid = next((m.msg_id for m in batch.messages if m.msg_id), "")
+            if len(texts) > 1:
+                logger.info("防抖合批: %d 条 -> %s", len(texts), batch.external_userid[:8])
+            try:
+                reply = self._reply(texts, batch.open_kfid, batch.external_userid,
+                                    first_msgid)
+            except Exception:
+                logger.exception("合批处理失败 -> %s", batch.external_userid[:8])
+                reply = sm.LLM_TEMP_UNAVAILABLE
+            if reply:
+                self._send(batch.open_kfid, batch.external_userid, reply)
+        finally:
+            left = self._unflushed.get(batch.open_kfid, 0) - len(batch.messages)
+            self._unflushed[batch.open_kfid] = max(0, left)
+            self._maybe_persist_cursor(batch.open_kfid)
 
     # ---------- 回复生成：档案读取 → 理解层 → 安全闸门 → 落库 ----------
 
@@ -880,10 +924,13 @@ class KfPipeline:
                     DietItem, ExerciseItem, ExtractedData,
                 )
                 decision = confirm_decision(text)
-                # 餐图/运动图：说「分析/下次直接记下」也视为确认记账
+                # 餐图/运动图：明确说「分析完记下/下次直接记下」才视为确认记账。
+                # 2026-10-11 🔴-2：疑问句式（这个汤怎么样）一律不视为确认，
+                # 走正常理解链路回答问题，不强制记账。
                 if (decision is None
                         and pending_c.get("kind") in ("diet", "exercise")
-                        and (wants_photo_analysis(text)
+                        and not looks_like_question(text)
+                        and (explicit_confirm_combo(text)
                              or wants_photo_auto(text))):
                     decision = "yes"
                 if decision == "yes":
@@ -1182,9 +1229,11 @@ class KfPipeline:
                 return sm.PHOTO_OPINION_REPLY
 
             # 配图 +「我今天的早餐」等：明确饮食打卡 + 档案向 211 点评
+            # 2026-10-11 🔴-3：咨询问句（晚饭吃什么好）不强制打卡，走正常链路
             if (result.output is not None
                     and image_lines(texts)
-                    and is_meal_log_caption(texts)):
+                    and is_meal_log_caption(texts)
+                    and not is_meal_question(texts)):
                 from shared.schemas.understanding import DietItem, ExtractedData
                 hint = diet_hint_from_texts(texts)
                 slot = meal_slot_from_texts(texts)
@@ -1346,22 +1395,29 @@ class KfPipeline:
                     or bool(ex_now.metrics) or bool(ex_now.symptoms)
                 )
                 if (not image_lines(texts)
-                        and wants_photo_analysis(u_only)
-                        and has_meal_deixis(u_only)
+                        and should_recritique_recent_meal(u_only)
                         and not medicalish
                         and not ex_now.diet
                         and not ex_now.exercise):
                     meal_hint = followup_meal_hint(history, health)
                     if meal_hint:
-                        from shared.schemas.understanding import QaSubtype
-                        result.output.intent = Intent.QA
-                        result.output.qa_subtype = QaSubtype.LIFESTYLE
-                        result.output.draft_reply = self._compose_photo_critique(
-                            meal_hint, profile, health, logged=False, scene="meal")
-                        result.output.clarification_needed = False
-                        result.output.clarification_question = None
-                        result.output.reply_lock = "meal_critique"
-                        logger.info("追问餐点评(用近餐) -> %s", external_userid[:8])
+                        if already_critiqued_this_meal(history, meal_hint):
+                            logger.info(
+                                "追问餐已点评过，转问答 -> %s",
+                                external_userid[:8])
+                        else:
+                            from shared.schemas.understanding import QaSubtype
+                            result.output.intent = Intent.QA
+                            result.output.qa_subtype = QaSubtype.LIFESTYLE
+                            result.output.draft_reply = self._compose_photo_critique(
+                                meal_hint, profile, health, logged=False,
+                                scene="meal", followup=True)
+                            result.output.clarification_needed = False
+                            result.output.clarification_question = None
+                            result.output.reply_lock = "meal_critique"
+                            logger.info(
+                                "追问餐点评(用近餐) hint=%.60s -> %s",
+                                meal_hint[:60], external_userid[:8])
 
             # 依从兜底：模型没抽到时，用规则从原文补 yes/no
             if (result.output is not None
@@ -1497,7 +1553,8 @@ class KfPipeline:
                 final_reply = self.generator.generate(
                     user_text=text, gate_result=gate_result,
                     understanding_output=result.output, client=client,
-                    knowledge_search=_kb_search, health=health)
+                    knowledge_search=_kb_search, health=health,
+                    history=history)
 
             # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）
             if (result.output is not None
@@ -1670,15 +1727,17 @@ class KfPipeline:
         *,
         logged: bool = True,
         scene: str = "meal",
+        followup: bool = False,
     ) -> str:
-        """LLM 点评优先；失败则薄规则兜底。scene: meal|exercise|other。"""
+        """LLM 点评优先；失败则薄规则兜底。scene: meal|exercise|other。
+        followup=True 表示追问旧餐（无新图），开头用"刚才那顿我记得"。"""
         tags = list(getattr(profile, "tags", None) or [])
         meds = list(getattr(profile, "meds", None) or [])
         health = health or {}
         try:
             text = self.understander.critique_photo(
                 image_desc, tags=tags, meds=meds, health=health,
-                logged=logged, scene=scene)
+                logged=logged, scene=scene, followup=followup)
             if text:
                 hit = SafetyGate._check_output_redlines(text)
                 if hit is None:
@@ -1688,7 +1747,8 @@ class KfPipeline:
             logger.exception("图片点评调用异常 scene=%s", scene)
         focus = profile_focus_lines(tags=tags, meds=meds, health=health)
         return rule_fallback_critique(
-            image_desc, focus=focus, logged=logged, scene=scene)
+            image_desc, focus=focus, logged=logged, scene=scene,
+            followup=followup)
 
     def _maybe_enable_diet_auto(self, clients: ClientRepository,
                                 profile, user_text: str) -> bool:
