@@ -63,3 +63,30 @@ def test_dedup_never_empties():
     history = _hist("继续保持！")
     assert _dedup_encouragement("继续保持！", history) == "继续保持！"
     assert _dedup_encouragement("", history) == ""
+
+
+# ---- 2026-10-11（晚）：免责声明只在真正给服用/推荐/剂量建议时贴，纯科普不贴 ----
+from shared.constants.redlines import supplement_usage_recommended
+
+
+def test_education_no_disclaimer():
+    # 纯科普：问作用、问分类 → 不贴
+    assert not supplement_usage_recommended(
+        "辅酶Q10对身体的基本作用主要有两个方面：帮助细胞产生能量；作为内源性抗氧化剂。",
+        "那它有什么基本作用呢")
+    assert not supplement_usage_recommended(
+        "辅酶Q10通常被归类为营养补剂，不是药品，无需处方即可购买。",
+        "它是药品，还是算营养补剂")
+
+
+def test_advice_has_disclaimer():
+    # 真给建议：推荐服用、剂量 → 贴
+    assert supplement_usage_recommended("建议每天服用100mg辅酶Q10，随餐吃。", "辅酶Q10怎么吃")
+    assert supplement_usage_recommended("推荐你试试这款辅酶Q10。", "买哪种好")
+    assert supplement_usage_recommended("建议每天100mg。", "辅酶Q10每天吃多少")
+    assert supplement_usage_recommended("可以吃辅酶Q10试试。", "")
+
+
+def test_food_still_no_disclaimer():
+    # 食物语境：即使带建议口吻，也不贴
+    assert not supplement_usage_recommended("建议多吃蔬菜水果补充维生素。", "")

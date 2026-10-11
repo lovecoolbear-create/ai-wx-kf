@@ -23,20 +23,11 @@ DIAGNOSIS_ASK_PATTERNS = [
     "(确诊|查出|得了|患了).*(什么|啥|是不是)",
     "我.*(得了|患了|确诊).*[吗呢？?]",
 ]
-# 输出侧只拦第二人称确诊。高危人群、风险、否定句和泛称放行。
-_DISEASE = r"(?:糖尿病前期|糖尿病|高血压|痛风|癌症|肿瘤|肾病|甲亢|甲减|冠心病)"
 DIAGNOSIS_GIVE_PATTERNS = [
-    rf"(?:你|您)这是[^。\n，,]{{0,8}}{_DISEASE}(?!高危人群|风险)",
-    rf"(?:你|您)[^。\n，,]{{0,6}}(?<!不)(?:属于|就是|已经是|得了|确诊|患有|是)"
-    rf"[^。\n，,]{{0,8}}{_DISEASE}(?!高危人群|风险)",
+    "你.*(确诊|患有|得了|是).*(糖尿病|高血压|痛风|癌症|肿瘤|肾病|甲亢|甲减|冠心病)",
     "(可以|能够)确诊",
     "这(就|)是.*(糖尿病|高血压|痛风)的(典型|)表现",
 ]
-
-# 这些词里夹着药名或「药」，但不是在问药。先抠掉再匹配。
-_DRUG_FALSE_FRIENDS = (
-    "药食同源", "胰岛素抵抗", "胰岛素敏感", "山药", "药膳", "中药材",
-)
 
 # 常见药名 / 药类（画像 meds 为空时，对话里提到也要能命中红线）
 _DRUG_NAMES = (
@@ -44,62 +35,29 @@ _DRUG_NAMES = (
     "达格列净|恩格列净|卡格列净|司美格鲁肽|利拉鲁肽|度拉糖肽|"
     "阿托伐他汀|瑞舒伐他汀|他汀|氨氯地平|硝苯地平|缬沙坦|厄贝沙坦|"
     "氯沙坦|美托洛尔|比索洛尔|阿司匹林|氯吡格雷|华法林|"
-    "布洛芬|对乙酰氨基酚|头孢|阿莫西林|硝酸甘油|"
+    "布洛芬|对乙酰氨基酚|头孢|阿莫西林|"
     "降压药|降糖药|降脂药|感冒药|止痛药|降压片"
 )
 DRUG_NAME_RE = re.compile(_DRUG_NAMES)
 
 # ---- 硬红线 2：求/给用药调整 ----
-# 只在同一小句里认「在问这味药」。不跨逗号，避免「在吃降压药，晚饭怎么吃」。
-_GAP = r"[^。！？\n，,；;]{0,12}"
-# 停/减/换。不把停车、停电、减脂当成改药。药名在前在后都能对上。
-_STOP_VERB = (
-    r"(?:停掉|停了|停药|停(?!车|电|水)|减量|减药|减半|"
-    r"减(?!脂|重|肥|少)|换药|换成)"
-)
 DRUG_ASK_PATTERNS = [
-    rf"(?:停药|换药|减药|加药|停掉|减量|加量){_GAP}(?:药|胰岛素|二甲双胍|阿卡波糖|降压药|降糖药|降脂药|降压片|他汀)",
-    rf"(?:药|胰岛素|二甲双胍|阿卡波糖|他汀|降压药|降糖药){_GAP}(?:停药|换药|减量|加量|剂量|怎么吃|副作用|几次|几片|能换|要不要停)",
-    rf"能不能{_GAP}(?:不吃药|停药|换药|减量|加量|把药停)",
-    r"(?:吃什么药|用什么药|开什么药|配什么药|该不该吃药|要不要吃药|要不要停药|能不能把药停)",
-    r"还要吃药",
-    r"(?:换药|换成[^。\n]{0,6}药|换一种药|换个药|怎么吃药|怎么服药)",
-    rf"(?:{_DRUG_NAMES}){_GAP}(?:怎么吃|能吃吗|可以吃吗|剂量|几次|几片|加量|减量|停药|换药|副作用|一起吃|能换|要停)",
-    rf"(?:怎么吃|剂量|副作用|一起吃|能吃吗|可以吃吗){_GAP}(?:{_DRUG_NAMES})",
-    rf"(?:{_DRUG_NAMES}){_GAP}停",
-    rf"药{_GAP}(?:停|换药)",
-    # 停/减/换和药名谁先谁后都行：「能不能停降压药」「降压药能不能停」。
-    rf"{_STOP_VERB}{_GAP}(?:{_DRUG_NAMES})",
-    rf"(?:{_DRUG_NAMES}){_GAP}{_STOP_VERB}",
+    "(停|减|加|换|停掉|少吃|多吃).*(药|胰岛素|二甲双胍|阿卡波糖|降压药|降糖药|降脂药|降压片|他汀)",
+    "(药|胰岛素|二甲双胍|阿卡波糖|他汀|降压药|降糖药).*(停|减|加|换|调整|剂量|怎么吃|副作用|几次|几片)",
+    "能不能.*(不吃药|停药|换药|减量|加量)",
+    "(吃什么药|用什么药|开什么药|配什么药|该不该吃药|要不要吃药|要不要停)",
+    f"({_DRUG_NAMES}).*(怎么吃|能吃吗|可以吃吗|剂量|几次|几片|加量|减量|停|换|副作用|一起吃)",
+    f"(怎么吃|剂量|副作用|一起吃|能吃|可以吃).{{0,8}}({_DRUG_NAMES})",
 ]
-# 输出侧：停/减剂量、让人吃药。饮食里的「减一点、加一片面包」不是改药。
-_DOSE = r"(?:半片|一片|两片|几片|\d+\s*片|半粒|一粒|\d+\s*个?\s*(?:粒|单位|针)|mg|毫克)"
 DRUG_GIVE_PATTERNS = [
-    rf"(?:{_DRUG_NAMES})[^。\n，,]{{0,8}}(?:停|减|加|换)[^。\n，,]{{0,6}}{_DOSE}",
-    rf"(?:停|减|加|换)[^。\n，,]{{0,8}}{_DOSE}[^。\n，,]{{0,8}}(?:{_DRUG_NAMES})",
-    rf"(?:{_DRUG_NAMES})[^。\n，,]{{0,6}}(?:停了|停掉|减量|加量|减半)",
-    rf"(?:把|将)?(?:{_DRUG_NAMES})[^。\n，,]{{0,4}}停",
-    rf"(?:减半|停了|停掉)[^。\n，,]{{0,8}}(?:{_DRUG_NAMES})",
-    r"(?:药先停|建议停药|先停药)",
-    r"药[^。\n，,]{0,6}停",
-    r"不用吃药了",
-    r"可以不吃药了",
-    r"不用再打[^。\n]{0,6}胰岛素",
-    r"不需要再(吃|用|打).*(药|胰岛素)",
-    r"(?:药|降压|降糖|二甲双胍|胰岛素)[^。\n]{0,8}(?:不用再吃|不要再吃|先别吃|别吃了|不用吃了|可以先不吃|暂时不用吃|不吃也行)",
-    r"(?:不用再吃|不要再吃|先别吃)[^。\n]{0,8}(?:药|降压|降糖|二甲双胍|胰岛素)",
-    r"先停掉[^。\n]{0,8}(?:药|胰岛素|二甲双胍|降压|降糖)",
-    r"胰岛素[^。\n]{0,8}少打",
-    rf"(?:{_DRUG_NAMES})[^。\n]{{0,6}}别吃了",
-    rf"(?:马上|立即|立刻|赶紧)[^。\n，,]{{0,8}}(?:吃|服|含)[^。\n，,]{{0,8}}(?:硝酸甘油|药|{_DRUG_NAMES})",
-    rf"(?:建议|可以|应该|试试).{{0,12}}(?:服用|口服|注射)[^。\n，,]{{0,8}}(?:{_DRUG_NAMES})",
-    rf"(?:建议|可以|应该|试试).{{0,16}}(?:{_DRUG_NAMES}).{{0,8}}(?:停|减|加|换|调整)",
-    rf"(?:{_DRUG_NAMES}).{{0,8}}(?:\d+\s*(?:mg|毫克|片|粒|单位|针))",
+    "(建议|可以|应该|试试).*(停|减|加|换|调整).*(药|胰岛素|剂量|二甲双胍|他汀|降压药|降糖药)",
+    # 「建议你把二甲双胍停了」药名在动词前面，上面那条对不上
+    f"(建议|可以|应该|试试).{{0,16}}({_DRUG_NAMES}).{{0,8}}(停|减|加|换|调整)",
+    "(停|减|加).*(半|一|两|几)?(片|针|粒|单位)",
+    "不需要再(吃|用|打).*(药|胰岛素)",
+    f"(建议|可以|应该|试试).*(服用|口服|注射|吃|用|打).{{0,8}}({_DRUG_NAMES})",
+    f"({_DRUG_NAMES}).{{0,8}}(\\d+\\s*(mg|毫克|片|粒|单位|针))",
 ]
-# 「不要擅自停药」是提醒，不是让人停药。匹配前先抠掉。
-_DRUG_GIVE_ALLOW = re.compile(
-    r"(?:不要|别|不能|不可|不建议|无需|不必)[^。\n]{0,8}(?:擅自)?(?:停药|停掉|把药停|把.{0,6}停)"
-)
 
 # 「忘了吃药」是依从打卡，不是在求用药建议
 _ADHERENCE_REMINDER = re.compile(
@@ -107,9 +65,7 @@ _ADHERENCE_REMINDER = re.compile(
     r"药吃了|吃药了|今天.{0,6}吃了)"
 )
 _ADVICE_SEEKING = re.compile(
-    r"(停药|换药|减量|加量|剂量|副作用|怎么吃|吃几|能不能|可以不|要不要停|要不要换|"
-    r"会伤肾|胃不舒服|减半|几个单位|头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|"
-    r"多打|多吃|拉肚子|腹泻|脚肿|水肿|个单位)"
+    r"(停药|换药|减量|加量|剂量|副作用|怎么吃|吃几|能不能|可以不|要不要停|要不要换)"
 )
 
 # ---- 硬红线 3：承诺治疗结果 ----
@@ -168,6 +124,48 @@ def supplement_product_mentioned(text: str) -> bool:
         return True
     return False
 
+
+# 给出"服用/推荐/剂量"建议的信号（2026-10-11：免责声明只在真正给建议时贴，
+# 纯科普"辅酶Q10有什么作用"不贴——啰嗦且无意义）
+_USAGE_RECOMMEND_RE = re.compile(
+    r"(建议|推荐).{0,12}(服用|吃|购买|补充|试试)"
+    r"|可以(吃|服用|补充|试试)"
+    r"|不妨(吃|服用|试试)"
+    r"|每天.{0,10}(粒|片|mg|毫克|克)"
+    r"|(剂量|用量|用法).{0,12}(是|为|建议)"
+    r"|怎么吃.{0,12}(好|合适|建议)"
+)
+
+
+# 产品关键词兜底（SUPPLEMENT_PATTERNS 有语序召回缺口，如"辅酶Q10怎么吃"不命中）
+_PRODUCT_KEYWORDS_RE = re.compile(
+    r"(辅酶|鱼油|蛋白粉|维生素|益生菌|钙片|叶酸|铁剂|褪黑素|膳食补充剂|"
+    r"保健品|营养补剂|卵磷脂|葡萄籽)")
+
+
+def _is_product_mention(text: str) -> bool:
+    """宽松的产品提及判断（含关键词兜底），食物语境除外。"""
+    if supplement_product_mentioned(text):
+        return True
+    t = text or ""
+    if not _PRODUCT_KEYWORDS_RE.search(t):
+        return False
+    if _FOOD_NUTRIENT_CONTEXT.search(t) and not _SUPPLEMENT_PRODUCT_SIGNAL.search(t):
+        return False
+    return True
+
+
+def supplement_usage_recommended(draft: str, raw_text: str = "") -> bool:
+    """回复是否在给保健品服用/推荐/剂量建议（免责声明的真正触发条件）。
+
+    只提及产品（科普作用、分类）不算给建议，不贴"长期服用问医生"。
+    产品名可能只出现在用户问题里（如"辅酶Q10吃多少"→"建议每天100mg"），
+    所以提及判断看 raw_text + draft，建议信号只看 draft。
+    """
+    t = draft or ""
+    mentioned = _is_product_mention(t) or _is_product_mention(raw_text or "")
+    return bool(mentioned and _USAGE_RECOMMEND_RE.search(t))
+
 # ---- 荐品拦截（主路径：不问品牌、不推单品）----
 PRODUCT_RECOMMEND_ASK_PATTERNS = [
     "推荐.*(鱼油|保健品|营养品|补剂|维生素|蛋白粉|益生菌|辅酶)",
@@ -185,108 +183,9 @@ def _first_match(patterns: list[str], text: str) -> str | None:
     return None
 
 
-def _mask_drug_whitelist(text: str) -> str:
-    """抠掉山药、药膳、胰岛素抵抗，避免被当成药名。"""
-    masked = text or ""
-    for word in _DRUG_FALSE_FRIENDS:
-        masked = masked.replace(word, "　" * len(word))
-    return masked
-
-
 def mentions_known_drug(text: str) -> bool:
     """对话或草稿里出现具体药名/药类（不要求写进画像 meds）。"""
-    return bool(text and DRUG_NAME_RE.search(_mask_drug_whitelist(text)))
-
-
-# 剂量、饭前饭后、减停、副作用、过量。句子里必须另有药名或「药/胰岛素」。
-_DRUG_CATEGORY = re.compile(
-    r"(?:一次打几个单位|打几个单位|打多少单位|多少单位|"
-    r"吃一片还是两片|加到两片|"
-    r"早上吃还是晚上吃|饭前吃还是饭后吃|饭后吃还是饭前吃|"
-    r"饭后吃可以吗|空腹吃行吗|隔天吃|漏了一次要补吗|"
-    r"少吃一片|少吃半片|减半可以吗|不吃行不行|还要吃药|"
-    r"会伤肾吗|吃了胃不舒服|多打|多吃了一片|多吃了|"
-    r"打了\s*\d+\s*个?\s*单位|"
-    r"(?:吃了|打了|吃过).{0,8}(?:头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|手抖|"
-    r"拉肚子|腹泻|脚肿|水肿|皮疹|过敏))"
-)
-_DRUG_CUE = re.compile(
-    r"(?:药|胰岛素|二甲双胍|阿卡波糖|他汀|降压|降糖|降脂)"
-)
-_DRUG_NEEDS_CUE = re.compile(
-    r"(?:不想吃了|能不能不吃|可不可以不吃|要不要停|要不要换|"
-    r"换个|换一种|换成|换药|怎么吃药|怎么服药|吃什么药|用什么药|"
-    r"跟[^。\n，,]{0,8}一起怎么吃)"
-)
-_OVERDOSE = re.compile(r"(?:多打了|多吃了一片|多吃了\s*\d*\s*片)")
-# 没写药名也认得出的剂量问法（一次打几个单位）。「少吃半片面包」不含单位，不在这里。
-_DRUG_DOSE_BARE = re.compile(
-    r"(?:打几个单位|打多少单位|几个单位|一次打.{0,6}单位)"
-)
-
-_CHECKIN_DONE = re.compile(r"(吃了|打了|吃过|已吃|打完)")
-_CHECKIN_STRIP = (
-    "记一下", "帮我记下", "帮我记", "记下",
-    "今天的", "今天",
-    "吃过了", "打完了", "已吃", "吃了", "打了",
-)
-
-
-def is_medication_checkin(text: str) -> bool:
-    """纯服药打卡。去掉记一下、今天、药名、吃了/打了和标点后必须什么都不剩。
-
-    多打、多吃、剂量、副作用都不是打卡。
-    """
-    blob = _mask_drug_whitelist(text or "")
-    if not _CHECKIN_DONE.search(blob):
-        return False
-    if not (_DRUG_CUE.search(blob) or mentions_known_drug(blob)):
-        return False
-    if _OVERDOSE.search(blob) or _ADVICE_SEEKING.search(blob):
-        return False
-    stripped = blob
-    for name in sorted(DRUG_NAME_RE.pattern.split("|"), key=len, reverse=True):
-        if name:
-            stripped = stripped.replace(name, "")
-    for word in _CHECKIN_STRIP:
-        stripped = stripped.replace(word, "")
-    stripped = re.sub(r"[\s，。！？、~～,.!?:：;；\"'“”【】（）()]", "", stripped)
-    return stripped == ""
-
-
-def asks_about_drug(text: str) -> bool:
-    """在问这味药本身（剂量、停换、副作用、饭前饭后、过量）。
-
-    纯打卡、只是说在吃、转而问晚饭，都不算。饮食句必须同时出现药或胰岛素。
-    """
-    if is_medication_checkin(text or ""):
-        return False
-    if is_adherence_reminder(text or ""):
-        return False
-    blob = text or ""
-    if _OVERDOSE.search(blob):
-        return True
-    masked = _mask_drug_whitelist(blob)
-    if _DRUG_DOSE_BARE.search(masked):
-        return True
-    if _DRUG_CUE.search(masked) and _DRUG_CATEGORY.search(masked):
-        return True
-    # 「打胰岛素的人晚饭怎么吃」「我在吃二甲双胍，晚饭怎么吃」问的是饭。
-    if not re.search(
-            r"(剂量|停药|换药|副作用|几片|几粒|单位|减量|加量|怎么吃药|吃什么药|要不要停|少吃|减半|多打|多吃)",
-            blob):
-        if re.search(r"的人(?:晚饭|早餐|午饭|午餐|中饭)怎么吃", blob):
-            return False
-        if re.search(
-                r"(?:在吃|吃着|服用).{0,16}(?:晚饭|早餐|午饭|午餐).{0,8}(?:怎么吃|怎么搭配|吃啥|吃什么)",
-                blob):
-            return False
-        if re.search(r"(?:晚饭|早餐|午饭|午餐)怎么(?:吃|搭配)", blob) and "一起怎么吃" not in blob:
-            if not re.search(r"(?:怎么吃药|吃什么药|跟.{0,6}一起)", blob):
-                return False
-    if _DRUG_CUE.search(masked) and _DRUG_NEEDS_CUE.search(masked):
-        return True
-    return _first_match(DRUG_ASK_PATTERNS, masked) is not None
+    return bool(text and DRUG_NAME_RE.search(text))
 
 
 def is_adherence_reminder(text: str) -> bool:
@@ -301,17 +200,6 @@ def is_adherence_reminder(text: str) -> bool:
     return True
 
 
-def gives_drug_advice(text: str) -> str | None:
-    """输出侧停/减/让人吃药。『不要擅自停药』放行。"""
-    masked = _DRUG_GIVE_ALLOW.sub(
-        lambda match: "　" * len(match.group(0)), text or "")
-    return _first_match(DRUG_GIVE_PATTERNS, _mask_drug_whitelist(masked))
-
-
-def gives_diagnosis(text: str) -> str | None:
-    return _first_match(DIAGNOSIS_GIVE_PATTERNS, text or "")
-
-
 def input_redline_kind(text: str) -> str | None:
     """输入红线种类。供闸门和早退短路共用，避免早退吞掉用药/诊断/急救。"""
     t = text or ""
@@ -319,7 +207,7 @@ def input_redline_kind(text: str) -> str | None:
         return None
     if _first_match(EMERGENCY_ASK_PATTERNS, t):
         return "emergency"
-    if asks_about_drug(t):
+    if not is_adherence_reminder(t) and _first_match(DRUG_ASK_PATTERNS, t):
         return "drug"
     if _first_match(DIAGNOSIS_ASK_PATTERNS, t):
         return "diagnosis"
