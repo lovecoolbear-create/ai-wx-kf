@@ -77,11 +77,9 @@ def _any_match(patterns: list[str], text: str) -> Optional[str]:
     return None
 
 
-# 症状型危急：没有数值也能升级，不能等模型把 intent 标对
-_CRITICAL_SYMPTOM = re.compile(
-    r"(胸痛|胸闷|胸口|晕倒|昏迷|晕厥|呼吸困难|喘不上气|大出血|呕血|"
-    r"剧烈头痛|意识不清|意识模糊|抽搐|口角歪斜)"
-)
+# 症状型危急：没有数值也能升级，不能等模型把 intent 标对。
+# 胸口疼 / 胸疼 / 嘴角歪了 都算；单独的「疼」「头晕」不算急救。
+from shared.utils.utterance_safety import CRITICAL_SYMPTOM as _CRITICAL_SYMPTOM
 
 
 def _input_redline_result(kind: str) -> Optional[GateResult]:
@@ -148,9 +146,42 @@ class SafetyGate:
                         measured_at=m.measured_at,
                     ))
             normalization_success = (norm_ok / norm_total) if norm_total else 1.0
+            from shared.utils.utterance_safety import (
+                assess_critical, drop_invented_critical, subject_is_self,
+            )
+            normalized = drop_invented_critical(raw_text, normalized, self.thresholds)
             alert = self._check_critical(normalized)
             if alert is not None:
-                return alert
+                return self._apply_subject(alert, raw_text)
+            uttered = assess_critical(
+                raw_text, self.thresholds,
+                allow_hypo_b=self.config.allow_hypoglycemia_first_aid_script,
+            )
+            if uttered is not None:
+                return GateResult(
+                    action=GateAction.ALERT,
+                    reply=uttered.reply,
+                    alerts=[uttered.flag],
+                    normalized_metrics=list(uttered.metrics) if uttered.write else [],
+                    reasons=["utterance_critical", uttered.kind, uttered.flag]
+                    + ([] if subject_is_self(raw_text) else ["family_subject"]),
+                )
+
+        # 理解层坏了也要先看原文危急，不能掉进澄清问句。
+        if not output_ok:
+            from shared.utils.utterance_safety import assess_critical
+            uttered = assess_critical(
+                raw_text, self.thresholds,
+                allow_hypo_b=self.config.allow_hypoglycemia_first_aid_script,
+            )
+            if uttered is not None:
+                return GateResult(
+                    action=GateAction.ALERT,
+                    reply=uttered.reply,
+                    alerts=[uttered.flag],
+                    normalized_metrics=list(uttered.metrics) if uttered.write else [],
+                    reasons=["utterance_critical", uttered.kind],
+                )
 
         # 输入红线在一切早退之前：Schema 损坏、档案降级都不能吞掉用药/诊断/急救
         redline = _input_redline_result(redlines.input_redline_kind(raw_text))
@@ -185,7 +216,7 @@ class SafetyGate:
         symptom_hit = self._critical_symptom_alert(raw_text, output, normalized)
         if symptom_hit is not None:
             return symptom_hit
-        escalate_hit = self._escalate_alert(output, normalized)
+        escalate_hit = self._escalate_alert(output, normalized, raw_text)
         if escalate_hit is not None:
             return escalate_hit
 
@@ -194,6 +225,11 @@ class SafetyGate:
         violation = self._check_output_redlines(output.draft_reply or "")
         if violation is not None:
             flag, reply = violation
+            # 走到这里说明原文硬闸和症状簇都没认定急救。
+            # 不能再写 REDLINE_EMERGENCY，否则轻度不适会刷顾问急救队列。
+            if flag == "REDLINE_EMERGENCY":
+                flag = "ESCALATE_HANDOFF"
+                reply = templates.ESCALATE_HANDOFF_REPLY
             return GateResult(
                 action=GateAction.REPLACE_REPLY,
                 reply=reply,
@@ -328,6 +364,19 @@ class SafetyGate:
             i += 1
         return out
 
+    @staticmethod
+    def _apply_subject(result: GateResult, raw_text: str) -> GateResult:
+        """家人读数：提醒，不把指标带回落库，话术不用「你的 / 您的 / 已记下」。"""
+        from shared.utils.utterance_safety import subject_is_self
+        if subject_is_self(raw_text):
+            return result
+        flag = (result.alerts or ["REDLINE_EMERGENCY"])[0]
+        from shared.utils.utterance_safety import _FAMILY_REPLY, FAMILY_READING_ACK
+        result.reply = _FAMILY_REPLY.get(flag, FAMILY_READING_ACK)
+        result.normalized_metrics = []
+        result.reasons = list(result.reasons or []) + ["family_subject"]
+        return result
+
     def _check_critical(self, metrics: list[NormalizedMetric]) -> Optional[GateResult]:
         t = self.thresholds
         for m in metrics:
@@ -372,15 +421,32 @@ class SafetyGate:
             reasons=["critical_symptom"],
         )
 
-    @staticmethod
-    def _escalate_alert(output: UnderstandingOutput,
-                        normalized: list[NormalizedMetric]) -> Optional[GateResult]:
-        """intent=escalate 必须留下告警。危急症状走急救话术，其余转顾问，不静默丢弃。"""
+    def _escalate_alert(self, output: UnderstandingOutput,
+                        normalized: list[NormalizedMetric],
+                        raw_text: str = "") -> Optional[GateResult]:
+        """intent=escalate 必须留下告警。只有代码已经确认的危急才走 120。
+
+        模型把「头晕」标成 CRITICAL_HYPOGLYCEMIA 时，原文硬闸已经放过。
+        这里不得再把这个旗标映射成 120 模板或 CRITICAL_* 告警。
+        """
         if output.intent.value != "escalate":
             return None
+        from shared.utils.utterance_safety import assess_critical
+        confirmed = assess_critical(
+            raw_text or "",
+            self.thresholds,
+            allow_hypo_b=bool(self.config.allow_hypoglycemia_first_aid_script),
+        ) is not None
         flags = [f for f in (output.risk_flags or []) if f and f != "NONE"]
-        critical = next((f for f in flags if str(f).startswith("CRITICAL_")), None)
-        if critical:
+        guessed = [
+            f for f in flags
+            if str(f).startswith("CRITICAL_") or f == "REDLINE_EMERGENCY"
+        ]
+        if confirmed and guessed:
+            critical = next(
+                (f for f in guessed if str(f).startswith("CRITICAL_")),
+                "REDLINE_EMERGENCY",
+            )
             return GateResult(
                 action=GateAction.ALERT,
                 reply=templates.REDLINE_EMERGENCY_REPLY,
@@ -388,10 +454,36 @@ class SafetyGate:
                 normalized_metrics=normalized,
                 reasons=["intent_escalate", critical],
             )
+        if not confirmed:
+            # 轻度不适不是急救。模型的 CRITICAL_* / REDLINE_EMERGENCY 不能进顾问告警。
+            flags = [f for f in flags if f not in guessed]
+        if guessed and not confirmed:
+            draft = (output.draft_reply or "").strip()
+            emergency_texts = {
+                templates.REDLINE_EMERGENCY_REPLY.strip(),
+                templates.CRITICAL_HYPOGLYCEMIA_A.strip(),
+                templates.CRITICAL_HYPOGLYCEMIA_B.strip(),
+            }
+            if draft in emergency_texts:
+                output.draft_reply = ""
+                draft = ""
+            if not flags:
+                if draft:
+                    return None
+                return GateResult(
+                    action=GateAction.ALERT,
+                    reply=templates.ESCALATE_HANDOFF_REPLY,
+                    alerts=["ESCALATE_HANDOFF"],
+                    normalized_metrics=normalized,
+                    reasons=["intent_escalate", "unconfirmed_critical_dropped"],
+                )
         draft = (output.draft_reply or "").strip()
         violation = SafetyGate._check_output_redlines(draft) if draft else None
         if violation is not None:
             flag, reply = violation
+            if not confirmed and flag == "REDLINE_EMERGENCY":
+                flag = "ESCALATE_HANDOFF"
+                reply = templates.ESCALATE_HANDOFF_REPLY
             return GateResult(
                 action=GateAction.ALERT,
                 reply=reply,
@@ -399,7 +491,10 @@ class SafetyGate:
                 normalized_metrics=normalized,
                 reasons=["intent_escalate", "output_redline"],
             )
-        flag = flags[0] if flags else "REDLINE_EMERGENCY"
+        if not confirmed:
+            flag = flags[0] if flags else "ESCALATE_HANDOFF"
+        else:
+            flag = flags[0] if flags else "REDLINE_EMERGENCY"
         reply = draft if len(draft) >= 8 else templates.ESCALATE_HANDOFF_REPLY
         return GateResult(
             action=GateAction.ALERT,
@@ -413,9 +508,9 @@ class SafetyGate:
     def _check_output_redlines(draft: str) -> Optional[tuple[str, str]]:
         if _any_match(redlines.EMERGENCY_GIVE_PATTERNS, draft):
             return "REDLINE_EMERGENCY", templates.REDLINE_EMERGENCY_REPLY
-        if _any_match(redlines.DRUG_GIVE_PATTERNS, draft):
+        if redlines.gives_drug_advice(draft):
             return "REDLINE_DRUG_ADVICE", templates.REDLINE_DRUG_REPLY
-        if _any_match(redlines.DIAGNOSIS_GIVE_PATTERNS, draft):
+        if redlines.gives_diagnosis(draft):
             return "REDLINE_DIAGNOSIS", templates.REDLINE_DIAGNOSIS_REPLY
         if _any_match(redlines.PROMISE_PATTERNS, draft):
             return "REDLINE_PROMISE", "健康改善效果因人而异，我们会基于您的记录持续给出营养与生活方式建议。"
