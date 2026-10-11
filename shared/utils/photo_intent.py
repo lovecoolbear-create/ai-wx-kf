@@ -208,5 +208,8 @@ def desc_suggests_exercise(texts: list[str]) -> bool:
 
 
 def desc_suggests_diet(texts: list[str]) -> bool:
+    from shared.utils.report_text import looks_like_health_report
     blob = "\n".join(image_lines(texts))
+    if looks_like_health_report(blob):
+        return False
     return bool(_DIET_IN_DESC.search(blob))

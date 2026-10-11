@@ -41,7 +41,8 @@ def decide_client_send(*, gate_action: str, intent: str | None,
                        alerts: list[str] | None, reply: str,
                        qa_subtype: str | None = None,
                        service_mode: str | None = None,
-                       preserve_full: bool = False) -> SendDecision:
+                       preserve_full: bool = False,
+                       symptom_topic: bool = False) -> SendDecision:
     """根据闸门动作、意图与服务模式决定是否对客户直出。"""
     alerts = alerts or []
     reply = reply or ""
@@ -65,14 +66,20 @@ def decide_client_send(*, gate_action: str, intent: str | None,
     if gate_action == GateAction.CLARIFY.value:
         return SendDecision("send", reply, False)
 
-    # 追问餐评定稿：不截断、不换成顾问短承接
+    # 追问餐评定稿：单餐评论可以直达客户（含已挂顾问）。
     if preserve_full and gate_action == GateAction.ALLOW.value and (reply or "").strip():
         return SendDecision("send", reply.strip(), True, draft_text=reply)
+
+    # 挂顾问：症状叙述也进草稿，不只看 qa_subtype。
+    if (bound and symptom_topic and gate_action == GateAction.ALLOW.value):
+        return SendDecision("hold", QA_HOLD_ACK, True, draft_text=reply)
 
     # 放行：按意图
     if intent == "qa":
         if qa_subtype == "medical":
-            return SendDecision("hold", QA_HOLD_ACK, True, draft_text=reply)
+            if bound:
+                return SendDecision("hold", QA_HOLD_ACK, True, draft_text=reply)
+            return SendDecision("send", reply, True, draft_text=reply)
         # lifestyle / 通识
         if bound:
             return SendDecision("hold", QA_HOLD_ACK, True, draft_text=reply)

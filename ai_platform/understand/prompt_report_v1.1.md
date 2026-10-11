@@ -11,13 +11,15 @@
 - **只提取报告中明确印出的信息，绝不推测**。看不清的项目不要写。
 - 慢病标签（tags）只能由报告结论直接支持（如空腹血糖 ≥7.0 或报告结论写明「糖尿病」才可标糖尿病）；拿不准就不要标。
 - 非体检报告（餐食、运动、风景等照片）：doc_kind=other，其余字段留空。
+- 体成分 / InBody / 体脂率 / 内脏脂肪：doc_kind=body_comp，把体重、BMI、体脂率、内脏脂肪等数字写入 metrics，不要当成餐食。
+- 体格检查（身高体重血压但不是化验单）：doc_kind=physical_exam。
 - 只输出 JSON，禁止 markdown 代码块、禁止解释文字。
 
 ## 输出 JSON 结构
 
 ```json
 {
-  "doc_kind": "lab_report 或 other",
+  "doc_kind": "lab_report、body_comp、physical_exam 或 other",
   "age": 整数或 null,
   "gender": "男 / 女 / null",
   "tags": ["糖尿病","高血压","高血脂","痛风","肥胖","冠心病","肾病"],

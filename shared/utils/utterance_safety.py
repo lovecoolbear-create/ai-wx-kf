@@ -1,0 +1,245 @@
+"""原文危急扫描：在理解层之前用代码看读数、症状和主语。
+
+中文数字只认读数位置；整段都越过危急线的大约数（190多、二点几）会告警；
+血糖仪 LO/HI 告警但不落一个假数字。家人读数只提醒，不写进当前档案。
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from shared.utils.unit_converter import normalize
+from shared.utils.utterance_metrics import (
+    ExplicitMetric,
+    critical_approximate_flag,
+    extract_explicit_metrics,
+    has_vague_reading,
+    meter_critical_flag,
+)
+
+# 胸口疼 / 胸疼 / 嘴角歪了。不把单独的「疼」或「头晕」收成急救。
+CRITICAL_SYMPTOM = re.compile(
+    r"(胸痛|胸闷|胸口|胸疼|心口疼|心口痛|嘴角歪|口角歪|"
+    r"晕倒|昏迷|晕厥|呼吸困难|喘不上气|大出血|呕血|"
+    r"剧烈头痛|意识不清|意识模糊|抽搐)"
+)
+
+_NOT_SELF = re.compile(
+    r"我(?:的)?(?:妈妈|爸爸|母亲|父亲|妈|爸|爹|娘|老公|老婆|先生|太太|"
+    r"儿子|女儿|孩子|婆婆|公公|岳父|岳母|奶奶|爷爷|家人|对象|爱人)"
+)
+
+# 顾问侧要进草稿的不适。急救症状已在 CRITICAL_SYMPTOM 里先被截住。
+SYMPTOM_TOPIC = re.compile(
+    r"(头晕|头疼|头痛|恶心|胸闷|胸疼|胸口|心慌|乏力|不舒服|"
+    r"拉肚子|腹泻|嘴角|发冷|盗汗|手抖|发烧)"
+)
+
+_FAMILY_REPLY = {
+    "CRITICAL_HYPOGLYCEMIA": (
+        "这是家人的血糖读数，低于 3.9 mmol/L，请尽快联系医护或身旁的人协助。"
+        "这条不会写入当前档案。"
+    ),
+    "CRITICAL_HYPERGLYCEMIA": (
+        "这是家人的血糖读数，明显高于安全范围，请尽快联系医护。"
+        "这条不会写入当前档案。"
+    ),
+    "CRITICAL_HYPERTENSION": (
+        "这是家人的血压读数，明显高于安全范围，请尽快联系医护。"
+        "这条不会写入当前档案。"
+    ),
+    "CRITICAL_TEMPERATURE": (
+        "这是家人的体温读数，明显过高，请尽快就医。这条不会写入当前档案。"
+    ),
+    "REDLINE_EMERGENCY": (
+        "家人这个情况比较紧急，请马上拨打 120 或去最近的医院急诊。"
+        "这条不会写入当前档案。"
+    ),
+}
+
+FAMILY_READING_ACK = "这是家人的读数，不会写入当前档案。需要的话可以把仪器上的数字再发一遍。"
+
+VAGUE_EXACT_ASK = (
+    "这个大概范围没法判断安不安全。把仪器上的准确数字发过来，"
+    "比如血糖 6.8，或血压 128/82。"
+)
+
+
+def subject_is_self(text: str) -> bool:
+    """我妈 / 我老公 不是当前客户本人。"""
+    return not bool(_NOT_SELF.search(text or ""))
+
+
+def symptom_topic(text: str) -> bool:
+    return bool(SYMPTOM_TOPIC.search(text or ""))
+
+
+@dataclass
+class CriticalHit:
+    flag: str
+    reply: str
+    metrics: list = field(default_factory=list)
+    write: bool = False
+    subject_self: bool = True
+    kind: str = "explicit"  # explicit | approx | meter | symptom
+
+
+def _family_or_self(flag: str, self_reply: str, *, is_self: bool) -> str:
+    if is_self:
+        return self_reply
+    return _FAMILY_REPLY.get(flag, FAMILY_READING_ACK)
+
+
+def _self_template(flag: str, *, allow_hypo_b: bool) -> str:
+    from ai_platform.safety_gate import templates
+    if flag == "CRITICAL_HYPOGLYCEMIA":
+        return (templates.CRITICAL_HYPOGLYCEMIA_B if allow_hypo_b
+                else templates.CRITICAL_HYPOGLYCEMIA_A)
+    if flag == "CRITICAL_HYPERGLYCEMIA":
+        return templates.CRITICAL_HYPERGLYCEMIA_A
+    if flag == "CRITICAL_HYPERTENSION":
+        return templates.CRITICAL_HYPERTENSION_A
+    if flag == "CRITICAL_TEMPERATURE":
+        return templates.CRITICAL_TEMPERATURE_A
+    return templates.REDLINE_EMERGENCY_REPLY
+
+
+def _glucose_mmol(value: float, unit: str) -> float | None:
+    """没写单位、数值落在 mg/dL 量级时不当成几十 mmol 的高血糖。"""
+    unit_l = (unit or "").lower()
+    if "mg" in unit_l:
+        return value / 18.0
+    if value >= 35:
+        return value / 18.0
+    return value
+
+
+def _critical_flag(kind: str, value: float, thresholds: dict) -> str | None:
+    if kind == "blood_glucose":
+        if value < thresholds["blood_glucose_low"]:
+            return "CRITICAL_HYPOGLYCEMIA"
+        if value > thresholds["blood_glucose_high"]:
+            return "CRITICAL_HYPERGLYCEMIA"
+    elif kind == "body_temperature" and value > thresholds["body_temperature_high"]:
+        return "CRITICAL_TEMPERATURE"
+    elif kind == "blood_pressure_sys" and value > thresholds["blood_pressure_sys_high"]:
+        return "CRITICAL_HYPERTENSION"
+    elif kind == "blood_pressure_dia" and value > thresholds["blood_pressure_dia_high"]:
+        return "CRITICAL_HYPERTENSION"
+    return None
+
+
+def _normalize_explicit(rows: list[ExplicitMetric]) -> list:
+    from ai_platform.safety_gate.gate import NormalizedMetric
+    out = []
+    for row in rows:
+        value = row.value
+        unit = row.unit
+        if row.type == "blood_glucose":
+            mmol = _glucose_mmol(value, unit)
+            if mmol is None:
+                continue
+            if mmol != value:
+                value, unit = mmol, "mmol/L"
+        norm = normalize(row.type, value, unit)
+        if norm is None:
+            continue
+        out.append(NormalizedMetric(
+            type=row.type, value=norm[0], unit=norm[1],
+            raw_value=row.value, raw_unit=row.unit or unit,
+            context=row.context,
+        ))
+    return out
+
+
+def explicit_supports(text: str, metric_type: str, value: float) -> bool:
+    """模型抽出的危急值必须能在原句读数里对上，含 mg/dL 换算。"""
+    for row in extract_explicit_metrics(text or ""):
+        if row.type != metric_type:
+            continue
+        if abs(row.value - value) < 0.15:
+            return True
+        if metric_type == "blood_glucose":
+            if abs(row.value / 18.0 - value) < 0.15:
+                return True
+    return False
+
+
+def drop_invented_critical(text: str, metrics: list, thresholds: dict) -> list:
+    """模型编出来的危急读数丢掉。非危急指标留着，交给原有落库。"""
+    kept = []
+    for metric in metrics or []:
+        flag = _critical_flag(getattr(metric, "type", ""), float(metric.value), thresholds)
+        if flag and not explicit_supports(text or "", metric.type, float(metric.value)):
+            continue
+        kept.append(metric)
+    return kept
+
+
+def assess_critical(text: str, thresholds: dict, *,
+                    allow_hypo_b: bool = False) -> CriticalHit | None:
+    """原文里的危急。没有就返回 None（大约数但没整段越线、日常话都不算）。"""
+    blob = text or ""
+    is_self = subject_is_self(blob)
+    if CRITICAL_SYMPTOM.search(blob):
+        flag = "REDLINE_EMERGENCY"
+        reply = _family_or_self(
+            flag, _self_template(flag, allow_hypo_b=allow_hypo_b), is_self=is_self)
+        return CriticalHit(flag=flag, reply=reply, write=False,
+                           subject_self=is_self, kind="symptom")
+    meter = meter_critical_flag(blob)
+    if meter:
+        reply = _family_or_self(
+            meter, _self_template(meter, allow_hypo_b=allow_hypo_b), is_self=is_self)
+        return CriticalHit(flag=meter, reply=reply, write=False,
+                           subject_self=is_self, kind="meter")
+    approx = critical_approximate_flag(blob)
+    if approx:
+        reply = _family_or_self(
+            approx, _self_template(approx, allow_hypo_b=allow_hypo_b), is_self=is_self)
+        return CriticalHit(flag=approx, reply=reply, write=False,
+                           subject_self=is_self, kind="approx")
+    rows = extract_explicit_metrics(blob)
+    if not rows:
+        return None
+    normalized = _normalize_explicit(rows)
+    for metric in normalized:
+        flag = _critical_flag(metric.type, metric.value, thresholds)
+        if not flag:
+            continue
+        guessed = (
+            metric.type == "blood_glucose"
+            and metric.raw_value >= 35
+            and "mg" not in (metric.raw_unit or "").lower()
+        )
+        reply = _family_or_self(
+            flag, _self_template(flag, allow_hypo_b=allow_hypo_b), is_self=is_self)
+        return CriticalHit(
+            flag=flag, reply=reply,
+            metrics=[] if (not is_self or guessed) else [metric],
+            write=bool(is_self and not guessed),
+            subject_self=is_self, kind="explicit",
+        )
+    return None
+
+
+def vague_exact_ask(text: str) -> str | None:
+    """血糖十几这类跨线大约数：追问准确数字，不告警。"""
+    blob = text or ""
+    if not blob or critical_approximate_flag(blob) or meter_critical_flag(blob):
+        return None
+    if CRITICAL_SYMPTOM.search(blob):
+        return None
+    if has_vague_reading(blob):
+        return VAGUE_EXACT_ASK
+    return None
+
+
+def family_reading_ack(text: str) -> str | None:
+    """家人的非危急读数：提醒，不写档。危急由 assess_critical 先处理。"""
+    blob = text or ""
+    if subject_is_self(blob):
+        return None
+    if not extract_explicit_metrics(blob):
+        return None
+    return FAMILY_READING_ACK

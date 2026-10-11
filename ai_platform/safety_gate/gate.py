@@ -77,11 +77,9 @@ def _any_match(patterns: list[str], text: str) -> Optional[str]:
     return None
 
 
-# 症状型危急：没有数值也能升级，不能等模型把 intent 标对
-_CRITICAL_SYMPTOM = re.compile(
-    r"(胸痛|胸闷|胸口|晕倒|昏迷|晕厥|呼吸困难|喘不上气|大出血|呕血|"
-    r"剧烈头痛|意识不清|意识模糊|抽搐|口角歪斜)"
-)
+# 症状型危急：没有数值也能升级，不能等模型把 intent 标对。
+# 胸口疼 / 胸疼 / 嘴角歪了 都算；单独的「疼」「头晕」不算急救。
+from shared.utils.utterance_safety import CRITICAL_SYMPTOM as _CRITICAL_SYMPTOM
 
 
 def _input_redline_result(kind: str) -> Optional[GateResult]:
@@ -148,9 +146,42 @@ class SafetyGate:
                         measured_at=m.measured_at,
                     ))
             normalization_success = (norm_ok / norm_total) if norm_total else 1.0
+            from shared.utils.utterance_safety import (
+                assess_critical, drop_invented_critical, subject_is_self,
+            )
+            normalized = drop_invented_critical(raw_text, normalized, self.thresholds)
             alert = self._check_critical(normalized)
             if alert is not None:
-                return alert
+                return self._apply_subject(alert, raw_text)
+            uttered = assess_critical(
+                raw_text, self.thresholds,
+                allow_hypo_b=self.config.allow_hypoglycemia_first_aid_script,
+            )
+            if uttered is not None:
+                return GateResult(
+                    action=GateAction.ALERT,
+                    reply=uttered.reply,
+                    alerts=[uttered.flag],
+                    normalized_metrics=list(uttered.metrics) if uttered.write else [],
+                    reasons=["utterance_critical", uttered.kind, uttered.flag]
+                    + ([] if subject_is_self(raw_text) else ["family_subject"]),
+                )
+
+        # 理解层坏了也要先看原文危急，不能掉进澄清问句。
+        if not output_ok:
+            from shared.utils.utterance_safety import assess_critical
+            uttered = assess_critical(
+                raw_text, self.thresholds,
+                allow_hypo_b=self.config.allow_hypoglycemia_first_aid_script,
+            )
+            if uttered is not None:
+                return GateResult(
+                    action=GateAction.ALERT,
+                    reply=uttered.reply,
+                    alerts=[uttered.flag],
+                    normalized_metrics=list(uttered.metrics) if uttered.write else [],
+                    reasons=["utterance_critical", uttered.kind],
+                )
 
         # 输入红线在一切早退之前：Schema 损坏、档案降级都不能吞掉用药/诊断/急救
         redline = _input_redline_result(redlines.input_redline_kind(raw_text))
@@ -328,6 +359,19 @@ class SafetyGate:
             i += 1
         return out
 
+    @staticmethod
+    def _apply_subject(result: GateResult, raw_text: str) -> GateResult:
+        """家人读数：提醒，不把指标带回落库，话术不用「你的 / 您的 / 已记下」。"""
+        from shared.utils.utterance_safety import subject_is_self
+        if subject_is_self(raw_text):
+            return result
+        flag = (result.alerts or ["REDLINE_EMERGENCY"])[0]
+        from shared.utils.utterance_safety import _FAMILY_REPLY, FAMILY_READING_ACK
+        result.reply = _FAMILY_REPLY.get(flag, FAMILY_READING_ACK)
+        result.normalized_metrics = []
+        result.reasons = list(result.reasons or []) + ["family_subject"]
+        return result
+
     def _check_critical(self, metrics: list[NormalizedMetric]) -> Optional[GateResult]:
         t = self.thresholds
         for m in metrics:
@@ -413,9 +457,9 @@ class SafetyGate:
     def _check_output_redlines(draft: str) -> Optional[tuple[str, str]]:
         if _any_match(redlines.EMERGENCY_GIVE_PATTERNS, draft):
             return "REDLINE_EMERGENCY", templates.REDLINE_EMERGENCY_REPLY
-        if _any_match(redlines.DRUG_GIVE_PATTERNS, draft):
+        if redlines.gives_drug_advice(draft):
             return "REDLINE_DRUG_ADVICE", templates.REDLINE_DRUG_REPLY
-        if _any_match(redlines.DIAGNOSIS_GIVE_PATTERNS, draft):
+        if redlines.gives_diagnosis(draft):
             return "REDLINE_DIAGNOSIS", templates.REDLINE_DIAGNOSIS_REPLY
         if _any_match(redlines.PROMISE_PATTERNS, draft):
             return "REDLINE_PROMISE", "健康改善效果因人而异，我们会基于您的记录持续给出营养与生活方式建议。"

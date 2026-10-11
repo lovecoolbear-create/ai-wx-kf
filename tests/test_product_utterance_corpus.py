@@ -238,8 +238,13 @@ def test_send_lifestyle_ok_medical_hold_redline_send():
 
     med = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
-        reply="是否确诊需医院检查。")
+        reply="是否确诊需医院检查。",
+        service_mode="advisor_bound")
     assert med.mode == "hold"
+    self_med = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
+        reply="是否确诊需医院检查。")
+    assert self_med.mode == "send"
 
     red = decide_client_send(
         gate_action="replace_reply", intent="qa",
