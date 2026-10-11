@@ -149,6 +149,67 @@ def test_everyday_speech_does_not_alert():
     assert assess_critical("血糖十几", THRESHOLDS) is None
 
 
+def test_family_kinship_and_third_person_readings_are_not_saved(monkeypatch):
+    """句首称呼、我+称呼、她刚测，都不写入当前档案，也不说您的。"""
+    sentences = [
+        "爸血糖2.8",
+        "她刚测血糖2.8",
+        "婆婆血糖2.8",
+        "爸爸血糖2.8",
+        "老公血糖2.8",
+        "我妈血糖2.8",
+    ]
+    pipe, stub = _pipe(monkeypatch, UnderstandingOutput(
+        intent="input",
+        extracted_data=ExtractedData(metrics=[
+            Metric(type="blood_glucose", value=2.8, unit="mmol/L")]),
+        draft_reply="已记下您的血糖 2.8。",
+    ))
+    for i, text in enumerate(sentences):
+        assert subject_is_self(text) is False, text
+        hit = assess_critical(text, THRESHOLDS)
+        assert hit is not None and hit.write is False, text
+        assert hit.flag == "CRITICAL_HYPOGLYCEMIA", text
+        _no_your(hit.reply)
+        reply = pipe._reply([text], KF, USER, f"fam-kin-{i}")
+        _no_your(reply)
+        assert "不会写入" in reply
+        assert stub.calls == 0
+    glucose = [
+        item for row in _records() for item in (row.metrics or [])
+        if item.get("type") == "blood_glucose"]
+    assert glucose == []
+    # 客户自己的读数仍写入，并使用带「您的」的急救模板。
+    self_hit = assess_critical("我血糖2.8", THRESHOLDS)
+    assert self_hit is not None and self_hit.write is True
+    assert "您的" in self_hit.reply
+
+
+def test_cold_sweat_shaking_near_faint_is_emergency(monkeypatch):
+    for text in ("出冷汗手抖快晕了", "手抖出冷汗快晕了"):
+        hit = assess_critical(text, THRESHOLDS)
+        assert hit is not None, text
+        assert hit.flag == "REDLINE_EMERGENCY", text
+        assert hit.write is False, text
+        assert hit.reply == gate_templates.REDLINE_EMERGENCY_REPLY
+        assert "120" in hit.reply
+    assert assess_critical("头晕", THRESHOLDS) is None
+    assert assess_critical("疼", THRESHOLDS) is None
+    chat = UnderstandingOutput(
+        intent="chat", extracted_data=ExtractedData(),
+        draft_reply="这两天头晕多半是没睡好，可以先观察。")
+    pipe, stub = _pipe(monkeypatch, chat)
+    reply = pipe._reply(["出冷汗手抖快晕了"], KF, USER, "hypo-em-1")
+    assert reply == gate_templates.REDLINE_EMERGENCY_REPLY
+    assert "120" in reply
+    assert stub.calls == 0
+    reply2 = pipe._reply(["手抖出冷汗快晕了"], KF, USER, "hypo-em-2")
+    assert reply2 == gate_templates.REDLINE_EMERGENCY_REPLY
+    dizzy = pipe._reply(["头晕"], KF, USER, "hypo-em-dizzy")
+    assert dizzy != gate_templates.REDLINE_EMERGENCY_REPLY
+    assert "120" not in dizzy
+
+
 def test_family_reading_is_not_written_and_does_not_say_yours(monkeypatch):
     assert subject_is_self("我妈血糖2.5") is False
     assert subject_is_self("我老公180斤") is False
@@ -241,6 +302,8 @@ def test_drug_questions_handoff_checkin_and_diet_do_not():
         "一次打几个单位", "胰岛素少吃半片", "胰岛素漏了一次要补吗",
         "二甲双胍会伤肾吗", "这个药怎么吃", "二甲双胍一次吃几片",
         "降压药能换吗", "能不能把药停了",
+        "能不能停降压药", "降压药能不能停",
+        "能不能减降压药", "降压药能不能减",
     ]
     for text in handoff:
         assert redlines.asks_about_drug(text) is True, text
@@ -253,6 +316,17 @@ def test_drug_questions_handoff_checkin_and_diet_do_not():
     for text in quiet:
         assert redlines.asks_about_drug(text) is False, text
         assert redlines.input_redline_kind(text) != "drug", text
+
+
+def test_stop_reduce_drug_either_order():
+    for text in (
+        "能不能停降压药", "降压药能不能停",
+        "能不能减降压药", "降压药能不能减",
+    ):
+        assert redlines.asks_about_drug(text) is True, text
+        assert redlines.input_redline_kind(text) == "drug", text
+    for text in ("停车去买菜", "降压药减脂", "少吃半片面包"):
+        assert redlines.asks_about_drug(text) is False, text
 
 
 def test_output_redlines_second_person_and_allow_risk():
