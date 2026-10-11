@@ -193,6 +193,9 @@ class ReplyGenerator:
                     gate_result=gate_result)
                 if composed:
                     return _dedup_encouragement(composed, history)
+            from shared.constants import redlines as _rl
+            reference = _rl.strip_unwarranted_supplement_disclaimer(
+                reference, user_text)
             return _dedup_encouragement(reference, history)
         # 兜底：其他意图/裁决组合原样透传闸门回复（与重构前一致）
         return gate_result.reply
@@ -230,7 +233,9 @@ class ReplyGenerator:
             kind, _tmpl = hit
             logger.warning("终审合成触输出红线 kind=%s，fallback 原路径", kind)
             return None
-        return text.strip()
+        from shared.constants import redlines as _rl
+        return _rl.strip_unwarranted_supplement_disclaimer(
+            text.strip(), user_text)
 
     @staticmethod
     def _rag_enrich(hits: list, base_reply: str) -> str:

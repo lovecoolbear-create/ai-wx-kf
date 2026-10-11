@@ -90,3 +90,73 @@ def test_advice_has_disclaimer():
 def test_food_still_no_disclaimer():
     # 食物语境：即使带建议口吻，也不贴
     assert not supplement_usage_recommended("建议多吃蔬菜水果补充维生素。", "")
+
+
+# ---- 2026-10-11（夜）：模型自贴免责声明，纯科普必须剥离 ----
+from shared.constants.redlines import (
+    strip_unwarranted_supplement_disclaimer,
+    SUPPLEMENT_DISCLAIMER,
+)
+
+
+def test_strip_fish_oil_education():
+    raw = "那鱼油对身体有什么作用？"
+    draft = (
+        "鱼油的主要作用来自其中的Omega-3脂肪酸（如EPA和DHA），在人体内有以下普遍生理功能：\n"
+        "· 支持心血管健康相关代谢过程；\n"
+        "· 参与调节体内正常的炎症反应平衡；\n"
+        "· 是神经系统和视网膜等组织的结构成分之一。\n\n"
+        "需要说明的是：这些是鱼油成分在人群中的常见生物学作用，"
+        "不构成对您个人是否缺乏、是否适合补充的判断。\n"
+        + SUPPLEMENT_DISCLAIMER
+    )
+    out = strip_unwarranted_supplement_disclaimer(draft, raw)
+    assert SUPPLEMENT_DISCLAIMER not in out
+    assert "需要说明的是" not in out
+    assert "不构成对您个人" not in out
+    assert "Omega-3" in out
+
+
+def test_strip_coq10_education():
+    raw = "辅酶Q10有什么作用"
+    draft = (
+        "辅酶Q10对身体的基本作用主要有两个方面：帮助细胞产生能量；"
+        "作为内源性抗氧化剂。\n"
+        "需要说明的是：这些是辅酶Q10在人体内的普遍生理功能，"
+        "不构成对您个人是否缺乏、是否需要补充的判断。\n"
+        + SUPPLEMENT_DISCLAIMER
+    )
+    out = strip_unwarranted_supplement_disclaimer(draft, raw)
+    assert SUPPLEMENT_DISCLAIMER not in out
+    assert "需要说明的是" not in out
+    assert "产生能量" in out
+
+
+def test_keep_disclaimer_on_dosage_advice():
+    raw = "建议每天吃一粒鱼油"
+    draft = "建议每天吃一粒鱼油，随餐服用。" + SUPPLEMENT_DISCLAIMER
+    out = strip_unwarranted_supplement_disclaimer(draft, raw)
+    assert SUPPLEMENT_DISCLAIMER in out
+
+
+def test_gate_strips_education_keeps_advice():
+    """闸门放行路径：纯科普剥离；真建议保留（或补上）免责声明。"""
+    from tests.test_safety_gate import make_gate, make_output, CLIENT_FULL
+    from ai_platform.safety_gate.gate import GateAction
+    gate = make_gate()
+    edu = make_output(
+        intent="qa", qa_subtype="lifestyle",
+        draft=("鱼油含Omega-3，参与心血管相关代谢。\n"
+               "需要说明的是：这些是普遍生理功能，不构成对您个人是否适合补充的判断。\n"
+               + SUPPLEMENT_DISCLAIMER))
+    r = gate.run("那鱼油对身体有什么作用？", edu, CLIENT_FULL)
+    assert r.action == GateAction.ALLOW
+    assert SUPPLEMENT_DISCLAIMER not in r.reply
+    assert "需要说明的是" not in r.reply
+
+    adv = make_output(
+        intent="qa", qa_subtype="lifestyle",
+        draft="建议每天吃一粒鱼油，随餐服用。")
+    r2 = gate.run("鱼油怎么吃", adv, CLIENT_FULL)
+    assert r2.action == GateAction.ALLOW
+    assert SUPPLEMENT_DISCLAIMER in r2.reply
