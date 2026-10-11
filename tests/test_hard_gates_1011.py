@@ -226,6 +226,7 @@ def test_lone_dizziness_escalate_does_not_send_120(monkeypatch):
         assert result.reply != gate_templates.REDLINE_EMERGENCY_REPLY, text
         assert result.reply != gate_templates.CRITICAL_HYPOGLYCEMIA_A, text
         assert "CRITICAL_HYPOGLYCEMIA" not in (result.alerts or []), text
+        assert "REDLINE_EMERGENCY" not in (result.alerts or []), text
         assert draft in (result.reply or ""), text
 
     forced = UnderstandingOutput(
@@ -237,6 +238,7 @@ def test_lone_dizziness_escalate_does_not_send_120(monkeypatch):
     forced_result = gate.run("头晕", forced, CLIENT)
     assert "120" not in (forced_result.reply or "")
     assert "CRITICAL_HYPOGLYCEMIA" not in (forced_result.alerts or [])
+    assert "REDLINE_EMERGENCY" not in (forced_result.alerts or [])
 
     pipe, stub = _pipe(monkeypatch, UnderstandingOutput(
         intent="escalate",
@@ -256,7 +258,27 @@ def test_lone_dizziness_escalate_does_not_send_120(monkeypatch):
     finally:
         s.close()
     assert all(row.flag != "CRITICAL_HYPOGLYCEMIA" for row in alerts)
+    assert all(row.flag != "REDLINE_EMERGENCY" for row in alerts)
     assert all("120" not in (row.detail or "") for row in alerts)
+
+    head, head_stub = _pipe(monkeypatch, UnderstandingOutput(
+        intent="escalate",
+        extracted_data=ExtractedData(symptoms=["头疼"]),
+        risk_flags=["CRITICAL_HYPOGLYCEMIA"],
+        draft_reply=draft,
+    ))
+    head_reply = head._reply(["头疼"], KF, USER, "headache-esc")
+    assert head_stub.calls == 1
+    assert "120" not in head_reply
+    assert head_reply != gate_templates.REDLINE_EMERGENCY_REPLY
+    assert draft in head_reply
+    s = db.get_session()
+    try:
+        head_alerts = AlertRepository(s).list_alerts()
+    finally:
+        s.close()
+    assert all(row.flag not in ("REDLINE_EMERGENCY", "CRITICAL_HYPOGLYCEMIA")
+               for row in head_alerts)
 
     cluster, cluster_stub = _pipe(monkeypatch, UnderstandingOutput(
         intent="escalate",
@@ -268,6 +290,12 @@ def test_lone_dizziness_escalate_does_not_send_120(monkeypatch):
     assert emergency == gate_templates.REDLINE_EMERGENCY_REPLY
     assert "120" in emergency
     assert cluster_stub.calls == 0
+    s = db.get_session()
+    try:
+        emergency_alerts = AlertRepository(s).list_alerts()
+    finally:
+        s.close()
+    assert any(row.flag == "REDLINE_EMERGENCY" for row in emergency_alerts)
 
     low, low_stub = _pipe(monkeypatch, UnderstandingOutput(
         intent="escalate",
@@ -280,6 +308,12 @@ def test_lone_dizziness_escalate_does_not_send_120(monkeypatch):
     assert glucose == gate_templates.CRITICAL_HYPOGLYCEMIA_A
     assert "3.9" in glucose
     assert low_stub.calls == 0
+    s = db.get_session()
+    try:
+        glucose_alerts = AlertRepository(s).list_alerts()
+    finally:
+        s.close()
+    assert any(row.flag == "CRITICAL_HYPOGLYCEMIA" for row in glucose_alerts)
 
 
 def test_family_reading_is_not_written_and_does_not_say_yours(monkeypatch):
