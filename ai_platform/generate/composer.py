@@ -53,7 +53,7 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 【材料说明与优先级】
 - user_text：客户本次原话，优先级最高。一切回答先对准它。
 - history：最近对话（role=customer 客户 / assistant 助手），用来做指代消解和保持前后一致。
-- profile_card：客户档案摘要（标签、用药、目标、近期饮食摘要）。
+- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药/目标，每项标 有或暂无）和 summary_line。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。
 - reference_draft：理解层给的初版回复，仅供参考——如果它跟 user_text 或 history 矛盾（比如答非所问、重评了客户没问的那一餐），以 user_text 和 history 为准，不要照抄；如果它里面混入了上面【安全硬约束】禁止的内容，直接丢弃该部分。
 - gate_verdict：安全裁决摘要。
 
@@ -98,25 +98,40 @@ def _history_turns(history, limit: int = _HISTORY_TURNS,
     return turns
 
 
-def build_profile_card(client=None, health: dict | None = None) -> dict:
-    """精简档案卡片：只给摘要，不塞原始记录全文。"""
-    card: dict = {}
-    tags = list(getattr(client, "tags", None) or []) if client is not None else []
-    meds = list(getattr(client, "meds", None) or []) if client is not None else []
-    if tags:
-        card["tags"] = [str(t)[:20] for t in tags[:8]]
-    if meds:
-        card["meds"] = [str(x)[:20] for x in meds[:8]]
+def build_profile_card(client=None, health: dict | None = None,
+                       *, service_mode: str | None = None,
+                       consented: bool | None = None) -> dict:
+    """精简档案卡片：画像事实必带，近期记录只作摘要。
+
+    2026-10-11：此前只塞 tags/meds/recent_diet，终审看不到年龄性别，
+    会把「有档案」说成「只保留了近期几餐」。改由 portrait 块强制注入。
+    """
+    from shared.utils.portrait import build_portrait_facts
     health = health or {}
-    plan = health.get("plan") or {}
-    if plan.get("title"):
-        card["goal"] = str(plan["title"])[:60]
+    portrait = build_portrait_facts(
+        client, health, service_mode=service_mode, consented=consented)
+    card: dict = {
+        "portrait": portrait,
+        "summary_line": portrait.get("summary_line"),
+    }
+    # 兼容旧字段
+    if portrait.get("age") is not None:
+        card["age"] = portrait["age"]
+    if portrait.get("gender"):
+        card["gender"] = portrait["gender"]
+    if portrait.get("tags"):
+        card["tags"] = [str(t)[:20] for t in portrait["tags"][:8]]
+    if portrait.get("meds"):
+        card["meds"] = [str(x)[:20] for x in portrait["meds"][:8]]
+    if portrait.get("goal"):
+        card["goal"] = portrait["goal"]
     recent_diet = health.get("recent_diet") or []
     if recent_diet:
         card["recent_diet"] = [str(x)[:80] for x in recent_diet[:3]]
     adh = health.get("today_adherence")
     if adh:
         card["today_adherence"] = str(adh)
+    card["recent_records"] = portrait.get("recent_records")
     return card
 
 

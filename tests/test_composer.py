@@ -217,8 +217,12 @@ def test_build_profile_card_compact():
     assert card["tags"] == ["血糖", "血压"]
     assert card["goal"] == "稳餐后血糖 90 天计划"
     assert card["recent_diet"] == ["午餐：白米饭、清汤"]
-    # 空输入不炸
-    assert build_profile_card(None, None) == {}
+    assert card["portrait"]["fields"]["tags"]["status"] == "有"
+    assert "慢病 血糖" in card["summary_line"]
+    # 空输入不炸：仍返回带 暂无 标记的 portrait，避免终审误以为「没档案块」
+    empty = build_profile_card(None, None)
+    assert empty["portrait"]["fields"]["age"]["status"] == "暂无"
+    assert "age" not in empty or empty.get("age") is None
 
 
 # ---------- prompt 硬约束章节回归 ----------
