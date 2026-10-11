@@ -296,6 +296,9 @@ class SafetyGate:
                     if redlines.SUPPLEMENT_DISCLAIMER not in reply:
                         reply = (reply.rstrip("。~!！") + "。"
                                  + redlines.SUPPLEMENT_DISCLAIMER)
+                else:
+                    reply = redlines.strip_unwarranted_supplement_disclaimer(
+                        reply, raw_text)
                 return GateResult(
                     action=GateAction.ALLOW,
                     reply=reply,
@@ -323,6 +326,9 @@ class SafetyGate:
                 output.draft_reply, raw_text):
             if redlines.SUPPLEMENT_DISCLAIMER not in reply:
                 reply = reply.rstrip("。~!！") + "。" + redlines.SUPPLEMENT_DISCLAIMER
+        else:
+            reply = redlines.strip_unwarranted_supplement_disclaimer(
+                reply, raw_text)
         return GateResult(
             action=GateAction.ALLOW,
             reply=reply,

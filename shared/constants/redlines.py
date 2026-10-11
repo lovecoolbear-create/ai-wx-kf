@@ -211,6 +211,41 @@ def supplement_usage_recommended(draft: str, raw_text: str = "") -> bool:
     mentioned = _is_product_mention(t) or _is_product_mention(raw_text or "")
     return bool(mentioned and _USAGE_RECOMMEND_RE.search(t))
 
+
+# 模型常在纯科普末尾自己贴上的免责/开脱句（闸门不追加时也要清掉）
+_SUPPLEMENT_HEDGE_RE = re.compile(
+    r"(?:需要说明的是|需要注意的是|需要指出的是)[：:][^。\n]{0,80}"
+    r"不构成对您个人是否[^。\n]{0,40}判断[。.]?"
+    r"|(?:这只是|以上仅为|仅为)[^。\n]{0,30}(?:科普|一般信息|普遍规律)[^。\n]{0,40}"
+    r"(?:不构成|不能替代)[^。\n]{0,40}(?:建议|判断|医疗)[。.]?"
+)
+
+
+def strip_unwarranted_supplement_disclaimer(reply: str, raw_text: str = "") -> str:
+    """纯科普时去掉模型自贴的长期服用免责声明和开脱前言。
+
+    真正给出服用/推荐/剂量建议时不动；那条短免责声明仍由闸门按需追加。
+    """
+    text = (reply or "").strip()
+    if not text:
+        return reply or ""
+    if supplement_usage_recommended(text, raw_text):
+        return reply
+    cleaned = text
+    if SUPPLEMENT_DISCLAIMER in cleaned:
+        cleaned = cleaned.replace(SUPPLEMENT_DISCLAIMER, "")
+    # 也清掉末尾孤立的「请与您的医生确认」变体（模型偶发改写）
+    cleaned = re.sub(
+        r"(?:如需长期服用[，,]?)?请与您的医生确认[。.]?\s*$",
+        "",
+        cleaned,
+    )
+    cleaned = _SUPPLEMENT_HEDGE_RE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = cleaned.strip(" \t\n；;，,")
+    return cleaned if cleaned else (reply or "")
+
 # ---- 荐品拦截（主路径：不问品牌、不推单品）----
 PRODUCT_RECOMMEND_ASK_PATTERNS = [
     "推荐.*(鱼油|保健品|营养品|补剂|维生素|蛋白粉|益生菌|辅酶)",
