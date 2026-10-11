@@ -110,6 +110,14 @@ def _no_your(text: str) -> None:
 
 # ---------- 危急：原文先于模型 ----------
 
+def test_comparison_delta_is_not_a_reading():
+    text = "（生成任务·周小结措辞）数据：本周记录外卖 3 次；血糖均值环比 +0.8 mmol/L"
+    assert extract_explicit_metrics(text) == []
+    assert assess_critical(text, THRESHOLDS) is None
+    stated = "本周记录到 3 次外卖，同期血糖均值较上周偏高 0.8，仅作事实陈述。"
+    assert assess_critical(stated, THRESHOLDS) is None
+
+
 def test_chinese_and_vague_critical_ranges():
     assert critical_approximate_flag("血压190多") == "CRITICAL_HYPERTENSION"
     assert critical_approximate_flag("血糖20多") == "CRITICAL_HYPERGLYCEMIA"

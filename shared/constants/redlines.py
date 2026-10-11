@@ -211,6 +211,10 @@ _DRUG_NEEDS_CUE = re.compile(
     r"跟[^。\n，,]{0,8}一起怎么吃)"
 )
 _OVERDOSE = re.compile(r"(?:多打了|多吃了一片|多吃了\s*\d*\s*片)")
+# 没写药名也认得出的剂量问法（一次打几个单位）。「少吃半片面包」不含单位，不在这里。
+_DRUG_DOSE_BARE = re.compile(
+    r"(?:打几个单位|打多少单位|几个单位|一次打.{0,6}单位)"
+)
 
 _CHECKIN_DONE = re.compile(r"(吃了|打了|吃过|已吃|打完)")
 _CHECKIN_STRIP = (
@@ -255,6 +259,8 @@ def asks_about_drug(text: str) -> bool:
     if _OVERDOSE.search(blob):
         return True
     masked = _mask_drug_whitelist(blob)
+    if _DRUG_DOSE_BARE.search(masked):
+        return True
     if _DRUG_CUE.search(masked) and _DRUG_CATEGORY.search(masked):
         return True
     # 「打胰岛素的人晚饭怎么吃」「我在吃二甲双胍，晚饭怎么吃」问的是饭。

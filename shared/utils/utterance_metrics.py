@@ -173,6 +173,17 @@ def _number_is_duration(text: str, match: re.Match, group: int = 1) -> bool:
     return bool(_TIME_UNIT_TAIL.match(text[end:end + 6]))
 
 
+_GLUCOSE_DELTA = re.compile(
+    r"(?:均值|环比|较|相比|差值|变化|波动|\+|＋|−|－|-)"
+)
+
+
+def _glucose_number_is_delta(text: str, match: re.Match) -> bool:
+    """「血糖均值环比 +0.8」是变化量，不是一次血糖读数。"""
+    gap = (text or "")[match.start():match.start(1)]
+    return bool(_GLUCOSE_DELTA.search(gap))
+
+
 def _number_is_quantity(text: str, match: re.Match, group: int = 1) -> bool:
     """「1杯水」是份量，不是血糖读数。「18口干」「3个点多」仍是读数。"""
     end = match.end(group)
@@ -420,6 +431,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
     for pattern in glucose_pats:
         for match in re.finditer(pattern, text, re.IGNORECASE):
             if _number_is_duration(text, match, 1) or _number_is_quantity(text, match, 1):
+                continue
+            if _glucose_number_is_delta(text, match):
                 continue
             if not _chinese_reading_context(text, match.start(1), match.group(1)):
                 continue

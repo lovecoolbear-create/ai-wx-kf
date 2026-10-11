@@ -131,10 +131,14 @@ class ReplyGenerator:
                 and action == GateAction.ALLOW):
             return gate_result.reply
 
-        # 闲聊：问候固定短回；其他闲聊灰度期可走终审合成（否则沿用跑题挡回）
+        # 闲聊：问候固定短回；症状叙述保留模型原文（自用直出，挂顾问的由发送策略进草稿）。
+        # 其他闲聊灰度期可走终审合成（否则沿用跑题挡回）。
         if intent == "chat" and action == GateAction.ALLOW:
             if any(re.search(p, user_text or "", re.I) for p in _GREETING_PATTERNS):
                 return sm.CHAT_GREETING_REPLY
+            from shared.utils.utterance_safety import symptom_topic
+            if symptom_topic(user_text or ""):
+                return gate_result.reply or ""
             if composer_enabled():
                 composed = self._try_compose(
                     user_text=user_text, history=history, client=client,
