@@ -38,11 +38,20 @@ def test_input_still_sends_when_advisor_bound():
 def test_medical_qa_holds():
     d = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
-        reply="是否确诊需要医院检查，由医生判断。")
+        reply="是否确诊需要医院检查，由医生判断。",
+        service_mode="advisor_bound")
     assert d.mode == "hold"
     assert d.save_draft is True
     assert d.client_reply == QA_HOLD_ACK
     assert "确诊" in d.draft_text
+
+
+def test_medical_qa_sends_for_self_use():
+    d = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
+        reply="是否确诊需要医院检查，由医生判断。")
+    assert d.mode == "send"
+    assert "医院检查" in d.client_reply
 
 
 def test_qa_without_subtype_sends_as_general():

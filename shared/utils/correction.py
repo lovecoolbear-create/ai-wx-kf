@@ -47,6 +47,16 @@ class CorrectionSpec:
     value_dia: Optional[float] = None
 
 
+_BULK = re.compile(r"(全部|所有|全都|都删|清空)")
+_BULK_VERB = re.compile(r"(删|清掉|清除|不要了)")
+
+
+def is_bulk_delete(text: str) -> bool:
+    """一次把记录都删掉。确认也不执行。"""
+    blob = text or ""
+    return bool(_BULK.search(blob) and _BULK_VERB.search(blob))
+
+
 def detect_correction(text: str) -> Optional[CorrectionSpec]:
     t = (text or "").strip()
     if not t:

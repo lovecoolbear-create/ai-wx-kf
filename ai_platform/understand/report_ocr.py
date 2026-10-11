@@ -35,7 +35,7 @@ class ReportMetric(BaseModel):
 
 class ReportExtraction(BaseModel):
     """体检报告结构化提取结果（草稿，未确认）"""
-    doc_kind: str = "other"           # lab_report / other
+    doc_kind: str = "other"           # lab_report / body_comp / physical_exam / other
     age: Optional[int] = None
     gender: Optional[str] = None
     tags: list[str] = Field(default_factory=list)
@@ -105,12 +105,16 @@ class ReportExtractor:
         except (json.JSONDecodeError, ValueError) as e:
             logger.warning("体检报告提取解析失败: %s raw=%s", e, raw[:200])
             return None
-        # 容错：VL 偶尔输出口语化 kind
-        if "report" not in result.doc_kind and "检验" not in result.doc_kind \
-                and "体检" not in result.doc_kind:
-            result.doc_kind = "other"
-        else:
+        # 容错：VL 偶尔输出口语化 kind。体成分 / 体检不要被收成 other 后再掉进餐图。
+        kind = (result.doc_kind or "").lower()
+        if any(token in kind for token in ("body", "体成分", "体测", "inbody")):
+            result.doc_kind = "body_comp"
+        elif any(token in kind for token in ("report", "检验", "化验", "lab")):
             result.doc_kind = "lab_report"
+        elif any(token in kind for token in ("physical", "体格", "体检")):
+            result.doc_kind = "physical_exam"
+        else:
+            result.doc_kind = "other"
         # 容错：非法分组归类 other；指标数硬上限 30
         valid_cats = {"general", "blood_rt", "urine", "biochem", "immune", "other"}
         for m in result.metrics:

@@ -48,6 +48,12 @@ from shared.utils.meal_critique import (
     photo_auto_enabled, profile_focus_lines, rule_fallback_critique,
     wants_photo_analysis, wants_photo_auto,
 )
+from shared.utils.claims import resolve_false_claims
+from shared.utils.report_text import compare_report_numbers, looks_like_health_report
+from shared.utils.utterance_safety import (
+    assess_critical, family_reading_ack, subject_is_self, symptom_topic,
+    vague_exact_ask,
+)
 from shared.utils.photo_intent import (
     critique_image_text, desc_suggests_diet, desc_suggests_exercise,
     description_looks_like_meal, diet_hint_from_texts,
@@ -322,6 +328,21 @@ class KfPipeline:
             except Exception as e:
                 logger.warning("体检报告提取异常: %s", e)
                 extraction = None
+            if extraction is not None and extraction.doc_kind in (
+                    "lab_report", "body_comp", "physical_exam"):
+                if extraction.doc_kind != "lab_report":
+                    bits = [extraction.summary or "体成分/体检数字"]
+                    for metric in extraction.metrics or []:
+                        label = metric.name or metric.type
+                        bits.append(f"{label} {metric.value}{metric.unit}")
+                    content = "[报告] " + " ".join(bit for bit in bits if bit)
+                    self._log_incoming(
+                        open_kfid, external_userid, content, "image")
+                    await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
+                        type="image", content=content,
+                        timestamp=time.time(), msg_id=msgid))
+                    self._track_buffered(open_kfid)
+                    return
             if extraction is not None and extraction.doc_kind == "lab_report":
                 session = get_session()
                 try:
@@ -365,9 +386,11 @@ class KfPipeline:
                 logger.warning("图片识别失败: %s", e)
             if desc:
                 logger.info("图片描述 len=%d: %s", len(desc), desc[:120])
-                self._log_incoming(open_kfid, external_userid, f"[图片] {desc}", "image")
+                prefix = "[报告]" if looks_like_health_report(desc) else "[图片]"
+                content = f"{prefix} {desc}"
+                self._log_incoming(open_kfid, external_userid, content, "image")
                 await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
-                    type="image", content=f"[图片] {desc}",
+                    type="image", content=content,
                     timestamp=time.time(), msg_id=msgid))
             else:
                 self._send(open_kfid, external_userid,
@@ -599,6 +622,136 @@ class KfPipeline:
         finally:
             session.close()
 
+    # ---------- 原文硬闸：危急 / 家人读数 / 报告对比 / 虚假声称 ----------
+
+    def _recent_record_kinds(self, records, client_id: int) -> set[str]:
+        from datetime import datetime, timedelta, timezone
+        from shared.utils.health_context import is_revoked_record
+        since = datetime.now(timezone.utc) - timedelta(days=1)
+        kinds: set[str] = set()
+        for rec in records.list_since(client_id, since):
+            if is_revoked_record(rec):
+                continue
+            if rec.diet:
+                kinds.add("diet")
+            if rec.metrics:
+                kinds.add("metric")
+            if getattr(rec, "exercise", None):
+                kinds.add("exercise")
+        return kinds
+
+    def _apply_code_hard_gate(
+        self, session, profile, open_kfid: str, external_userid: str,
+        text: str, msgid: str = "",
+    ) -> str | None:
+        """危急、大约数追问、家人读数。命中则本条不再进模型。返回要发给客户的话。"""
+        blob = (text or "").strip()
+        if not blob:
+            return None
+        allow_b = bool(getattr(
+            self.gate.config, "allow_hypoglycemia_first_aid_script", False))
+        hit = assess_critical(blob, self.gate.thresholds, allow_hypo_b=allow_b)
+        reply = None
+        alerts: list[str] = []
+        reasons = ["code_hard_gate"]
+        if hit is not None:
+            reply = hit.reply
+            alerts = [hit.flag]
+            reasons.append(hit.kind)
+            if hit.write and hit.metrics:
+                from shared.schemas.understanding import ExtractedData, Metric
+                metrics = []
+                for item in hit.metrics:
+                    ctx = item.context if item.context in (
+                        "fasting", "postprandial", "random") else None
+                    metrics.append(Metric(
+                        type=item.type, value=float(item.raw_value),
+                        unit=item.raw_unit or item.unit, context=ctx))
+                RecordRepository(session).save_input(
+                    client_id=profile.id, raw_text=blob,
+                    extracted=ExtractedData(metrics=metrics),
+                    normalized_metrics=list(hit.metrics),
+                    confidence=1.0, msgid=msgid or "")
+                reasons.append("critical_saved")
+        elif vague_exact_ask(blob):
+            reply = vague_exact_ask(blob)
+            reasons.append("vague_reading")
+        elif family_reading_ack(blob):
+            reply = family_reading_ack(blob)
+            reasons.append("family_reading")
+        if not reply:
+            return None
+        msglog = MessageLogRepository(session)
+        msglog.log(open_kfid, external_userid, "in", blob)
+        msglog.log(open_kfid, external_userid, "out", reply,
+                   gate_action="code_hard_gate")
+        if alerts:
+            AlertRepository(session).raise_alerts(
+                open_kfid, external_userid, alerts, reasons, blob)
+        logger.info("原文硬闸 -> %s reasons=%s", external_userid[:8], reasons)
+        return reply
+
+    def _rewrite_false_claim_once(self, reply: str, user_text: str) -> str | None:
+        """COMPOSER 开着时请终审改一次。关着或失败就交给剥离。"""
+        from ai_platform.generate.composer import (
+            build_composer_payload, compose, composer_enabled,
+        )
+        if not composer_enabled():
+            return None
+        payload = build_composer_payload(
+            user_text, [], {}, reply or "",
+            {"action": "allow",
+             "instruction": "删掉已记下、已改、已删这类完成句，其余的话留下。"
+                            "不要问哪一餐或哪个数。"},
+        )
+        return compose(payload)
+
+    def _report_compare_reply(
+        self, session, profile, open_kfid: str, external_userid: str, text: str,
+    ) -> str:
+        from persistence.repositories import AdviceDraftRepository
+        from shared.constants.service_mode import (
+            MODE_ADVISOR_BOUND, normalize_service_mode,
+        )
+        body = compare_report_numbers(text)
+        bound = normalize_service_mode(
+            getattr(profile, "service_mode", None)) == MODE_ADVISOR_BOUND
+        if bound:
+            AdviceDraftRepository(session).save(
+                client_id=profile.id, external_userid=external_userid,
+                open_kfid=open_kfid, kind="report_compare",
+                user_text=text, draft_text=body)
+            reply = sm.REPORT_COMPARE_HOLD
+        else:
+            reply = body
+        MessageLogRepository(session).log(
+            open_kfid, external_userid, "out", reply, gate_action="report_compare")
+        logger.info("报告对比 -> %s bound=%s", external_userid[:8], bound)
+        return reply
+
+    def _hold_advisor_model_failure(
+        self, session, profile, open_kfid: str, external_userid: str, text: str,
+    ) -> str | None:
+        """挂顾问且是症状/医疗话题时，模型失败也存草稿，不回「请稍后再发」。"""
+        from persistence.repositories import AdviceDraftRepository
+        from shared.constants.service_mode import (
+            MODE_ADVISOR_BOUND, normalize_service_mode,
+        )
+        from shared.utils.send_policy import QA_HOLD_ACK
+        bound = normalize_service_mode(
+            getattr(profile, "service_mode", None)) == MODE_ADVISOR_BOUND
+        if not bound or not symptom_topic(text or ""):
+            return None
+        AdviceDraftRepository(session).save(
+            client_id=profile.id, external_userid=external_userid,
+            open_kfid=open_kfid, kind="symptom",
+            user_text=text or "",
+            draft_text="（模型暂不可用，请顾问直接看客户原话）\n" + (text or ""))
+        MessageLogRepository(session).log(
+            open_kfid, external_userid, "out", QA_HOLD_ACK,
+            gate_action="advisor_hold")
+        return QA_HOLD_ACK
+
     # ---------- 前置分发：S16 身份披露 + S8 授权门（纯代码，不过 LLM） ----------
 
     def _pre_dispatch(self, open_kfid: str, external_userid: str, text: str) -> bool:
@@ -615,8 +768,24 @@ class KfPipeline:
             clients = ClientRepository(session)
             msglog = MessageLogRepository(session)
             profile = clients.get_or_create(external_userid, open_kfid)
-            # 已授权的用药/诊断/急救先交给闸门，身份话术和后面临时短路都不能吞掉
+            # 已授权：危急先于身份、批量删除、纠错等一切短路。
             if profile.consented_at is not None:
+                gated = self._apply_code_hard_gate(
+                    session, profile, open_kfid, external_userid, text)
+                if gated:
+                    self._send(open_kfid, external_userid, gated)
+                    return True
+                from shared.utils.correction import is_bulk_delete
+                if is_bulk_delete(text):
+                    msglog = MessageLogRepository(session)
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               sm.BULK_DELETE_REPLY, gate_action="bulk_delete")
+                    AlertRepository(session).raise_alerts(
+                        open_kfid, external_userid, ["BULK_DELETE_BLOCKED"],
+                        ["bulk_delete_blocked"], text)
+                    self._send(open_kfid, external_userid, sm.BULK_DELETE_REPLY)
+                    return True
                 from shared.constants.redlines import input_redline_kind
                 if input_redline_kind(text):
                     return False
@@ -761,8 +930,18 @@ class KfPipeline:
                         self._send(open_kfid, external_userid, reply)
                         return True
                     if cspec.action == "delete":
-                        RecordRepository(session).soft_delete_record(c_rec)
-                        reply = sm.CORRECT_DELETED
+                        from ai_platform.generate.composer import composer_enabled
+                        from shared.utils.correction import is_bulk_delete
+                        records_now = RecordRepository(session)
+                        if is_bulk_delete(text):
+                            reply = sm.BULK_DELETE_REPLY
+                        elif (composer_enabled() and not cspec.metric_hint
+                              and len(self._recent_record_kinds(
+                                  records_now, profile.id)) > 1):
+                            reply = sm.UNTYPED_DELETE_REPLY
+                        else:
+                            records_now.soft_delete_record(c_rec)
+                            reply = sm.CORRECT_DELETED
                     else:  # modify
                         target, dia_target = _pick_metric_targets(
                             c_rec.metrics, cspec.metric_hint)
@@ -885,6 +1064,20 @@ class KfPipeline:
             except Exception:
                 logger.exception("合批处理失败 -> %s", batch.external_userid[:8])
                 reply = sm.LLM_TEMP_UNAVAILABLE
+                try:
+                    session = get_session()
+                    try:
+                        profile = ClientRepository(session).get_or_create(
+                            batch.external_userid, batch.open_kfid)
+                        held = self._hold_advisor_model_failure(
+                            session, profile, batch.open_kfid,
+                            batch.external_userid, "\n".join(texts))
+                        if held:
+                            reply = held
+                    finally:
+                        session.close()
+                except Exception:
+                    logger.exception("顾问失败草稿未写入")
             if reply:
                 self._send(batch.open_kfid, batch.external_userid, reply)
         finally:
@@ -906,6 +1099,14 @@ class KfPipeline:
 
             profile = clients.get_or_create(external_userid, open_kfid)
             key = (open_kfid, external_userid)
+
+            gated = self._apply_code_hard_gate(
+                session, profile, open_kfid, external_userid, text, msgid)
+            if gated:
+                return gated
+            if looks_like_health_report(text):
+                return self._report_compare_reply(
+                    session, profile, open_kfid, external_userid, text)
 
             # 情绪 / 生活场景轻量标签 → 影子档案（不挡主链路）
             try:
@@ -1205,7 +1406,13 @@ class KfPipeline:
             # 上游不可用：与 Schema 损坏澄清区分，直接短提示（不落健康数据）
             if (not redline_now and result.parse_error
                     and getattr(result, "failure_kind", "") in (
-                        "no_key", "upstream")):
+                        "no_key", "upstream", "timeout")):
+                held = self._hold_advisor_model_failure(
+                    session, profile, open_kfid, external_userid, text)
+                if held:
+                    logger.warning("理解层不可用，已转顾问草稿 -> %s",
+                                   external_userid[:8])
+                    return held
                 reply = sm.LLM_TEMP_UNAVAILABLE
                 msglog.log(open_kfid, external_userid, "out", reply,
                            gate_action="llm_unavailable")
@@ -1493,11 +1700,25 @@ class KfPipeline:
                     result.output.extracted_data.exercise = []
                     _stripped = strip_exercise_receipt(result.output.draft_reply)
                     result.output.draft_reply = _stripped or "收到～"
+            from shared.constants.redlines import (
+                asks_about_drug, is_medication_checkin,
+            )
+            checkin = is_medication_checkin(user_line)
+            if result.output is not None and (
+                    checkin or asks_about_drug(user_line)):
+                result.output.extracted_data.diet = []
+                if checkin:
+                    result.output.extracted_data.metrics = []
+                    result.output.extracted_data.adherence = None
+            if result.output is not None and not subject_is_self(user_line):
+                result.output.extracted_data.metrics = []
             gate_result = self.gate.run(
                 raw_text=text, output=result.output,
                 client=client, parse_error=result.parse_error,
                 dialog_text=dialog_text,
             )
+            if not subject_is_self(user_line):
+                gate_result.normalized_metrics = []
             logger.info(
                 "闸门判定: action=%s confidence=%.2f reasons=%s model=%s",
                 gate_result.action.value, gate_result.confidence,
@@ -1509,6 +1730,8 @@ class KfPipeline:
             # 1) intent=input 常规打卡；
             # 2) 闸门判定危急（alert）且提取到指标——LLM 遇到危急值常把意图标成
             #    escalate，但危急读数恰是最必须进档案的数据，不能依赖意图标签
+            saved_claim_types: set[str] = set()
+            saved_metric_types: set[str] = set()
             is_critical_with_metrics = (
                 gate_result.action.value == "alert"
                 and bool(gate_result.normalized_metrics)
@@ -1555,6 +1778,17 @@ class KfPipeline:
                         normalized_metrics=gate_result.normalized_metrics,
                         confidence=gate_result.confidence, msgid=msgid,
                     )
+                    if ex.metrics or gate_result.normalized_metrics:
+                        saved_claim_types.add("logged_metric")
+                        for item in list(ex.metrics or []) + list(
+                                gate_result.normalized_metrics or []):
+                            saved_metric_types.add(getattr(item, "type", "") or "")
+                    if ex.diet:
+                        saved_claim_types.add("logged_meal")
+                    if ex.exercise:
+                        saved_claim_types.add("logged_exercise")
+                    if ex.adherence is not None:
+                        saved_claim_types.add("logged_adherence")
                     logger.info(
                         "打卡已落库 client=%s metrics=%d diet=%d exercise=%d",
                         external_userid[:8], len(ex.metrics), len(ex.diet),
@@ -1593,8 +1827,18 @@ class KfPipeline:
                 else:
                     final_reply = "收到，先帮你记下，有不清楚的再告诉我。"
 
+            # 没做成的「已记下 / 已改 / 已删」：开着终审就重写一次，然后删句。
+            # 用药打卡不允许声称已记录。红线模板本身不改。
+            if gate_result.action.value == "allow":
+                claim_ok = set() if checkin else saved_claim_types
+                claim_metrics = set() if checkin else saved_metric_types
+                final_reply = resolve_false_claims(
+                    final_reply or "", claim_ok, claim_metrics,
+                    rewrite_once=lambda current: self._rewrite_false_claim_once(
+                        current, text))
+
             # 发送策略：lifestyle/通识营养短答直发（档案已注入理解层）；
-            # medical 进草稿+短承接；打卡/红线危急仍直出
+            # 挂顾问的医疗/症状进草稿+短承接；自用在红线内直出
             from shared.utils.send_policy import decide_client_send
             from persistence.repositories import AdviceDraftRepository
             intent_val = (result.output.intent.value
@@ -1615,6 +1859,7 @@ class KfPipeline:
                 qa_subtype=qa_sub,
                 service_mode=getattr(profile, "service_mode", None) or "self",
                 preserve_full=critique_locked,
+                symptom_topic=symptom_topic(user_line),
             )
             if decision.save_draft and (decision.draft_text or "").strip():
                 AdviceDraftRepository(session).save(
