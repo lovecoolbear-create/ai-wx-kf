@@ -1214,6 +1214,8 @@ class KfPipeline:
                 age=profile.age, gender=profile.gender,
                 tags=list(profile.tags or []), meds=list(profile.meds or []),
                 profile_completeness=profile.profile_completeness,
+                service_mode=getattr(profile, "service_mode", None) or "self",
+                consented=bool(getattr(profile, "consented_at", None)),
             )
             # 档案 + 近 90 天打卡摘要（代码统计）注入理解层，问答必须据此作答
             from datetime import datetime as _dt, timedelta as _td, timezone as _tz
@@ -1268,6 +1270,12 @@ class KfPipeline:
                                gate_action="clarify_followup")
                     logger.info("澄清续接不打转 -> %s", external_userid[:8])
                     return follow
+            from shared.utils.portrait import build_portrait_facts
+            portrait = build_portrait_facts(
+                client, health,
+                service_mode=client.service_mode,
+                consented=client.consented,
+            )
             result = self.understander.understand(
                 message_batch=texts,
                 client_context={
@@ -1276,6 +1284,7 @@ class KfPipeline:
                     "meds": profile.meds,
                     "profile_completeness": profile.profile_completeness,
                     "profile_summary": _profile_summary(profile),
+                    "portrait": portrait,
                     "supplement_plan": plan_names,
                     "health": health,
                 },
@@ -1836,6 +1845,11 @@ class KfPipeline:
                     final_reply or "", claim_ok, claim_metrics,
                     rewrite_once=lambda current: self._rewrite_false_claim_once(
                         current, text))
+
+                # 画像事实题：模型若否认档案里已有的年龄/性别/档案，代码改口
+                from shared.utils.portrait import guard_portrait_reply
+                final_reply = guard_portrait_reply(
+                    text, final_reply or "", locals().get("portrait"))
 
             # 发送策略：lifestyle/通识营养短答直发（档案已注入理解层）；
             # 挂顾问的医疗/症状进草稿+短承接；自用在红线内直出

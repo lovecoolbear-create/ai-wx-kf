@@ -213,7 +213,11 @@ class ReplyGenerator:
             payload = composer_mod.build_composer_payload(
                 user_text=user_text,
                 history=history,
-                profile_card=composer_mod.build_profile_card(client, health),
+                profile_card=composer_mod.build_profile_card(
+                    client, health,
+                    service_mode=getattr(client, "service_mode", None),
+                    consented=getattr(client, "consented", None),
+                ),
                 reference_draft=reference_draft or "",
                 gate_verdict={
                     "action": gate_result.action.value,

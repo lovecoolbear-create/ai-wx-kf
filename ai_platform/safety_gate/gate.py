@@ -67,6 +67,8 @@ class ClientContext:
     tags: list[str] = field(default_factory=list)
     meds: list[str] = field(default_factory=list)
     profile_completeness: float = 1.0
+    service_mode: Optional[str] = None
+    consented: Optional[bool] = None
 
 
 def _any_match(patterns: list[str], text: str) -> Optional[str]:
