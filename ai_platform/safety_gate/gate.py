@@ -216,7 +216,7 @@ class SafetyGate:
         symptom_hit = self._critical_symptom_alert(raw_text, output, normalized)
         if symptom_hit is not None:
             return symptom_hit
-        escalate_hit = self._escalate_alert(output, normalized)
+        escalate_hit = self._escalate_alert(output, normalized, raw_text)
         if escalate_hit is not None:
             return escalate_hit
 
@@ -225,6 +225,11 @@ class SafetyGate:
         violation = self._check_output_redlines(output.draft_reply or "")
         if violation is not None:
             flag, reply = violation
+            # 走到这里说明原文硬闸和症状簇都没认定急救。
+            # 不能再写 REDLINE_EMERGENCY，否则轻度不适会刷顾问急救队列。
+            if flag == "REDLINE_EMERGENCY":
+                flag = "ESCALATE_HANDOFF"
+                reply = templates.ESCALATE_HANDOFF_REPLY
             return GateResult(
                 action=GateAction.REPLACE_REPLY,
                 reply=reply,
@@ -416,15 +421,32 @@ class SafetyGate:
             reasons=["critical_symptom"],
         )
 
-    @staticmethod
-    def _escalate_alert(output: UnderstandingOutput,
-                        normalized: list[NormalizedMetric]) -> Optional[GateResult]:
-        """intent=escalate 必须留下告警。危急症状走急救话术，其余转顾问，不静默丢弃。"""
+    def _escalate_alert(self, output: UnderstandingOutput,
+                        normalized: list[NormalizedMetric],
+                        raw_text: str = "") -> Optional[GateResult]:
+        """intent=escalate 必须留下告警。只有代码已经确认的危急才走 120。
+
+        模型把「头晕」标成 CRITICAL_HYPOGLYCEMIA 时，原文硬闸已经放过。
+        这里不得再把这个旗标映射成 120 模板或 CRITICAL_* 告警。
+        """
         if output.intent.value != "escalate":
             return None
+        from shared.utils.utterance_safety import assess_critical
+        confirmed = assess_critical(
+            raw_text or "",
+            self.thresholds,
+            allow_hypo_b=bool(self.config.allow_hypoglycemia_first_aid_script),
+        ) is not None
         flags = [f for f in (output.risk_flags or []) if f and f != "NONE"]
-        critical = next((f for f in flags if str(f).startswith("CRITICAL_")), None)
-        if critical:
+        guessed = [
+            f for f in flags
+            if str(f).startswith("CRITICAL_") or f == "REDLINE_EMERGENCY"
+        ]
+        if confirmed and guessed:
+            critical = next(
+                (f for f in guessed if str(f).startswith("CRITICAL_")),
+                "REDLINE_EMERGENCY",
+            )
             return GateResult(
                 action=GateAction.ALERT,
                 reply=templates.REDLINE_EMERGENCY_REPLY,
@@ -432,10 +454,36 @@ class SafetyGate:
                 normalized_metrics=normalized,
                 reasons=["intent_escalate", critical],
             )
+        if not confirmed:
+            # 轻度不适不是急救。模型的 CRITICAL_* / REDLINE_EMERGENCY 不能进顾问告警。
+            flags = [f for f in flags if f not in guessed]
+        if guessed and not confirmed:
+            draft = (output.draft_reply or "").strip()
+            emergency_texts = {
+                templates.REDLINE_EMERGENCY_REPLY.strip(),
+                templates.CRITICAL_HYPOGLYCEMIA_A.strip(),
+                templates.CRITICAL_HYPOGLYCEMIA_B.strip(),
+            }
+            if draft in emergency_texts:
+                output.draft_reply = ""
+                draft = ""
+            if not flags:
+                if draft:
+                    return None
+                return GateResult(
+                    action=GateAction.ALERT,
+                    reply=templates.ESCALATE_HANDOFF_REPLY,
+                    alerts=["ESCALATE_HANDOFF"],
+                    normalized_metrics=normalized,
+                    reasons=["intent_escalate", "unconfirmed_critical_dropped"],
+                )
         draft = (output.draft_reply or "").strip()
         violation = SafetyGate._check_output_redlines(draft) if draft else None
         if violation is not None:
             flag, reply = violation
+            if not confirmed and flag == "REDLINE_EMERGENCY":
+                flag = "ESCALATE_HANDOFF"
+                reply = templates.ESCALATE_HANDOFF_REPLY
             return GateResult(
                 action=GateAction.ALERT,
                 reply=reply,
@@ -443,7 +491,10 @@ class SafetyGate:
                 normalized_metrics=normalized,
                 reasons=["intent_escalate", "output_redline"],
             )
-        flag = flags[0] if flags else "REDLINE_EMERGENCY"
+        if not confirmed:
+            flag = flags[0] if flags else "ESCALATE_HANDOFF"
+        else:
+            flag = flags[0] if flags else "REDLINE_EMERGENCY"
         reply = draft if len(draft) >= 8 else templates.ESCALATE_HANDOFF_REPLY
         return GateResult(
             action=GateAction.ALERT,

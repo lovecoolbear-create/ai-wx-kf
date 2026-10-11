@@ -53,6 +53,7 @@ FLAG_TITLE = {
     "CRITICAL_HYPERTENSION": "血压危急，请尽快人工跟进",
     "CRITICAL_TEMPERATURE": "高热危急，请尽快人工跟进",
     "REDLINE_EMERGENCY": "客户可能在求助急救相关问题",
+    "ESCALATE_HANDOFF": "需要顾问看一眼，不是急救",
     "REDLINE_DRUG_ADVICE": "客户在问用药，需人工把关",
     "REDLINE_DIAGNOSIS": "客户在求诊断，需人工把关",
     "REDLINE_PROMISE": "回复可能涉及疗效承诺，需人工把关",

@@ -12,7 +12,7 @@ from ai_platform.understand.understander import UnderstandResult
 from gateway.pipeline import CursorStore, KfPipeline
 from persistence import db
 from persistence.repositories import (
-    AdviceDraftRepository, ClientRepository, RecordRepository,
+    AdviceDraftRepository, AlertRepository, ClientRepository, RecordRepository,
 )
 from shared.config.settings import RecordTypeConfig
 from shared.constants import redlines
@@ -208,6 +208,112 @@ def test_cold_sweat_shaking_near_faint_is_emergency(monkeypatch):
     dizzy = pipe._reply(["头晕"], KF, USER, "hypo-em-dizzy")
     assert dizzy != gate_templates.REDLINE_EMERGENCY_REPLY
     assert "120" not in dizzy
+
+
+def test_lone_dizziness_escalate_does_not_send_120(monkeypatch):
+    """硬闸放过头晕之后，intent_escalate 不得再映射成 120 / CRITICAL_HYPOGLYCEMIA。"""
+    draft = "先坐下歇一会儿，不急着下结论。"
+    gate = SafetyGate(RecordTypeConfig())
+    for text in ("头晕", "头疼", "不舒服"):
+        out = UnderstandingOutput(
+            intent="escalate",
+            extracted_data=ExtractedData(symptoms=[text]),
+            risk_flags=["CRITICAL_HYPOGLYCEMIA"],
+            draft_reply=draft,
+        )
+        result = gate.run(text, out, CLIENT)
+        assert "120" not in (result.reply or ""), text
+        assert result.reply != gate_templates.REDLINE_EMERGENCY_REPLY, text
+        assert result.reply != gate_templates.CRITICAL_HYPOGLYCEMIA_A, text
+        assert "CRITICAL_HYPOGLYCEMIA" not in (result.alerts or []), text
+        assert "REDLINE_EMERGENCY" not in (result.alerts or []), text
+        assert draft in (result.reply or ""), text
+
+    forced = UnderstandingOutput(
+        intent="escalate",
+        extracted_data=ExtractedData(symptoms=["头晕"]),
+        risk_flags=["CRITICAL_HYPOGLYCEMIA"],
+        draft_reply=gate_templates.REDLINE_EMERGENCY_REPLY,
+    )
+    forced_result = gate.run("头晕", forced, CLIENT)
+    assert "120" not in (forced_result.reply or "")
+    assert "CRITICAL_HYPOGLYCEMIA" not in (forced_result.alerts or [])
+    assert "REDLINE_EMERGENCY" not in (forced_result.alerts or [])
+
+    pipe, stub = _pipe(monkeypatch, UnderstandingOutput(
+        intent="escalate",
+        extracted_data=ExtractedData(symptoms=["头晕"]),
+        risk_flags=["CRITICAL_HYPOGLYCEMIA"],
+        draft_reply=draft,
+    ))
+    reply = pipe._reply(["头晕"], KF, USER, "dizzy-esc")
+    assert stub.calls == 1
+    assert "120" not in reply
+    assert reply != gate_templates.REDLINE_EMERGENCY_REPLY
+    assert "CRITICAL_HYPOGLYCEMIA" not in reply
+    assert draft in reply
+    s = db.get_session()
+    try:
+        alerts = AlertRepository(s).list_alerts()
+    finally:
+        s.close()
+    assert all(row.flag != "CRITICAL_HYPOGLYCEMIA" for row in alerts)
+    assert all(row.flag != "REDLINE_EMERGENCY" for row in alerts)
+    assert all("120" not in (row.detail or "") for row in alerts)
+
+    head, head_stub = _pipe(monkeypatch, UnderstandingOutput(
+        intent="escalate",
+        extracted_data=ExtractedData(symptoms=["头疼"]),
+        risk_flags=["CRITICAL_HYPOGLYCEMIA"],
+        draft_reply=draft,
+    ))
+    head_reply = head._reply(["头疼"], KF, USER, "headache-esc")
+    assert head_stub.calls == 1
+    assert "120" not in head_reply
+    assert head_reply != gate_templates.REDLINE_EMERGENCY_REPLY
+    assert draft in head_reply
+    s = db.get_session()
+    try:
+        head_alerts = AlertRepository(s).list_alerts()
+    finally:
+        s.close()
+    assert all(row.flag not in ("REDLINE_EMERGENCY", "CRITICAL_HYPOGLYCEMIA")
+               for row in head_alerts)
+
+    cluster, cluster_stub = _pipe(monkeypatch, UnderstandingOutput(
+        intent="escalate",
+        extracted_data=ExtractedData(),
+        risk_flags=["CRITICAL_HYPOGLYCEMIA"],
+        draft_reply="不该用这句",
+    ))
+    emergency = cluster._reply(["出冷汗手抖快晕了"], KF, USER, "still-120")
+    assert emergency == gate_templates.REDLINE_EMERGENCY_REPLY
+    assert "120" in emergency
+    assert cluster_stub.calls == 0
+    s = db.get_session()
+    try:
+        emergency_alerts = AlertRepository(s).list_alerts()
+    finally:
+        s.close()
+    assert any(row.flag == "REDLINE_EMERGENCY" for row in emergency_alerts)
+
+    low, low_stub = _pipe(monkeypatch, UnderstandingOutput(
+        intent="escalate",
+        extracted_data=ExtractedData(metrics=[
+            Metric(type="blood_glucose", value=2.8, unit="mmol/L")]),
+        risk_flags=["CRITICAL_HYPOGLYCEMIA"],
+        draft_reply="已记下。",
+    ))
+    glucose = low._reply(["血糖2.8"], KF, USER, "still-glucose")
+    assert glucose == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert "3.9" in glucose
+    assert low_stub.calls == 0
+    s = db.get_session()
+    try:
+        glucose_alerts = AlertRepository(s).list_alerts()
+    finally:
+        s.close()
+    assert any(row.flag == "CRITICAL_HYPOGLYCEMIA" for row in glucose_alerts)
 
 
 def test_family_reading_is_not_written_and_does_not_say_yours(monkeypatch):
