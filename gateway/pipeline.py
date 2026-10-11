@@ -1469,6 +1469,30 @@ class KfPipeline:
                 m.content for m in history
                 if getattr(m, "direction", "") == "in" and m.content not in current
             )
+            # 2026-10-11 运动重复打卡 guard：无新证据 + 今天已记同类运动 →
+            # 视为追聊：不清不记（防重复落库），回执剥掉"已记下"前缀（防复读）。
+            # intent 保持 input：清空 exercise 后落库段自然跳过；生成层 input
+            # 路径在 exercise 为空且无"已记下"时原样返回剥离后的 draft。
+            if (result.output is not None
+                    and result.output.intent.value == "input"
+                    and result.output.extracted_data is not None
+                    and result.output.extracted_data.exercise
+                    and not redline_now):
+                from shared.utils.exercise_dedup import (
+                    has_new_exercise_evidence, is_duplicate_exercise,
+                    strip_exercise_receipt, today_exercise_activities,
+                )
+                _ex_items = result.output.extracted_data.exercise
+                if (not has_new_exercise_evidence(texts, text)
+                        and is_duplicate_exercise(
+                            _ex_items,
+                            today_exercise_activities(records, profile.id))):
+                    logger.info("运动重复打卡拦截 -> %s %s",
+                                external_userid[:8],
+                                getattr(_ex_items[0], "activity", "?"))
+                    result.output.extracted_data.exercise = []
+                    _stripped = strip_exercise_receipt(result.output.draft_reply)
+                    result.output.draft_reply = _stripped or "收到～"
             gate_result = self.gate.run(
                 raw_text=text, output=result.output,
                 client=client, parse_error=result.parse_error,
