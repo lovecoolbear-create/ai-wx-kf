@@ -31,7 +31,9 @@ from persistence.repositories import (
 from shared.config.settings import InMemoryConfigStore
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
-from shared.utils.adherence import infer_adherence
+from shared.utils.adherence import (
+    infer_adherence, infer_skipped_meal, is_meal_skip_report,
+)
 from shared.utils.clarify_followup import (
     already_critiqued_this_meal, dialog_excerpt, followup_kind,
     followup_meal_hint, is_clarify_prompt, is_fact_correction,
@@ -1635,10 +1637,32 @@ class KfPipeline:
                                 "追问餐点评(用近餐) hint=%.60s -> %s",
                                 meal_hint[:60], external_userid[:8])
 
+            # 跳餐叙述：记饮食事实，清掉误判的方案依从（无方案也不走 NO_PLAN 罐头）
+            if result.output is not None:
+                skip_src = user_text_only(texts) or text
+                if is_meal_skip_report(skip_src):
+                    skipped = infer_skipped_meal(skip_src)
+                    ex_skip = result.output.extracted_data
+                    if skipped is not None:
+                        already = any(
+                            (getattr(d, "item", None) or "") == skipped.item
+                            for d in (ex_skip.diet or [])
+                        )
+                        if not already:
+                            ex_skip.diet.append(skipped)
+                    ex_skip.adherence = None
+                    # 必须落成 input，否则 QA 路径不写 diet
+                    if result.output.intent in (Intent.CHAT, Intent.QA):
+                        result.output.intent = Intent.INPUT
+                        result.output.qa_subtype = None
+                    logger.info("跳餐记饮食非方案依从 -> %s %s",
+                                external_userid[:8],
+                                skipped.item if skipped else "?")
             # 依从兜底：模型没抽到时，用规则从原文补 yes/no
+            # （跳餐/带餐次的自由叙述在 infer_adherence 内已排除）
             if (result.output is not None
                     and result.output.extracted_data.adherence is None):
-                guessed = infer_adherence(text)
+                guessed = infer_adherence(user_text_only(texts) or text)
                 if guessed is not None:
                     result.output.extracted_data.adherence = guessed
                     if result.output.intent == Intent.CHAT:
@@ -1676,7 +1700,8 @@ class KfPipeline:
                 if only_adh:
                     no_plan_adh_only = True
                     logger.info("无方案拒绝依从打卡 -> %s", external_userid[:8])
-            if no_plan_adh_only and not redline_now:
+            if (no_plan_adh_only and not redline_now
+                    and not is_meal_skip_report(user_text_only(texts) or text)):
                 reply = sm.NO_PLAN_GUIDE
                 msglog.log(open_kfid, external_userid, "out", reply,
                            gate_action="no_plan_adh")
