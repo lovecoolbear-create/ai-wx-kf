@@ -1205,11 +1205,14 @@ class KfPipeline:
                     # 较长接话茬：保留挂起，继续理解（不丢报告）
                     logger.info("报告身份挂起保留(接话茬) -> %s", external_userid[:8])
                 else:
-                    self._pending_report_identity.pop(key, None)
+                    # 只在选择真正落地后丢掉报告包。亲属档已满只是改选提示，
+                    # 提前 pop 会让随后的「只解读」接不上，客户只能重发图片。
                     reply = self._resolve_report_identity(
                         open_kfid, external_userid, profile, clients,
                         pending_ri, choice)
                     if reply:
+                        if reply != sm.REPORT_RELATIVE_FULL:
+                            self._pending_report_identity.pop(key, None)
                         msglog.log(open_kfid, external_userid, "out", reply,
                                    gate_action=f"report_identity_{choice}")
                         return reply
