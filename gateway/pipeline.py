@@ -209,6 +209,8 @@ class KfPipeline:
         self._pending_overwrite: dict[tuple[str, str], dict] = {}
         # 模糊意图待确认（纯图疑似运动/饮食）：{(open_kfid, uid): pending}
         self._pending_confirm: dict[tuple[str, str], dict] = {}
+        # 体检报告身份不符待选择：{(open_kfid, uid): {payload, mismatch, ...}}
+        self._pending_report_identity: dict[tuple[str, str], dict] = {}
         # 产品入库口令后等待照片：{(open_kfid, uid): expire_ts}
         self._product_ingest_wait: dict[tuple[str, str], float] = {}
         init_db()  # 开发期自动建表
@@ -349,11 +351,51 @@ class KfPipeline:
                 from ai_platform.understand.report_ocr import (
                     ReportExtraction, merge_report_payload, metrics_fingerprint,
                 )
+                from shared.utils.report_identity import identity_mismatch
                 session = get_session()
                 try:
+                    profile = ClientRepository(session).get_or_create(
+                        external_userid, open_kfid)
+                    mismatch = identity_mismatch(profile, extraction)
                     repo = DraftRepository(session)
                     existing = repo.get_draft(external_userid)
                     payload = extraction.model_dump()
+                    # 身份不符：绝不写入本人草稿（防止年龄性别被覆盖）
+                    if mismatch is not None:
+                        key = (open_kfid, external_userid)
+                        # 连发多张不符报告：合并进挂起包，仍不落本人草稿
+                        prev = (self._pending_report_identity.get(key) or {}).get(
+                            "payload")
+                        if prev and (prev.get("metrics") or prev.get("findings")):
+                            payload = merge_report_payload(prev, payload)
+                        else:
+                            payload["comments"] = ""
+                            payload["metrics_fp"] = metrics_fingerprint(
+                                payload.get("metrics") or [])
+                        self._pending_report_identity[key] = {
+                            "payload": payload,
+                            "mismatch": {
+                                "profile_age": mismatch.profile_age,
+                                "profile_gender": mismatch.profile_gender,
+                                "report_age": mismatch.report_age,
+                                "report_gender": mismatch.report_gender,
+                                "report_name": mismatch.report_name,
+                                "reasons": mismatch.reasons or [],
+                            },
+                            "open_kfid": open_kfid,
+                        }
+                        reply = sm.REPORT_IDENTITY_ASK.format(
+                            report_who=mismatch.report_who(),
+                            profile_who=mismatch.profile_who(),
+                        )
+                        self._log_incoming(
+                            open_kfid, external_userid,
+                            f"[体检报告-身份不符] {extraction.summary}", "image")
+                        self._send(open_kfid, external_userid, reply)
+                        logger.info(
+                            "报告身份不符已挂起 -> %s reasons=%s",
+                            external_userid[:8], mismatch.reasons)
+                        return
                     if existing is not None and (existing.payload or {}).get("metrics"):
                         # 同客户连发多张报告：合并指标，避免后一张覆盖前一张后
                         # 异步评估写回错位（代谢文案 + 影像尺寸核对表）
@@ -362,6 +404,9 @@ class KfPipeline:
                         payload["comments"] = ""
                         payload["metrics_fp"] = metrics_fingerprint(
                             payload.get("metrics") or [])
+                    # 清除可能残留的身份挂起
+                    self._pending_report_identity.pop(
+                        (open_kfid, external_userid), None)
                     repo.save_draft(external_userid, open_kfid, payload)
                     expected_fp = payload.get("metrics_fp") or ""
                     # 评估基于合并后的指标，而非单张图
@@ -1143,6 +1188,35 @@ class KfPipeline:
             from shared.constants.redlines import input_redline_kind
             user_line = user_text_only(texts) or text
             redline_now = input_redline_kind(user_line)
+
+            # 体检报告身份不符三选一
+            pending_ri = self._pending_report_identity.get(key)
+            if pending_ri is not None and not redline_now:
+                from shared.utils.report_identity import report_identity_choice
+                choice = report_identity_choice(text)
+                if choice is None:
+                    # 未选：保留挂起，轻提示；当前句若像普通闲聊则继续链路
+                    if len((text or "").strip()) <= 20:
+                        self._pending_report_identity[key] = pending_ri
+                        reply = sm.REPORT_IDENTITY_HINT
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="report_identity_hint")
+                        return reply
+                    # 较长接话茬：保留挂起，继续理解（不丢报告）
+                    logger.info("报告身份挂起保留(接话茬) -> %s", external_userid[:8])
+                else:
+                    # 只在选择真正落地后丢掉报告包。亲属档已满只是改选提示，
+                    # 提前 pop 会让随后的「只解读」接不上，客户只能重发图片。
+                    reply = self._resolve_report_identity(
+                        open_kfid, external_userid, profile, clients,
+                        pending_ri, choice)
+                    if reply:
+                        if reply != sm.REPORT_RELATIVE_FULL:
+                            self._pending_report_identity.pop(key, None)
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action=f"report_identity_{choice}")
+                        return reply
+
             pending_c = self._pending_confirm.pop(key, None)
             if pending_c is not None and not redline_now:
                 from shared.schemas.understanding import (
@@ -2169,6 +2243,112 @@ class KfPipeline:
         return ok
 
     # ---------- 发送 ----------
+
+
+    def _resolve_report_identity(
+        self, open_kfid: str, external_userid: str, profile, clients,
+        pending: dict, choice: str,
+    ) -> str:
+        """身份不符三选一：亲属档 / 只解读不建档 / 新建客户。绝不改写本人 age/gender。"""
+        from ai_platform.understand.report_ocr import (
+            ReportExtraction, metrics_fingerprint,
+        )
+        from shared.utils.report_identity import IdentityMismatch
+
+        payload = dict(pending.get("payload") or {})
+        mm = pending.get("mismatch") or {}
+        mismatch = IdentityMismatch(
+            profile_age=mm.get("profile_age"),
+            profile_gender=mm.get("profile_gender"),
+            report_age=mm.get("report_age"),
+            report_gender=mm.get("report_gender"),
+            report_name=mm.get("report_name"),
+            reasons=mm.get("reasons") or [],
+        )
+        summary = payload.get("summary") or "已识别报告内容"
+
+        if choice == "analyze_only":
+            # 不落草稿、不改档案；尽量给解读，失败则短回执
+            comments = (payload.get("comments") or "").strip()
+            if not comments:
+                try:
+                    from ai_platform.understand.health_comments import HealthCommenter
+                    ext = ReportExtraction.model_validate(
+                        {k: v for k, v in payload.items()
+                         if k in ReportExtraction.model_fields})
+                    comments = (HealthCommenter().generate(ext) or "").strip()
+                except Exception as e:
+                    logger.warning("只解读评估失败: %s", e)
+                    comments = ""
+            if comments:
+                return sm.REPORT_ANALYZE_ONLY_PREFIX + comments
+            return sm.REPORT_ANALYZE_ONLY_EMPTY.format(summary=summary)
+
+        if choice == "relative":
+            from shared.utils.report_identity import can_accept_relative
+            session = get_session()
+            try:
+                crepo = ClientRepository(session)
+                rels = crepo.list_relatives(external_userid)
+                if not can_accept_relative(
+                        rels, age=payload.get("age"),
+                        gender=payload.get("gender"),
+                        name=payload.get("patient_name")):
+                    return sm.REPORT_RELATIVE_FULL
+                payload["archive_target"] = "relative"
+                payload["archive_owner"] = external_userid
+                payload["comments"] = payload.get("comments") or ""
+                payload["metrics_fp"] = payload.get("metrics_fp") or metrics_fingerprint(
+                    payload.get("metrics") or [])
+                # 草稿挂在本人 uid，标记 archive_target=relative，H5 保存不改本人年龄性别
+                DraftRepository(session).save_draft(
+                    external_userid, open_kfid, payload)
+                expected_fp = payload.get("metrics_fp") or ""
+                comment_ext = ReportExtraction.model_validate(
+                    {k: v for k, v in payload.items()
+                     if k in ReportExtraction.model_fields})
+            finally:
+                session.close()
+            asyncio.create_task(
+                self._fill_report_comments(
+                    external_userid, open_kfid, comment_ext,
+                    expected_fp=expected_fp))
+            return sm.REPORT_RELATIVE_PREFILL.format(
+                report_who=mismatch.report_who(),
+                url=profile_url(external_userid))
+
+        if choice == "new_client":
+            session = get_session()
+            try:
+                crepo = ClientRepository(session)
+                nick = (payload.get("patient_name") or "报告就诊人")
+                dep = crepo.create_dependent_client(
+                    external_userid, open_kfid,
+                    age=payload.get("age"), gender=payload.get("gender"),
+                    nickname=nick)
+                payload["archive_target"] = "new_client"
+                payload["archive_owner"] = external_userid
+                payload["comments"] = payload.get("comments") or ""
+                payload["metrics_fp"] = payload.get("metrics_fp") or metrics_fingerprint(
+                    payload.get("metrics") or [])
+                DraftRepository(session).save_draft(
+                    dep.external_userid, open_kfid, payload)
+                expected_fp = payload.get("metrics_fp") or ""
+                comment_ext = ReportExtraction.model_validate(
+                    {k: v for k, v in payload.items()
+                     if k in ReportExtraction.model_fields})
+                dep_uid = dep.external_userid
+            finally:
+                session.close()
+            asyncio.create_task(
+                self._fill_report_comments(
+                    dep_uid, open_kfid, comment_ext,
+                    expected_fp=expected_fp))
+            return sm.REPORT_NEW_CLIENT_PREFILL.format(
+                report_who=mismatch.report_who(),
+                url=profile_url(dep_uid))
+
+        return sm.REPORT_IDENTITY_HINT
 
     async def _fill_report_comments(self, external_userid: str, open_kfid: str,
                                     extraction, expected_fp: str = "") -> None:

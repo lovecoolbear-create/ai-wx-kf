@@ -98,6 +98,114 @@ class ClientRepository:
         self.s.commit()
         return client
 
+    # ---- 亲属档（MVP：挂在本人 shadow_data.relatives，最多 2 人）----
+
+    def list_relatives(self, external_userid: str) -> list[dict]:
+        client = self.get_by_external_userid(external_userid)
+        if client is None:
+            return []
+        data = dict(client.shadow_data or {})
+        rels = data.get("relatives") or []
+        return list(rels) if isinstance(rels, list) else []
+
+    def upsert_relative_archive(
+        self, external_userid: str, *,
+        age=None, gender=None, name=None, relation=None,
+        metrics=None, findings=None, exam_date=None,
+        summary=None, comments=None,
+    ) -> dict | None:
+        """写入/更新一位亲属档。已满 2 且无法按身份对齐到已有槽位时返回 None。"""
+        from shared.utils.report_identity import MAX_RELATIVES
+        from datetime import datetime, timezone
+        client = self.get_by_external_userid(external_userid)
+        if client is None:
+            return None
+        data = dict(client.shadow_data or {})
+        rels = list(data.get("relatives") or [])
+        g = (gender or "").strip() or None
+        n = (name or "").strip() or None
+        match_i = None
+        for i, r in enumerate(rels):
+            if not isinstance(r, dict):
+                continue
+            same_g = (not g or not r.get("gender") or r.get("gender") == g)
+            same_a = (age is None or r.get("age") is None or r.get("age") == age)
+            same_n = (not n or not r.get("name") or r.get("name") == n)
+            if same_g and same_a and same_n and (g or age is not None or n):
+                match_i = i
+                break
+        entry = {
+            "slot": (match_i + 1) if match_i is not None else (len(rels) + 1),
+            "relation": (relation or "").strip() or None,
+            "name": n,
+            "age": age,
+            "gender": g,
+            "exam_date": exam_date,
+            "summary": (summary or "")[:200],
+            "findings": list(findings or [])[:40],
+            "metrics": list(metrics or [])[:40],
+            "comments": (comments or "")[:2000],
+            "updated_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"),
+        }
+        if match_i is not None:
+            # 保留原 relation/name 若新值为空
+            old = rels[match_i]
+            if not entry["relation"]:
+                entry["relation"] = old.get("relation")
+            if not entry["name"]:
+                entry["name"] = old.get("name")
+            entry["slot"] = old.get("slot") or (match_i + 1)
+            rels[match_i] = entry
+        else:
+            if len(rels) >= MAX_RELATIVES:
+                return None
+            entry["slot"] = len(rels) + 1
+            rels.append(entry)
+        from sqlalchemy.orm.attributes import flag_modified
+        data["relatives"] = rels
+        client.shadow_data = data
+        flag_modified(client, "shadow_data")
+        self.s.commit()
+        return entry
+
+    def create_dependent_client(
+        self, owner_external_userid: str, open_kfid: str, *,
+        age=None, gender=None, nickname=None,
+    ) -> "ClientProfile":
+        """新建挂靠客户（无独立微信 userid）。external_userid=dep:{owner}:{n}。"""
+        from datetime import datetime, timezone
+        owner = self.get_or_create(owner_external_userid, open_kfid)
+        data = dict(owner.shadow_data or {})
+        owned = list(data.get("owned_clients") or [])
+        n = len(owned) + 1
+        dep_uid = f"dep:{owner_external_userid}:{n}"
+        # 防撞
+        while self.get_by_external_userid(dep_uid) is not None:
+            n += 1
+            dep_uid = f"dep:{owner_external_userid}:{n}"
+        dep = ClientProfile(
+            external_userid=dep_uid,
+            open_kfid=open_kfid or owner.open_kfid,
+            nickname=(nickname or "报告就诊人")[:64],
+            age=age,
+            gender=gender,
+        )
+        # 标记挂靠，便于工作台识别
+        dep.shadow_data = {
+            "owner_external_userid": owner_external_userid,
+            "created_from": "report_identity_new_client",
+            "created_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"),
+        }
+        dep.recompute_completeness()
+        self.s.add(dep)
+        owned.append({"external_userid": dep_uid, "nickname": dep.nickname})
+        from sqlalchemy.orm.attributes import flag_modified
+        data["owned_clients"] = owned
+        owner.shadow_data = data
+        flag_modified(owner, "shadow_data")
+        self.s.commit()
+        return dep
+
     def bind_advisor(self, external_userid: str, open_kfid: str,
                      advisor_userid: str) -> ClientProfile:
         """ADR-005：个人挂顾问 → service_mode=advisor_bound。"""

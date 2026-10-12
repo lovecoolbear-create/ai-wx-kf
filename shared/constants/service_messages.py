@@ -158,6 +158,39 @@ REPORT_PREFILL_PROMPT = (
     "确认保存后才会写入档案：\n{url}"
 )
 
+# S17 报告身份不符：绝不静默覆盖当前客户
+REPORT_IDENTITY_ASK = (
+    "这份报告上的信息（{report_who}）和您当前档案（{profile_who}）对不上。\n"
+    "请回复怎么处理：\n"
+    "1）记到亲属档（每位客户最多 2 位亲属）\n"
+    "2）只解读，不建档\n"
+    "3）新建客户档案\n"
+    "回复「亲属」「只解读」或「新建」即可。"
+)
+REPORT_ANALYZE_ONLY_PREFIX = (
+    "好的，本次只解读报告，不写入您本人或亲属档案。\n\n"
+)
+REPORT_ANALYZE_ONLY_EMPTY = (
+    "好的，本次只解读、不建档。报告要点：{summary}\n"
+    "（正式结论仍须顾问复核；如需建档请再说「亲属」或「新建」。）"
+)
+REPORT_RELATIVE_FULL = (
+    "您名下亲属档已满 2 位，不能再新增。\n"
+    "可以回复「只解读」做分析不建档，或先到健康档案清理后再试。"
+)
+REPORT_RELATIVE_PREFILL = (
+    "已按亲属档预填（{report_who}）。不会改动您本人的年龄/性别。\n"
+    "请打开链接核对后保存到亲属档：\n{url}"
+)
+REPORT_NEW_CLIENT_PREFILL = (
+    "已为报告就诊人新建客户档案（{report_who}），不会改动您本人档案。\n"
+    "请打开链接核对并保存：\n{url}\n"
+    "说明：新建档暂无独立微信会话，由您代为打开链接完善。"
+)
+REPORT_IDENTITY_HINT = (
+    "还请直接回复「亲属」「只解读」或「新建」，以便我按您的选择处理这份报告。"
+)
+
 # 档案已填好：再说「完善资料」时状态感知回复（不装傻重发一遍链接）
 PROFILE_ALREADY_COMPLETE = (
     "您的健康档案已经填好了：{summary}\n"
