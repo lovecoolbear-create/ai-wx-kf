@@ -4,7 +4,8 @@ from __future__ import annotations
 import pytest
 
 from ai_platform.generate.generator import (
-    ReplyGenerator, THRESHOLD_REFUSAL, CONTROLLED_DEFER, is_threshold_question)
+    ReplyGenerator, THRESHOLD_REFUSAL, CONTROLLED_DEFER,
+    is_threshold_question, is_controlled_topic)
 from ai_platform.safety_gate.gate import GateAction, GateResult
 from shared.schemas.understanding import Intent, QaSubtype, UnderstandingOutput
 
@@ -169,3 +170,36 @@ def test_general_topic_no_hit_lets_llm_answer():
                      knowledge_search=lambda q: [])
     assert res == "建议低GI饮食为主"
     assert res != CONTROLLED_DEFER
+
+
+def test_supplement_effect_科普_not_controlled_defer():
+    """补剂「有什么效果」不得因裸词「效果」误转人工（真机：辅酶Q10）。
+
+    「作用」本来就不在受控词表；「效果」曾误伤。品牌功效承诺仍走「保证/承诺」。
+    """
+    assert not is_controlled_topic("辅酶Q10是什么效果")
+    assert not is_controlled_topic("辅酶Q10有什么效果")
+    assert not is_controlled_topic("辅酶Q10效果怎么样")
+    assert not is_controlled_topic("鱼油对身体有什么作用")
+    assert is_controlled_topic("你们退费政策怎么算")
+    assert is_controlled_topic("你们能保证效果吗")  # 仍由「保证」命中
+
+    g = ReplyGenerator()
+    gr = _gres("allow", "辅酶Q10参与线粒体能量代谢，是常见营养补剂科普。")
+    out = _out("qa")
+    for text in ("辅酶Q10是什么效果", "辅酶Q10有什么效果"):
+        res = g.generate(
+            user_text=text, gate_result=gr, understanding_output=out,
+            knowledge_search=lambda q: [])
+        assert res != CONTROLLED_DEFER, text
+        assert "转接营养师" not in res
+        assert "线粒体" in res or "辅酶" in res
+
+    # 品牌/合规承诺口径仍转人工
+    res = g.generate(
+        user_text="你们能保证效果吗",
+        gate_result=_gres("allow", "我们保证有效"),
+        understanding_output=out,
+        knowledge_search=lambda q: [])
+    assert res == CONTROLLED_DEFER
+
