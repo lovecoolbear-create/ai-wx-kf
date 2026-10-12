@@ -9,6 +9,8 @@
 - foods_from_critique / foods_from_record：拿到这餐的食材清单
 - apply_item_correction：在清单里定位并替换，返回新清单与被换掉的那一样
 定位不到就返回 None，调用方不得声称已更正。
+同一餐拆成多行要一起改；当前餐评没有菜名就不借上一餐；
+谁吃的不是新菜名；多写或少写客户没说的字都不落库。
 """
 from __future__ import annotations
 
@@ -46,6 +48,52 @@ def _clean(s: str) -> str:
     return s.strip()
 
 
+# 「我妈吃的 / 我爸的 / 给孩子的」是在说谁吃的，不是新菜名
+_KINSHIP = (
+    "妈妈", "爸爸", "老爸", "老妈", "老公", "老婆", "丈夫", "妻子",
+    "孩子", "儿子", "女儿", "宝宝", "小孩", "小朋友",
+    "奶奶", "爷爷", "姥姥", "姥爷", "外公", "外婆",
+    "哥哥", "姐姐", "弟弟", "妹妹", "公公", "婆婆", "岳父", "岳母", "媳妇",
+    "家人", "别人",
+)
+_MEAL_CRITIQUE_MARK = re.compile(r"看清楚了|我记得|已记下这餐|热量估算")
+
+
+def is_eater_not_dish(name: str) -> bool:
+    """候选名是用餐的人，不是菜。命中则不得替换菜名、不得回「已改」。"""
+    n = (name or "").strip()
+    if not n:
+        return False
+    if n.endswith("吃的") or n.endswith("的"):
+        return True
+    if re.match(r"^给.+的$", n):
+        return True
+    if re.search(r"[我你她咱]", n):
+        return True
+    return n in _KINSHIP
+
+
+def _strip_negation_tail(name: str) -> str:
+    """「山药不是土豆」只留下客户要记的那一段。"""
+    return re.sub(r"(?:不是|并非).*$", "", name or "").strip(" ，,")
+
+
+def _usable_extra(extra: Optional[str]) -> Optional[str]:
+    extra = _clean(extra) if extra else ""
+    if not extra or re.match(r"^(?:不是|并非)", extra):
+        return None
+    return extra
+
+
+def _pack(new: str, **kwargs) -> Optional[ItemCorrection]:
+    new = _strip_negation_tail(_clean(new))
+    if not new:
+        return None
+    if "extra" in kwargs:
+        kwargs["extra"] = _usable_extra(kwargs.get("extra"))
+    return ItemCorrection(new_item=new, **kwargs)
+
+
 def parse_item_correction(text: str) -> Optional[ItemCorrection]:
     """只认「指认某一样是什么」。泛泛补充（分量、口味）返回 None。"""
     t = (text or "").strip()
@@ -64,42 +112,39 @@ def parse_item_correction(text: str) -> Optional[ItemCorrection]:
     if m:
         new = _clean(re.split(r"[，,。；;]", m.group(2))[0])
         rest = m.group(2)[len(new):]
-        return ItemCorrection(new_item=new, old_hint=_clean(m.group(1)),
-                              extra=_clean(rest) or None) if new else None
+        return _pack(new, old_hint=_clean(m.group(1)) or None,
+                     extra=_clean(rest) or None)
 
     # 这个是B / 那盘其实是B（泛指）
     m = re.search(r"^((?:这|那)(?:个|盘|碗|份|道|块|样|杯|碟)?)(?:其实|应该|实际)?是(.{1,16})$", head)
     if m:
-        new = _clean(m.group(2))
-        return ItemCorrection(new_item=new, generic=True, extra=extra) if new else None
+        return _pack(m.group(2), generic=True, extra=extra)
 
     # A其实是B / A应该是B
     m = re.search(r"^(.{1,12}?)(?:其实是|应该是|实际是)(.{1,16})$", head)
     if m:
-        old, new = _clean(m.group(1)), _clean(m.group(2))
+        old, new = _clean(m.group(1)), m.group(2)
         if _POINTER.match(old):
-            return ItemCorrection(new_item=new, generic=True, extra=extra) if new else None
+            return _pack(new, generic=True, extra=extra)
         color = re.match(rf"^{_COLOR}(?:色)?的?$", old)
         if color:
-            return ItemCorrection(new_item=new, color_hint=color.group(1), extra=extra)
-        return ItemCorrection(new_item=new, old_hint=old or None, extra=extra) if new else None
+            return _pack(new, color_hint=color.group(1), extra=extra)
+        return _pack(new, old_hint=old or None, extra=extra)
 
     # 白的是B / 白色的是B / 圆的是B
     m = re.search(rf"^{_COLOR}(?:色)?(?:的|那个)(?:是|就是)(.{{1,16}})$", head)
     if m:
-        new = _clean(m.group(2))
-        return ItemCorrection(new_item=new, color_hint=m.group(1), extra=extra) if new else None
+        return _pack(m.group(2), color_hint=m.group(1), extra=extra)
     m = re.search(rf"^{_SHAPE}(?:是|就是)(.{{1,16}})$", head)
     if m:
-        new = _clean(m.group(2))
-        return ItemCorrection(new_item=new, shape_hint=m.group(1), extra=extra) if new else None
+        return _pack(m.group(2), shape_hint=m.group(1), extra=extra)
 
     # 把A改成B / A改成B
     m = re.search(r"^(?:把)?(.{1,12}?)(?:改成|改为|记成)(.{1,16})$", head)
     if m:
-        old, new = _clean(m.group(1)), _clean(m.group(2))
+        old, new = _clean(m.group(1)), m.group(2)
         if old and new:
-            return ItemCorrection(new_item=new, old_hint=old, extra=extra)
+            return _pack(new, old_hint=old, extra=extra)
     return None
 
 
@@ -122,28 +167,73 @@ def foods_from_critique(text: str) -> list[str]:
     return _split_foods(line)
 
 
+def _push_dish(out: list[str], text: str) -> None:
+    text = (text or "").strip()
+    if not text:
+        return
+    parts = _split_foods(text) if _SEP.search(text) else [text]
+    for p in parts:
+        if p and len(p) <= 20 and p not in out:
+            out.append(p)
+
+
 def foods_from_record(diet: list[dict] | None) -> list[str]:
-    """已结构化的 foods 优先；否则短 item 当菜名；长 VL 描述返回空让调用方另取。"""
+    """一餐里每一行的菜名。有 foods 用 foods；没写 foods 的短 item 也算上。
+
+    同一餐拆成多行时不能只看第一行，否则改一行会把兄弟行的菜丢掉。
+    长识图描述不当菜名，返回空让调用方另取。
+    """
     if not diet:
         return []
-    first = diet[0] or {}
-    foods = first.get("foods")
-    if isinstance(foods, list) and foods:
-        return [str(f) for f in foods if str(f).strip()]
-    items = []
-    for d in diet:
-        it = str((d or {}).get("item") or "").strip()
+    out: list[str] = []
+    rows = [d for d in diet if isinstance(d, dict)]
+    explicit = False
+    for d in rows:
+        foods = d.get("foods")
+        if isinstance(foods, list) and foods:
+            explicit = True
+            for f in foods:
+                _push_dish(out, str(f))
+    for d in rows:
+        foods = d.get("foods")
+        if explicit and isinstance(foods, list) and foods:
+            continue
+        it = str(d.get("item") or "").strip()
         if it and len(it) <= 20:
-            items.append(it)
-    return items
+            _push_dish(out, it)
+    return out
+
+
+def foods_from_records(records) -> list[str]:
+    """同一餐的多条打卡拼成一份菜名，顺序按记录先后。"""
+    out: list[str] = []
+    for rec in records or []:
+        for name in foods_from_record(getattr(rec, "diet", None)):
+            if name not in out:
+                out.append(name)
+    return out
+
+
+def foods_from_latest_meal_critique(history) -> list[str]:
+    """只读最近一条餐评。它没有菜名清单就返回空，禁止再往前借上一餐。"""
+    for m in reversed(history or []):
+        if getattr(m, "direction", "") != "out":
+            continue
+        content = getattr(m, "content", "") or ""
+        if not _MEAL_CRITIQUE_MARK.search(content):
+            continue
+        return foods_from_critique(content)
+    return []
 
 
 def _locate(foods: list[str], corr: ItemCorrection, desc: str) -> Optional[int]:
     if corr.generic:
         return 0 if len(foods) == 1 else None
     if corr.old_hint:
-        hits = [i for i, f in enumerate(foods)
-                if corr.old_hint in f or f in corr.old_hint]
+        # 只认「整道菜」或「菜名嵌在这一项里」。两项都含同一个旧名（红烧肉米饭、红烧肉粥）
+        # 就不定哪一项，避免改掉一道、丢掉另一道。
+        hint = corr.old_hint
+        hits = [i for i, f in enumerate(foods) if hint == f or hint in f]
         if len(hits) == 1:
             return hits[0]
         return None
@@ -186,7 +276,11 @@ def apply_item_correction(
     if idx is None:
         return None
     old = foods[idx]
-    shown = corr.new_item
+    # 旧名只是这一项的一部分（红烧肉米饭）时，只换这一段，不要整项换成新菜把米饭丢掉
+    if corr.old_hint and corr.old_hint != old and corr.old_hint in old:
+        shown = old.replace(corr.old_hint, corr.new_item, 1)
+    else:
+        shown = corr.new_item
     if corr.extra and corr.extra not in shown:
         shown = f"{shown}（{corr.extra}）"
     new_foods = list(foods)
@@ -199,12 +293,96 @@ def apply_item_correction(
     return dedup, old, shown
 
 
-def correction_verified(diet: list[dict] | None, old: str, shown: str) -> bool:
-    """回读核验：新项在、旧项不在（按 foods/item 文本）。"""
-    if not diet:
+def _tokens(text: str) -> list[str]:
+    text = (text or "").strip()
+    if not text:
+        return []
+    if _SEP.search(text):
+        return _split_foods(text)
+    cleaned = _clean(text)
+    return [cleaned] if cleaned else []
+
+
+def _pieces(row: dict) -> list[str]:
+    """核验用的菜名片段。不读 note / original_item，那两处本来就要留旧名。"""
+    foods = [str(f).strip() for f in (row.get("foods") or []) if str(f).strip()]
+    item = str(row.get("item") or "").strip()
+    pieces = list(foods)
+    if item:
+        pieces.append(item)
+    for text in list(foods) + ([item] if item else []):
+        pieces.extend(_tokens(text))
+    return pieces
+
+
+def _still_has_dish(token: str, name: str, shown: str) -> bool:
+    """旧菜名是否还以一道菜的身份留着。
+
+    「糙米饭」里的「米饭」是新名的一部分，不算没改掉。
+    整段仍是「红烧肉」，或另一项里还嵌着「红烧肉」，算还在。
+    """
+    if not token or not name:
         return False
-    first = diet[0] or {}
-    foods = [str(f) for f in (first.get("foods") or [])]
-    item = str(first.get("item") or "")
-    return (shown in foods and old not in foods
-            and shown in item and old not in item)
+    if shown and token == shown:
+        return False
+    if name in (shown or ""):
+        return token == name
+    return token == name or name in token
+
+
+def correction_verified(
+    diet: list[dict] | None, old: str, shown: str, *, hint: str | None = None,
+) -> bool:
+    """回读：新名在 foods 和 item 里；每一行都不再单独留着旧菜。
+
+    diet 可以是一条记录的多行，也可以是同一餐多条记录拼起来的行。
+    任一兄弟行还留着旧菜就返回 False，调用方不得说「已改」。
+    """
+    if not shown:
+        return False
+    rows = [d for d in (diet or []) if isinstance(d, dict)]
+    if not rows:
+        return False
+    names = [old] if old else []
+    if hint and hint != old and hint not in shown:
+        names.append(hint)
+    foods_hit = False
+    item_hit = False
+    for row in rows:
+        foods = [str(f).strip() for f in (row.get("foods") or []) if str(f).strip()]
+        item = str(row.get("item") or "")
+        if any(shown == f or shown in f for f in foods):
+            foods_hit = True
+        if shown and shown in item:
+            item_hit = True
+        for token in _pieces(row):
+            for name in names:
+                if _still_has_dish(token, name, shown):
+                    return False
+    return foods_hit and item_hit
+
+
+def drop_old_dish_calorie_lines(
+    text: str, old: str, shown: str, *, hint: str | None = None,
+) -> str:
+    """重算点评时丢掉仍在报旧菜热量的行。新名里带旧字（糙米饭）的行留下。"""
+    if not text:
+        return text or ""
+    names: list[str] = []
+    for raw in (old, hint):
+        if not raw:
+            continue
+        for part in [raw, *re.split(r"或|/", raw)]:
+            part = part.strip()
+            if len(part) >= 2 and part not in names:
+                names.append(part)
+    if not names:
+        return text
+    kept: list[str] = []
+    for line in text.splitlines():
+        if "大卡" in line:
+            masked = line.replace(shown, "") if shown else line
+            if any(n in masked for n in names):
+                continue
+        kept.append(line)
+    return "\n".join(kept).strip()

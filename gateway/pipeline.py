@@ -2006,11 +2006,14 @@ class KfPipeline:
 
         硬闸③：只有回读核验通过才说「改成了」。食材指认（白的是X / 不是A是B）
         按项替换菜名并重算点评；定位不到就如实说没改，问清是哪一样。
+        同一餐拆成多行要一起改，任一兄弟行还留着旧菜就不声称已改。
+        当前这餐的点评没有菜名清单时，不借用上一餐的清单。
         其余补充只是备注，回执也只说「加上备注」，不声称已更正。
         """
         from shared.utils.meal_correction import (
-            apply_item_correction, correction_verified, foods_from_critique,
-            foods_from_record, parse_item_correction,
+            apply_item_correction, correction_verified, drop_old_dish_calorie_lines,
+            foods_from_latest_meal_critique, foods_from_records, is_eater_not_dish,
+            parse_item_correction,
         )
         note = (user_text or "").strip()
         kind = last_logged_kind(history)
@@ -2024,15 +2027,16 @@ class KfPipeline:
         uid8 = (profile.external_userid or "")[:8]
 
         corr = parse_item_correction(note) if (kind == "diet" and rec.diet) else None
+        if corr is not None and is_eater_not_dish(corr.new_item):
+            logger.info("食材更正被拒：候选不是菜名 -> %s", uid8)
+            return ("这条我没改到记录里：这句像是在说谁吃的，不是菜名。"
+                    "菜名我先不动。要换哪一样，直接说「某某改成某某」。")
         if corr is not None:
-            foods = foods_from_record(rec.diet)
+            siblings = records.same_meal_records(rec)
+            foods = foods_from_records(siblings)
             if not foods:
-                for m in reversed(history or []):
-                    if getattr(m, "direction", "") != "out":
-                        continue
-                    foods = foods_from_critique(getattr(m, "content", "") or "")
-                    if foods:
-                        break
+                # 只看这一餐最近一条点评；没有菜名就停，不回头借上一餐
+                foods = foods_from_latest_meal_critique(history)
             applied = apply_item_correction(foods, corr, rec.raw_text or "") if foods else None
             if applied is None:
                 logger.info("食材更正未定位 -> %s foods=%d", uid8, len(foods or []))
@@ -2044,12 +2048,18 @@ class KfPipeline:
                         f"直接说「某某是{corr.new_item}」，我按你说的改。")
             new_foods, old, shown = applied
             ok = records.replace_diet_foods(rec, new_foods, note=note)
+            if ok:
+                ok = records.detach_sibling_meals(rec, siblings)
+            combined: list[dict] = []
             try:
-                records.s.refresh(rec)
+                for sib in siblings:
+                    records.s.refresh(sib)
+                    combined.extend(sib.diet or [])
             except Exception:
                 logger.exception("更正回读失败 -> %s", uid8)
                 ok = False
-            if not (ok and correction_verified(rec.diet, old, shown)):
+            if not (ok and correction_verified(
+                    combined, old, shown, hint=corr.old_hint)):
                 logger.warning("食材更正核验失败 -> %s", uid8)
                 return "这条我没改到记录里，麻烦再说一次是哪一样、改成什么。"
             logger.info("食材更正已核验 -> %s %s => %s", uid8, old, shown)
@@ -2061,6 +2071,8 @@ class KfPipeline:
             except Exception:
                 logger.exception("更正后重算点评失败 -> %s", uid8)
                 redo = ""
+            redo = drop_old_dish_calorie_lines(
+                redo or "", old, shown, hint=corr.old_hint)
             return f"{ack}\n\n{redo}".strip() if redo else ack
 
         if records.append_record_correction(rec, note, kind=kind):

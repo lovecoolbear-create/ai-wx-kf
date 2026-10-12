@@ -31,7 +31,9 @@ from shared.utils.health_book import (
     build_health_book, records_as_shadow, merge_shadow, summary_is_stale,
 )
 from shared.utils.meal_correction import (
-    apply_item_correction, foods_from_critique, parse_item_correction,
+    apply_item_correction, correction_verified, drop_old_dish_calorie_lines,
+    foods_from_critique, foods_from_latest_meal_critique, is_eater_not_dish,
+    parse_item_correction,
 )
 
 KF = "kf_book"
@@ -143,6 +145,44 @@ def test_parse_variants_and_non_corrections():
     assert apply_item_correction(two, parse_item_correction("这个是山药"), VL) is None
 
 
+def test_negation_tail_partial_replace_and_eater_are_not_new_dishes():
+    yam = parse_item_correction("白的是山药不是土豆")
+    assert yam and yam.new_item == "山药" and not yam.extra
+    assert "不是" not in yam.new_item and "土豆" not in yam.new_item
+    beef = parse_item_correction("红烧肉其实是卤牛肉")
+    replaced, old, shown = apply_item_correction(["红烧肉米饭"], beef, "")
+    assert old == "红烧肉米饭" and shown == "卤牛肉米饭"
+    assert replaced == ["卤牛肉米饭"]
+    # 两项都含红烧肉：问，不改掉其中一道
+    assert apply_item_correction(["红烧肉米饭", "红烧肉粥"], beef, "") is None
+    for sentence in (
+        "红烧肉其实是我妈吃的",
+        "红烧肉其实是我爸的",
+        "米饭其实是给孩子的",
+        "不是米饭，是我老公吃的",
+    ):
+        corr = parse_item_correction(sentence)
+        assert corr and is_eater_not_dish(corr.new_item)
+    # 糙米饭里的「米饭」不算旧菜还在
+    assert correction_verified(
+        [{"item": "糙米饭", "foods": ["糙米饭"]}], "米饭", "糙米饭", hint="米饭")
+    # 兄弟行还留着红烧肉，不得判已改
+    assert not correction_verified(
+        [{"item": "米饭、卤牛肉", "foods": ["米饭", "卤牛肉"]},
+         {"item": "红烧肉", "foods": ["红烧肉"]}],
+        "红烧肉", "卤牛肉", hint="红烧肉")
+    critique = "刚才那顿我记得：糙米饭。\n· 米饭一小碗：约 150–200 大卡\n· 整顿大约 400 大卡"
+    cleaned = drop_old_dish_calorie_lines(critique, "米饭", "糙米饭", hint="米饭")
+    assert "米饭一小碗" not in cleaned
+    assert "400 大卡" in cleaned
+    # 上一餐有清单、这一餐的点评没有：不往前借
+    history = [
+        SimpleNamespace(direction="out", content="已记下这餐。\n这顿我看清楚了：米饭、红烧肉。"),
+        SimpleNamespace(direction="out", content="已记下这餐。这顿没有拆出菜名。"),
+    ]
+    assert foods_from_latest_meal_critique(history) == []
+
+
 # ---------- 管线：写入 + 核验 + 回执一致 ----------
 
 def test_white_is_yam_correction_updates_items_and_claim_matches(monkeypatch):
@@ -188,6 +228,177 @@ def test_write_not_verified_does_not_claim(monkeypatch):
     assert "没改到记录里" in reply
     assert "已把这餐里的" not in reply
     assert "铁棍山药" not in (d.get("item") or "")
+
+
+def _all_diet(pid):
+    s = db.get_session()
+    try:
+        rows = []
+        for rec in RecordRepository(s).list_for_client(pid):
+            for d in rec.diet or []:
+                if isinstance(d, dict):
+                    rows.append(d)
+        return rows
+    finally:
+        s.close()
+
+
+def _dish_blob(row: dict) -> str:
+    foods = "、".join(str(f) for f in (row.get("foods") or []))
+    return f"{row.get('item') or ''} {foods}"
+
+
+def test_split_meal_records_update_together_and_book_shows_one_line(monkeypatch):
+    """「米饭、红烧肉」拆成两条时，「红烧肉其实是卤牛肉」要整餐改完，健康本只剩一行。"""
+    pipe, stub = _pipe(monkeypatch)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        repo = RecordRepository(s)
+        now = datetime.utcnow()
+        rice = repo.save_input(
+            client_id=profile.id, raw_text="米饭",
+            extracted=ExtractedData(diet=[DietItem(item="米饭", meal="dinner")]),
+            normalized_metrics=[], confidence=0.9, msgid="split-rice")
+        pork = repo.save_input(
+            client_id=profile.id, raw_text="红烧肉",
+            extracted=ExtractedData(diet=[DietItem(item="红烧肉", meal="dinner")]),
+            normalized_metrics=[], confidence=0.9, msgid="split-pork")
+        rice.created_at = now - timedelta(minutes=3)
+        pork.created_at = now
+        s.commit()
+        MessageLogRepository(s).log(
+            KF, USER, "out",
+            "已记下这餐。\n这顿我看清楚了：米饭、红烧肉。\n热量估算：约 600 大卡")
+        pid = profile.id
+    finally:
+        s.close()
+    reply = pipe._reply(["红烧肉其实是卤牛肉"], KF, USER, "m-beef")
+    rows = _all_diet(pid)
+    assert rows and all("红烧肉" not in _dish_blob(d) for d in rows)
+    assert any("卤牛肉" in _dish_blob(d) and "米饭" in _dish_blob(d) for d in rows)
+    s = db.get_session()
+    try:
+        book = build_health_book(RecordRepository(s).list_for_client(pid))
+    finally:
+        s.close()
+    assert [m["text"] for m in book["meals"]] == ["米饭、卤牛肉"]
+    assert "已把这餐里的「红烧肉」改成「卤牛肉」" in reply
+    assert "没改到" not in reply
+    assert stub.calls == 0
+
+
+def test_do_not_borrow_previous_meal_dish_list(monkeypatch):
+    """午餐有菜名、晚餐这条点评没有：两句更正都不得改晚餐，并说没改到。"""
+    pipe, _stub = _pipe(monkeypatch)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        repo = RecordRepository(s)
+        now = datetime.utcnow()
+        lunch = repo.save_input(
+            client_id=profile.id, raw_text="午饭",
+            extracted=ExtractedData(diet=[DietItem(
+                item="米饭、红烧肉", meal="lunch", foods=["米饭", "红烧肉"])]),
+            normalized_metrics=[], confidence=0.9, msgid="lunch-list")
+        dinner_item = "晚饭这盘反光，看不清是糊糊的主食还是深色的肉，先按照片原样记下。"
+        dinner = repo.save_input(
+            client_id=profile.id, raw_text=dinner_item,
+            extracted=ExtractedData(diet=[DietItem(item=dinner_item, meal="dinner")]),
+            normalized_metrics=[], confidence=0.9, msgid="dinner-nolist")
+        lunch.created_at = now - timedelta(minutes=30)
+        dinner.created_at = now
+        s.commit()
+        logs = MessageLogRepository(s)
+        logs.log(KF, USER, "out",
+                 "已记下这餐。\n这顿我看清楚了：米饭、红烧肉。\n热量估算：约 600 大卡")
+        logs.log(KF, USER, "out", "已记下这餐。这顿没有拆出菜名。整体评价：先按照片记着。")
+        pid = profile.id
+    finally:
+        s.close()
+    before = _all_diet(pid)
+    dinner_before = [d for d in before if d.get("meal") == "dinner"]
+    for sentence in ("红烧肉其实是卤牛肉", "不是米饭，是糙米饭"):
+        reply = pipe._reply([sentence], KF, USER, f"m-noborrow-{sentence[:2]}")
+        assert "没改到" in reply
+        assert "已把这餐里的" not in reply
+    after = _all_diet(pid)
+    dinner_after = [d for d in after if d.get("meal") == "dinner"]
+    assert dinner_after == dinner_before
+    lunch_foods = [d.get("foods") for d in after if d.get("meal") == "lunch"]
+    assert lunch_foods == [["米饭", "红烧肉"]]
+
+
+def test_eater_is_not_a_dish_name(monkeypatch):
+    pipe, _stub = _pipe(monkeypatch)
+    pid = _seed_meal(
+        foods=["米饭", "红烧肉"],
+        critique="已记下这餐。\n这顿我看清楚了：米饭、红烧肉。\n热量估算：约 500 大卡")
+    before = _all_diet(pid)
+    for sentence in (
+        "红烧肉其实是我妈吃的",
+        "红烧肉其实是我爸的",
+        "米饭其实是给孩子的",
+        "不是米饭，是我老公吃的",
+    ):
+        reply = pipe._reply([sentence], KF, USER, f"m-who-{sentence[:4]}")
+        assert "没改到" in reply
+        assert "已把这餐里的" not in reply
+        assert "已改" not in reply
+    after = _all_diet(pid)
+    assert [d.get("foods") for d in after] == [d.get("foods") for d in before]
+    assert [d.get("item") for d in after] == [d.get("item") for d in before]
+
+
+def test_do_not_write_more_or_less_than_the_customer_said(monkeypatch):
+    pipe, _stub = _pipe(monkeypatch)
+    pid = _seed_meal()
+    reply = pipe._reply(["白的是山药不是土豆"], KF, USER, "m-yam-not-potato")
+    rows = _all_diet(pid)
+    foods = rows[0]["foods"]
+    assert "山药" in foods
+    assert "焯水绿叶菜" in foods
+    assert all("不是" not in f and f != "山药不是土豆" and "土豆" not in f for f in foods)
+    assert "已把这餐里的" in reply and "山药" in reply
+    assert "没改到" not in reply
+
+    pipe, _stub = _pipe(monkeypatch)
+    pid = _seed_meal(
+        foods=["红烧肉米饭"],
+        critique="已记下这餐。\n这顿我看清楚了：红烧肉米饭。\n热量估算：约 500 大卡")
+    reply = pipe._reply(["红烧肉其实是卤牛肉"], KF, USER, "m-partial")
+    foods = _all_diet(pid)[0]["foods"]
+    assert foods == ["卤牛肉米饭"]
+    assert "卤牛肉米饭" in reply
+    assert "没改到" not in reply
+
+    pipe, _stub = _pipe(monkeypatch)
+    pid = _seed_meal(
+        foods=["红烧肉米饭", "红烧肉粥"],
+        critique="已记下这餐。\n这顿我看清楚了：红烧肉米饭、红烧肉粥。\n热量估算：约 500 大卡")
+    before = _all_diet(pid)
+    reply = pipe._reply(["红烧肉其实是卤牛肉"], KF, USER, "m-ambiguous")
+    after = _all_diet(pid)
+    assert "没改到" in reply
+    assert "已把这餐里的" not in reply
+    assert after[0]["foods"] == before[0]["foods"] == ["红烧肉米饭", "红烧肉粥"]
+    assert "红烧肉粥" in after[0]["foods"]
+
+
+def test_brown_rice_substring_verifies_and_drops_old_calorie_line(monkeypatch):
+    pipe, stub = _pipe(monkeypatch)
+    pid = _seed_meal(
+        foods=["米饭"],
+        critique="已记下这餐。\n这顿我看清楚了：米饭。\n热量估算：\n· 米饭一小碗：约 150-200 大卡")
+    reply = pipe._reply(["不是米饭是糙米饭"], KF, USER, "m-brown")
+    foods = _all_diet(pid)[0]["foods"]
+    assert foods == ["糙米饭"]
+    assert "已把这餐里的「米饭」改成「糙米饭」" in reply
+    assert "没改到" not in reply
+    bad = [ln for ln in reply.splitlines()
+           if "大卡" in ln and "米饭" in ln and "糙米饭" not in ln]
+    assert bad == []
+    assert stub.calls == 0
 
 
 def test_note_only_correction_says_note_not_corrected(monkeypatch):
