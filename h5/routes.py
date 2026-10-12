@@ -76,25 +76,46 @@ def _check(u: str, sig: str) -> None:
 
 
 @router.get("/profile", response_class=HTMLResponse)
-def profile_form(u: str = Query(""), sig: str = Query("")):
+def profile_form(u: str = Query(""), sig: str = Query(""),
+                 tab: str = Query("")):
     _check(u, sig)
     session = get_session()
     try:
-        profile = ClientRepository(session).get_or_create(u, "")
-        age = profile.age or ""
-        gender = profile.gender or ""
-        tags = set(profile.tags or [])
-        meds = "、".join(profile.meds or [])
-        meds_none = profile.meds_confirmed and not profile.meds
-        tags_none = profile.tags_confirmed and not profile.tags
+        crepo = ClientRepository(session)
+        profile = crepo.get_or_create(u, "")
+        owner_age = profile.age or ""
+        owner_gender = profile.gender or ""
+        owner_tags = set(profile.tags or [])
+        owner_meds = "、".join(profile.meds or [])
+        owner_meds_none = profile.meds_confirmed and not profile.meds
+        owner_tags_none = profile.tags_confirmed and not profile.tags
+        relatives = crepo.list_relatives(u)
+
         # S17：有体检报告预填草稿时，草稿优先（客户尚未确认的最新提议值）
         draft = DraftRepository(session).get_draft(u)
         draft_banner = ""
         metrics_html = ""
+        relative_mode = False
+        rel_name = ""
+        rel_age = ""
+        rel_gender = ""
+        # 本人表单默认用档案；非亲属草稿时可被草稿覆盖
+        age = owner_age
+        gender = owner_gender
+        tags = set(owner_tags)
+        meds = owner_meds
+        meds_none = owner_meds_none
+        tags_none = owner_tags_none
         if draft is not None:
             p = draft.payload or {}
             target = (p.get("archive_target") or "self")
-            if target != "relative":
+            relative_mode = (target == "relative")
+            if relative_mode:
+                # 亲属档：表单身份字段用报告就诊人
+                rel_age = p.get("age") or ""
+                rel_gender = p.get("gender") or ""
+                rel_name = (p.get("patient_name") or "")
+            else:
                 age = p.get("age") or age
                 gender = p.get("gender") or gender
                 if p.get("tags"):
@@ -110,12 +131,13 @@ def profile_form(u: str = Query(""), sig: str = Query("")):
                 (f'{p.get("age")}岁' if p.get("age") else ""),
                 html.escape(str(p.get("gender") or "")),
             ] if x)
-            if target == "relative":
+            if relative_mode:
                 draft_banner = (
                     f'<div class="banner">'
                     f'将写入<strong>亲属档</strong>（{who or "报告就诊人"}'
                     f'{(" · "+exam_date) if exam_date else ""}；{summary}）。'
-                    f'<b>不会改动您本人的年龄/性别/慢病/用药</b>。'
+                    f'<b>「亲属」页的姓名/年龄/性别仅属于亲属</b>；'
+                    f'<b>不会改动「我的」页本人档案</b>。'
                     f'请核对指标后保存到亲属档。</div>')
             else:
                 draft_banner = (
@@ -133,7 +155,6 @@ def profile_form(u: str = Query(""), sig: str = Query("")):
             metrics_html = findings_html + _render_metrics_review(p.get("metrics") or [])
             comments = (p.get("comments") or "").strip()
             if not comments and p.get("metrics"):
-                # 兜底：回执后异步生成未完成时，打开 H5 现场补一次
                 try:
                     from ai_platform.understand.health_comments import HealthCommenter
                     from ai_platform.understand.report_ocr import ReportExtraction
@@ -156,6 +177,15 @@ def profile_form(u: str = Query(""), sig: str = Query("")):
     finally:
         session.close()
 
+    # 默认 tab：亲属写档时进「亲属」，否则「我的」
+    tab_raw = (tab or "").strip().lower()
+    if tab_raw in ("self", "me", "mine", "我的"):
+        active_tab = "self"
+    elif tab_raw in ("relative", "rel", "亲属"):
+        active_tab = "relative"
+    else:
+        active_tab = "relative" if relative_mode else "self"
+
     def ck(name: str, value: str, checked: bool, label: str) -> str:
         c = "checked" if checked else ""
         return (f'<label class="opt"><input type="checkbox" name="{name}" '
@@ -163,15 +193,161 @@ def profile_form(u: str = Query(""), sig: str = Query("")):
 
     chronic_boxes = "".join(
         ck("tags", t, t in tags, t) for t in CHRONIC_OPTIONS)
+    owner_chronic_boxes = "".join(
+        ck("tags", t, t in owner_tags, t) for t in CHRONIC_OPTIONS)
+
+    q = f"u={html.escape(u)}&sig={html.escape(sig)}"
+    tab_self_cls = "tab on" if active_tab == "self" else "tab"
+    tab_rel_cls = "tab on" if active_tab == "relative" else "tab"
+    tabs_html = (
+        f'<div class="tabs" role="tablist">'
+        f'<a class="{tab_self_cls}" href="/h5/profile?{q}&tab=self">我的</a>'
+        f'<a class="{tab_rel_cls}" href="/h5/profile?{q}&tab=relative">亲属</a>'
+        f'</div>'
+    )
+
+    # ---- 「我的」页内容 ----
+    if relative_mode and active_tab == "self":
+        # 亲属写档进行中：本人页只读，避免和亲属年龄混淆
+        owner_who = "、".join(x for x in [
+            (f'{owner_age}岁' if owner_age != "" else ""),
+            html.escape(str(owner_gender or "")),
+        ] if x) or "尚未填写"
+        owner_tag_txt = "、".join(sorted(owner_tags)) if owner_tags else (
+            "无（已确认）" if owner_tags_none else "未填")
+        owner_med_txt = owner_meds or ("无（已确认）" if owner_meds_none else "未填")
+        self_panel = f"""
+<div class="banner">当前正在完善<strong>亲属档</strong>。本人档案如下（只读）；
+要改本人请先保存或放弃亲属报告后再来。</div>
+<div class="grp">我的身份（只读）</div>
+<div class="ro">年龄/性别：{html.escape(owner_who)}</div>
+<div class="ro">慢病：{html.escape(owner_tag_txt)}</div>
+<div class="ro">用药：{html.escape(owner_med_txt)}</div>
+<a class="switch" href="/h5/profile?{q}&tab=relative">返回「亲属」页继续核对报告 →</a>
+"""
+        self_form = False
+    else:
+        self_panel = f"""
+<label class="f">年龄</label>
+<input type="number" name="age" min="1" max="120" value="{age}" placeholder="周岁">
+<label class="f">性别</label>
+<select name="gender">
+<option value="" {"selected" if not gender else ""}>请选择</option>
+<option value="男" {"selected" if gender == "男" else ""}>男</option>
+<option value="女" {"selected" if gender == "女" else ""}>女</option>
+</select>
+<label class="f">慢病情况（可多选）</label>
+{chronic_boxes if not relative_mode else owner_chronic_boxes}
+<label class="opt"><input type="checkbox" name="tags_none" value="1" {"checked" if (tags_none if not relative_mode else owner_tags_none) else ""}>以上都没有</label>
+<label class="f">在服药物</label>
+<input type="text" name="meds" value="{html.escape(meds if not relative_mode else owner_meds)}" placeholder="如：二甲双胍、缬沙坦（顿号或逗号分隔）">
+<label class="opt"><input type="checkbox" name="meds_none" value="1" {"checked" if (meds_none if not relative_mode else owner_meds_none) else ""}>目前没有在服药物</label>
+<div class="hint">用药信息用于识别保健品/营养素与药物的冲突风险，我们不会据此给用药建议。</div>
+"""
+        self_form = True
+
+    # ---- 「亲属」页内容 ----
+    if relative_mode:
+        relative_panel = f"""
+<div class="grp">亲属身份（可改）</div>
+<label class="f">亲属姓名</label>
+<input type="text" name="rel_name" value="{html.escape(str(rel_name or ""))}" placeholder="报告上的姓名">
+<label class="f">亲属年龄</label>
+<input type="number" name="age" min="1" max="120" value="{rel_age}" placeholder="周岁">
+<label class="f">亲属性别</label>
+<select name="gender">
+<option value="" {"selected" if not rel_gender else ""}>请选择</option>
+<option value="男" {"selected" if rel_gender == "男" else ""}>男</option>
+<option value="女" {"selected" if rel_gender == "女" else ""}>女</option>
+</select>
+<div class="hint">以上三项只写入亲属档；「我的」页本人年龄/性别/慢病/用药不会被本页修改。</div>
+{metrics_html}
+"""
+        relative_form = True
+        submit_label = "保存到亲属档"
+    else:
+        # 只读列出已有亲属；无草稿时不可在此页改本人指标
+        cards = []
+        for r in relatives:
+            if not isinstance(r, dict):
+                continue
+            bits = [x for x in [
+                html.escape(str(r.get("name") or "")),
+                (f'{r.get("age")}岁' if r.get("age") is not None else ""),
+                html.escape(str(r.get("gender") or "")),
+            ] if x]
+            who = "、".join(bits) or f"亲属{r.get('slot') or ''}"
+            n_m = len(r.get("metrics") or [])
+            n_f = len(r.get("findings") or [])
+            summ = html.escape(str(r.get("summary") or "")[:80])
+            cards.append(
+                f'<div class="relcard"><div class="relname">{who}</div>'
+                f'<div class="relmeta">{n_m} 项指标'
+                f'{f" · {n_f} 条结论" if n_f else ""}'
+                f'{(" · "+summ) if summ else ""}</div></div>'
+            )
+        if cards:
+            relative_panel = (
+                '<div class="grp">已保存的亲属档（最多 2 位）</div>'
+                + "".join(cards)
+                + '<div class="hint">转发家人体检报告后，可选「记到亲属档」更新这里。</div>'
+            )
+        else:
+            relative_panel = (
+                '<div class="empty">暂无亲属档。每位客户最多可挂 2 位亲属；'
+                '转发家人体检报告后，回复「亲属」即可写入。</div>'
+            )
+        relative_form = False
+        submit_label = "保存"
+
+    if active_tab == "relative":
+        title = "完善亲属健康档案" if relative_mode else "健康档案 · 亲属"
+        subtitle = (
+            "本次只写入亲属档 · 不会改动您本人档案 · 数据可随时要求删除"
+            if relative_mode else
+            "查看已保存的亲属档 · 本人信息请切到「我的」"
+        )
+        panel = relative_panel
+        use_form = relative_form
+        show_banner = draft_banner if relative_mode else ""
+        # 亲属写档时 metrics 已在 relative_panel；本人草稿 metrics 不在亲属页
+        extra_metrics = ""
+    else:
+        title = "完善健康档案"
+        subtitle = "约 1 分钟 · 仅用于为您提供更贴合的健康建议 · 数据可随时要求删除"
+        panel = self_panel
+        use_form = self_form and not relative_mode
+        # 本人草稿预填时横幅+指标在「我的」
+        show_banner = "" if relative_mode else draft_banner
+        extra_metrics = "" if relative_mode else metrics_html
+        if not relative_mode and metrics_html:
+            use_form = True
+            submit_label = "保存"
+
+    if use_form:
+        body_inner = f"""{show_banner}
+<form method="post" action="/h5/profile?{q}&tab={active_tab}">
+{panel}
+{extra_metrics}
+<button type="submit">{submit_label}</button>
+</form>"""
+    else:
+        body_inner = f"""{show_banner}
+{panel}"""
+
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>健康档案 · AI健康助理</title>
+<title>{"亲属档" if (relative_mode and active_tab == "relative") else "健康档案"} · AI健康助理</title>
 <style>
 body{{font-family:-apple-system,"PingFang SC",sans-serif;margin:0;background:#f5f7fa;color:#1a1a1a}}
 .card{{max-width:480px;margin:0 auto;padding:20px 16px}}
 h1{{font-size:17px;margin:8px 0 4px}}
-.sub{{color:#888;font-size:12px;margin-bottom:16px}}
+.sub{{color:#888;font-size:12px;margin-bottom:12px}}
+.tabs{{display:flex;gap:8px;margin:0 0 14px;flex-wrap:wrap}}
+.tab{{font-size:14px;padding:7px 16px;border-radius:16px;background:#fff;
+border:1px solid #d0d5dd;color:#334;text-decoration:none}}
+.tab.on{{background:#164a70;color:#fff;border-color:#164a70}}
 label.f{{display:block;font-size:14px;font-weight:600;margin:16px 0 6px}}
 input[type=text],input[type=number],select{{width:100%;padding:10px;font-size:15px;
 border:1px solid #ccc;border-radius:6px;box-sizing:border-box;background:#fff}}
@@ -198,30 +374,20 @@ td.ref{{font-size:12px;color:#777;white-space:nowrap}}
 padding:12px;font-size:13px;line-height:1.7;margin-bottom:6px;
 width:100%;box-sizing:border-box;resize:vertical;font-family:inherit}}
 .cnote{{font-size:11px;color:#888;margin-top:8px;border-top:1px dashed #c5dcc5;padding-top:6px}}
+.ro{{font-size:14px;padding:8px 10px;background:#fff;border:1px solid #e5e7eb;
+border-radius:6px;margin:6px 0}}
+.switch{{display:inline-block;margin-top:14px;font-size:14px;color:#164a70}}
+.relcard{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px;margin:8px 0}}
+.relname{{font-size:15px;font-weight:600}}
+.relmeta{{font-size:12px;color:#666;margin-top:4px}}
+.empty{{font-size:13px;color:#888;background:#fff;border:1px dashed #d0d5dd;
+border-radius:8px;padding:14px;line-height:1.6}}
 </style></head><body><div class="card">
-<h1>完善健康档案</h1>
-<div class="sub">约 1 分钟 · 仅用于为您提供更贴合的健康建议 · 数据可随时要求删除</div>
-{draft_banner}
-<form method="post" action="/h5/profile?u={html.escape(u)}&sig={html.escape(sig)}">
-<label class="f">年龄</label>
-<input type="number" name="age" min="1" max="120" value="{age}" placeholder="周岁">
-<label class="f">性别</label>
-<select name="gender">
-<option value="" {"selected" if not gender else ""}>请选择</option>
-<option value="男" {"selected" if gender == "男" else ""}>男</option>
-<option value="女" {"selected" if gender == "女" else ""}>女</option>
-</select>
-<label class="f">慢病情况（可多选）</label>
-{chronic_boxes}
-<label class="opt"><input type="checkbox" name="tags_none" value="1" {"checked" if tags_none else ""}>以上都没有</label>
-<label class="f">在服药物</label>
-<input type="text" name="meds" value="{html.escape(meds)}" placeholder="如：二甲双胍、缬沙坦（顿号或逗号分隔）">
-<label class="opt"><input type="checkbox" name="meds_none" value="1" {"checked" if meds_none else ""}>目前没有在服药物</label>
-<div class="hint">用药信息用于识别保健品/营养素与药物的冲突风险，我们不会据此给用药建议。</div>
-{metrics_html}
-<button type="submit">保存</button>
-</form></div></body></html>"""
-
+<h1>{title}</h1>
+<div class="sub">{subtitle}</div>
+{tabs_html}
+{body_inner}
+</div></body></html>"""
 
 @router.post("/profile", response_class=HTMLResponse)
 async def profile_save(request: Request, u: str = Query(""), sig: str = Query("")):
@@ -282,10 +448,14 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
             if comment is None:
                 comment = (payload.get("comments") or "").strip() or None
             if target == "relative":
+                # 表单上的姓名/年龄/性别属于亲属；缺省回退草稿报告字段
+                rel_name = (form.get("rel_name") or "").strip() or payload.get("patient_name")
+                rel_age = age if age is not None else payload.get("age")
+                rel_gender = gender or payload.get("gender")
                 entry = crepo.upsert_relative_archive(
                     u,
-                    age=payload.get("age"), gender=payload.get("gender"),
-                    name=payload.get("patient_name"),
+                    age=rel_age, gender=rel_gender,
+                    name=rel_name,
                     metrics=selected_dicts,
                     findings=payload.get("findings") or [],
                     exam_date=payload.get("exam_date"),

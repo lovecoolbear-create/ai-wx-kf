@@ -51,7 +51,10 @@ from shared.utils.meal_critique import (
     wants_photo_analysis, wants_photo_auto,
 )
 from shared.utils.claims import resolve_false_claims
-from shared.utils.report_text import compare_report_numbers, looks_like_health_report
+from shared.utils.report_text import (
+    compare_report_numbers, format_lab_report_brief, is_lab_report_overall_ask,
+    looks_like_body_comp_compare, looks_like_health_report,
+)
 from shared.utils.utterance_safety import (
     assess_critical, family_reading_ack, subject_is_self, symptom_topic,
     vague_exact_ask,
@@ -71,6 +74,9 @@ from .media.asr import VoiceAsr
 from .webhook.kf_client import KfClient, WeComKfApiError
 
 logger = logging.getLogger("pipeline")
+
+# 连发体检图合并窗口：窗口内后续 lab_report 并入同一挂起包/草稿，不重复发身份询问或预填提示
+LAB_REPORT_COALESCE_SEC = 120
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CURSOR_FILE = _PROJECT_ROOT / ".kf_cursor.json"
@@ -211,6 +217,8 @@ class KfPipeline:
         self._pending_confirm: dict[tuple[str, str], dict] = {}
         # 体检报告身份不符待选择：{(open_kfid, uid): {payload, mismatch, ...}}
         self._pending_report_identity: dict[tuple[str, str], dict] = {}
+        # 本人预填提示去重：{(open_kfid, uid): last_ack_ts}
+        self._recent_lab_report_ack: dict[tuple[str, str], float] = {}
         # 产品入库口令后等待照片：{(open_kfid, uid): expire_ts}
         self._product_ingest_wait: dict[tuple[str, str], float] = {}
         init_db()  # 开发期自动建表
@@ -352,26 +360,51 @@ class KfPipeline:
                     ReportExtraction, merge_report_payload, metrics_fingerprint,
                 )
                 from shared.utils.report_identity import identity_mismatch
+                key = (open_kfid, external_userid)
                 session = get_session()
                 try:
                     profile = ClientRepository(session).get_or_create(
                         external_userid, open_kfid)
-                    mismatch = identity_mismatch(profile, extraction)
                     repo = DraftRepository(session)
                     existing = repo.get_draft(external_userid)
                     payload = extraction.model_dump()
-                    # 身份不符：绝不写入本人草稿（防止年龄性别被覆盖）
-                    if mismatch is not None:
-                        key = (open_kfid, external_userid)
-                        # 连发多张不符报告：合并进挂起包，仍不落本人草稿
-                        prev = (self._pending_report_identity.get(key) or {}).get(
-                            "payload")
+
+                    # 已有身份询问挂起：后续连发图一律并入挂起包，不落本人草稿、
+                    # 不重复发询问（含无年龄性别的影像页）
+                    pending = self._pending_report_identity.get(key)
+                    if pending is not None:
+                        prev = pending.get("payload")
                         if prev and (prev.get("metrics") or prev.get("findings")):
                             payload = merge_report_payload(prev, payload)
                         else:
                             payload["comments"] = ""
                             payload["metrics_fp"] = metrics_fingerprint(
                                 payload.get("metrics") or [])
+                        mm = dict(pending.get("mismatch") or {})
+                        if payload.get("patient_name") and not mm.get("report_name"):
+                            mm["report_name"] = payload.get("patient_name")
+                        if payload.get("age") is not None and mm.get("report_age") is None:
+                            mm["report_age"] = payload.get("age")
+                        if payload.get("gender") and not mm.get("report_gender"):
+                            mm["report_gender"] = payload.get("gender")
+                        pending["payload"] = payload
+                        pending["mismatch"] = mm
+                        self._pending_report_identity[key] = pending
+                        self._log_incoming(
+                            open_kfid, external_userid,
+                            f"[体检报告-身份不符合并] {extraction.summary}", "image")
+                        logger.info(
+                            "连发报告已并入身份挂起包（不重复询问） -> %s metrics=%d",
+                            external_userid[:8],
+                            len(payload.get("metrics") or []))
+                        return
+
+                    mismatch = identity_mismatch(profile, extraction)
+                    # 身份不符：绝不写入本人草稿（防止年龄性别被覆盖）
+                    if mismatch is not None:
+                        payload["comments"] = ""
+                        payload["metrics_fp"] = metrics_fingerprint(
+                            payload.get("metrics") or [])
                         self._pending_report_identity[key] = {
                             "payload": payload,
                             "mismatch": {
@@ -383,7 +416,10 @@ class KfPipeline:
                                 "reasons": mismatch.reasons or [],
                             },
                             "open_kfid": open_kfid,
+                            "asked_at": time.time(),
                         }
+                        # 本人预填去重窗口作废（已改走身份分流）
+                        self._recent_lab_report_ack.pop(key, None)
                         reply = sm.REPORT_IDENTITY_ASK.format(
                             report_who=mismatch.report_who(),
                             profile_who=mismatch.profile_who(),
@@ -405,8 +441,7 @@ class KfPipeline:
                         payload["metrics_fp"] = metrics_fingerprint(
                             payload.get("metrics") or [])
                     # 清除可能残留的身份挂起
-                    self._pending_report_identity.pop(
-                        (open_kfid, external_userid), None)
+                    self._pending_report_identity.pop(key, None)
                     repo.save_draft(external_userid, open_kfid, payload)
                     expected_fp = payload.get("metrics_fp") or ""
                     # 评估基于合并后的指标，而非单张图
@@ -415,16 +450,32 @@ class KfPipeline:
                          if k in ReportExtraction.model_fields})
                 finally:
                     session.close()
-                reply = sm.REPORT_PREFILL_PROMPT.format(
-                    summary=payload.get("summary") or extraction.summary or "已识别主要指标",
-                    url=profile_url(external_userid))
                 self._log_incoming(open_kfid, external_userid,
                                    f"[体检报告] {extraction.summary}", "image")
-                self._send(open_kfid, external_userid, reply)
-                logger.info("体检报告预填草稿已生成 -> %s metrics=%d fp=%s",
-                            external_userid[:8],
-                            len(payload.get("metrics") or []),
-                            expected_fp)
+                now = time.time()
+                last_ack = self._recent_lab_report_ack.get(key)
+                skip_prompt = (
+                    last_ack is not None
+                    and (now - last_ack) < LAB_REPORT_COALESCE_SEC
+                )
+                if not skip_prompt:
+                    self._recent_lab_report_ack[key] = now
+                    reply = sm.REPORT_PREFILL_PROMPT.format(
+                        summary=payload.get("summary") or extraction.summary
+                        or "已识别主要指标",
+                        url=profile_url(external_userid))
+                    self._send(open_kfid, external_userid, reply)
+                    logger.info(
+                        "体检报告预填草稿已生成 -> %s metrics=%d fp=%s",
+                        external_userid[:8],
+                        len(payload.get("metrics") or []),
+                        expected_fp)
+                else:
+                    logger.info(
+                        "连发报告已合并草稿，跳过重复预填提示 -> %s metrics=%d fp=%s",
+                        external_userid[:8],
+                        len(payload.get("metrics") or []),
+                        expected_fp)
                 # AI 评估异步补：不阻塞回执，后台生成后写回草稿（带指纹防竞态）
                 asyncio.create_task(
                     self._fill_report_comments(
@@ -1173,15 +1224,6 @@ class KfPipeline:
                 session, profile, open_kfid, external_userid, text, msgid)
             if gated:
                 return gated
-            if looks_like_health_report(text):
-                return self._report_compare_reply(
-                    session, profile, open_kfid, external_userid, text)
-
-            # 情绪 / 生活场景轻量标签 → 影子档案（不挡主链路）
-            try:
-                self._mirror_life_tags(external_userid, text)
-            except Exception:
-                logger.exception("生活标签写入失败 -> %s", external_userid[:8])
 
             # 模糊意图待确认（先问再记）：yes 落库 / no 跳过 / 无关则取消挂起继续
             # 用药/诊断/急救句不在这里返回，否则闸门看不到
@@ -1189,11 +1231,14 @@ class KfPipeline:
             user_line = user_text_only(texts) or text
             redline_now = input_redline_kind(user_line)
 
-            # 体检报告身份不符三选一
+            # 体检报告身份不符三选一（须在体成分对比闸之前，避免「整体分析」被 BMI 空回执截走）
             pending_ri = self._pending_report_identity.get(key)
             if pending_ri is not None and not redline_now:
                 from shared.utils.report_identity import report_identity_choice
                 choice = report_identity_choice(text)
+                # 「整体分析这份体检报告」在挂起态视作只解读
+                if choice is None and is_lab_report_overall_ask(text):
+                    choice = "analyze_only"
                 if choice is None:
                     # 未选：保留挂起，轻提示；当前句若像普通闲聊则继续链路
                     if len((text or "").strip()) <= 20:
@@ -1216,6 +1261,25 @@ class KfPipeline:
                         msglog.log(open_kfid, external_userid, "out", reply,
                                    gate_action=f"report_identity_{choice}")
                         return reply
+
+            # 化验/体检整体分析：用挂起包或草稿指标，绝不走体成分空 BMI 模板
+            if is_lab_report_overall_ask(text) and not redline_now:
+                overall = self._lab_report_overall_reply(
+                    session, profile, open_kfid, external_userid, text,
+                    pending_ri=self._pending_report_identity.get(key))
+                if overall:
+                    return overall
+
+            # 体成分数字对比（须有体重/BMI/体脂读数或体成分强词）；不含化验单整体解读
+            if looks_like_body_comp_compare(text):
+                return self._report_compare_reply(
+                    session, profile, open_kfid, external_userid, text)
+
+            # 情绪 / 生活场景轻量标签 → 影子档案（不挡主链路）
+            try:
+                self._mirror_life_tags(external_userid, text)
+            except Exception:
+                logger.exception("生活标签写入失败 -> %s", external_userid[:8])
 
             pending_c = self._pending_confirm.pop(key, None)
             if pending_c is not None and not redline_now:
@@ -2244,6 +2308,57 @@ class KfPipeline:
 
     # ---------- 发送 ----------
 
+
+    def _lab_report_overall_reply(
+        self, session, profile, open_kfid: str, external_userid: str, text: str,
+        *, pending_ri: dict | None = None,
+    ) -> str | None:
+        """整体分析体检报告：优先用身份挂起包 / 档案草稿里的指标与评估。
+
+        有内容才拦截；没有报告上下文则返回 None，让理解层继续。
+        绝不调用 compare_report_numbers（那是体成分读数模板）。
+        """
+        payload = None
+        if pending_ri and isinstance(pending_ri.get("payload"), dict):
+            payload = pending_ri["payload"]
+        if payload is None or not (
+                payload.get("metrics") or payload.get("findings")
+                or (payload.get("comments") or "").strip()):
+            draft = DraftRepository(session).get_draft(external_userid)
+            if draft is not None and isinstance(draft.payload, dict):
+                payload = draft.payload
+        if not payload:
+            return None
+        if not (payload.get("metrics") or payload.get("findings")
+                or (payload.get("comments") or "").strip()
+                or (payload.get("summary") or "").strip()):
+            return None
+
+        comments = (payload.get("comments") or "").strip()
+        if not comments and (payload.get("metrics") or payload.get("findings")):
+            try:
+                from ai_platform.understand.health_comments import HealthCommenter
+                from ai_platform.understand.report_ocr import ReportExtraction
+                ext = ReportExtraction.model_validate(
+                    {k: v for k, v in payload.items()
+                     if k in ReportExtraction.model_fields})
+                comments = (HealthCommenter().generate(ext) or "").strip()
+                if comments:
+                    payload = dict(payload)
+                    payload["comments"] = comments
+            except Exception as e:
+                logger.warning("整体分析评估生成失败: %s", e)
+
+        body = format_lab_report_brief(payload)
+        if not body:
+            return None
+        reply = ("按您这份体检报告整理如下（只对照已识别项目，不做诊断）：\n" + body)
+        MessageLogRepository(session).log(
+            open_kfid, external_userid, "out", reply,
+            gate_action="lab_report_overall")
+        logger.info("体检报告整体分析 -> %s metrics=%d",
+                    external_userid[:8], len(payload.get("metrics") or []))
+        return reply
 
     def _resolve_report_identity(
         self, open_kfid: str, external_userid: str, profile, clients,
