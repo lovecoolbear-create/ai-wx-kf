@@ -18,6 +18,10 @@ from .kf_client import AccessTokenManager, KfClient
 from .routes import create_app
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# 企微 corpsecret / access_token、H5 sig 等查询参数不得明文进 journald
+from shared.utils.log_redact import install_log_redaction  # noqa: E402
+
+install_log_redaction()
 logger = logging.getLogger("gateway")
 
 
