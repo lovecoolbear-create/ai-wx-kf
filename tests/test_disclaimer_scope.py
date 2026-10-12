@@ -160,3 +160,53 @@ def test_gate_strips_education_keeps_advice():
     r2 = gate.run("鱼油怎么吃", adv, CLIENT_FULL)
     assert r2.action == GateAction.ALLOW
     assert SUPPLEMENT_DISCLAIMER in r2.reply
+
+# ---- 2026-10-12：通识/食材科普剥离「通用健康知识」收尾 ----
+
+def test_strip_artichoke_generic_knowledge():
+    """朝鲜蓟类食材科普：去掉「这是通用健康知识」+档案空项+开脱前言。"""
+    raw = "朝鲜蓟是什么，对身体有什么功效？"
+    draft = (
+        "朝鲜蓟是一种原产于地中海地区的多年生草本植物，食用部位主要是未开放的花苞。\n"
+        "· 富含菊粉，有助于支持肠道有益菌生长；\n"
+        "· 含绿原酸、木犀草素等，具有抗氧化潜力。\n\n"
+        "这是通用健康知识。你档案里暂无慢病和用药记录，如想尝试加入日常饮食，"
+        "建议从少量开始，观察身体反应。"
+        "需要说明的是：以上不构成对你个人是否适合食用或是否有特定健康获益的判断。"
+    )
+    out = strip_unwarranted_supplement_disclaimer(draft, raw)
+    assert "通用健康知识" not in out
+    assert "档案里暂无" not in out
+    assert "需要说明的是" not in out
+    assert "不构成" not in out
+    assert "菊粉" in out
+
+
+def test_strip_ni_variant_hedge():
+    """开脱前言用「你」也能剥（终审常把您改成你）。"""
+    raw = "鱼油有什么作用"
+    draft = (
+        "鱼油含Omega-3。\n"
+        "需要说明的是：以上不构成对你个人是否适合补充的判断。"
+    )
+    out = strip_unwarranted_supplement_disclaimer(draft, raw)
+    assert "需要说明的是" not in out
+    assert "不构成" not in out
+    assert "Omega-3" in out
+
+
+def test_strip_short_generic_advice_tail():
+    """短句「这是通用建议，完善档案后…」也要剥。"""
+    raw = "多喝水好吗"
+    draft = "适量饮水有助代谢。\n\n这是通用建议，完善档案后我能给得更准。"
+    out = strip_unwarranted_supplement_disclaimer(draft, raw)
+    assert "这是通用建议" not in out
+    assert "完善档案后" not in out
+    assert "饮水" in out
+
+
+def test_keep_disclaimer_still_on_dosage_after_generic_fix():
+    raw = "鱼油怎么吃"
+    draft = "建议每天吃一粒鱼油，随餐服用。" + SUPPLEMENT_DISCLAIMER
+    out = strip_unwarranted_supplement_disclaimer(draft, raw)
+    assert SUPPLEMENT_DISCLAIMER in out

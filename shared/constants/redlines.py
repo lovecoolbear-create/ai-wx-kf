@@ -292,16 +292,27 @@ def supplement_usage_recommended(draft: str, raw_text: str = "") -> bool:
 
 
 # 模型常在纯科普末尾自己贴上的免责/开脱句（闸门不追加时也要清掉）
+# 你/您 都要盖：终审常把「您」改成「你」
 _SUPPLEMENT_HEDGE_RE = re.compile(
-    r"(?:需要说明的是|需要注意的是|需要指出的是)[：:][^。\n]{0,80}"
-    r"不构成对您个人是否[^。\n]{0,40}判断[。.]?"
-    r"|(?:这只是|以上仅为|仅为)[^。\n]{0,30}(?:科普|一般信息|普遍规律)[^。\n]{0,40}"
+    r"(?:需要说明的是|需要注意的是|需要指出的是)[：:][^。\n]{0,100}"
+    r"不构成对[你您]个人是否[^。\n]{0,60}判断[。.]?"
+    r"|(?:这只是|以上仅为|仅为)[^。\n]{0,30}(?:科普|一般信息|普遍规律|健康知识)[^。\n]{0,40}"
     r"(?:不构成|不能替代)[^。\n]{0,40}(?:建议|判断|医疗)[。.]?"
+)
+
+# 「这是通用健康知识。你档案里暂无…」整段收尾（食材/通识科普常见脚本感）
+_GENERIC_KNOWLEDGE_TAIL_RE = re.compile(
+    r"(?:\n\s*)?这是通用(?:健康)?(?:知识|建议|常识)[。.]?"
+    r"(?:[^\n]*?(?:档案里暂无|完善档案后)[^\n]*)?"
+    r"(?:\n?\s*(?:需要说明的是|需要注意的是|需要指出的是)[：:][^\n]*"
+    r"不构成对[你您]个人[^\n]*判断[。.]?)?"
+    r"|"
+    r"(?:\n\s*)?这是通用建议[，,]完善档案后[^。\n]{0,40}[。.]?"
 )
 
 
 def strip_unwarranted_supplement_disclaimer(reply: str, raw_text: str = "") -> str:
-    """纯科普时去掉模型自贴的长期服用免责声明和开脱前言。
+    """纯科普时去掉模型自贴的长期服用免责声明、开脱前言与「通用知识」收尾。
 
     真正给出服用/推荐/剂量建议时不动；那条短免责声明仍由闸门按需追加。
     """
@@ -320,6 +331,7 @@ def strip_unwarranted_supplement_disclaimer(reply: str, raw_text: str = "") -> s
         cleaned,
     )
     cleaned = _SUPPLEMENT_HEDGE_RE.sub("", cleaned)
+    cleaned = _GENERIC_KNOWLEDGE_TAIL_RE.sub("", cleaned)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     cleaned = cleaned.strip(" \t\n；;，,")
