@@ -346,23 +346,45 @@ class KfPipeline:
                     self._track_buffered(open_kfid)
                     return
             if extraction is not None and extraction.doc_kind == "lab_report":
+                from ai_platform.understand.report_ocr import (
+                    ReportExtraction, merge_report_payload, metrics_fingerprint,
+                )
                 session = get_session()
                 try:
-                    DraftRepository(session).save_draft(
-                        external_userid, open_kfid, extraction.model_dump())
+                    repo = DraftRepository(session)
+                    existing = repo.get_draft(external_userid)
+                    payload = extraction.model_dump()
+                    if existing is not None and (existing.payload or {}).get("metrics"):
+                        # 同客户连发多张报告：合并指标，避免后一张覆盖前一张后
+                        # 异步评估写回错位（代谢文案 + 影像尺寸核对表）
+                        payload = merge_report_payload(existing.payload, payload)
+                    else:
+                        payload["comments"] = ""
+                        payload["metrics_fp"] = metrics_fingerprint(
+                            payload.get("metrics") or [])
+                    repo.save_draft(external_userid, open_kfid, payload)
+                    expected_fp = payload.get("metrics_fp") or ""
+                    # 评估基于合并后的指标，而非单张图
+                    comment_ext = ReportExtraction.model_validate(
+                        {k: v for k, v in payload.items()
+                         if k in ReportExtraction.model_fields})
                 finally:
                     session.close()
                 reply = sm.REPORT_PREFILL_PROMPT.format(
-                    summary=extraction.summary or "已识别主要指标",
+                    summary=payload.get("summary") or extraction.summary or "已识别主要指标",
                     url=profile_url(external_userid))
                 self._log_incoming(open_kfid, external_userid,
                                    f"[体检报告] {extraction.summary}", "image")
                 self._send(open_kfid, external_userid, reply)
-                logger.info("体检报告预填草稿已生成 -> %s metrics=%d",
-                            external_userid[:8], len(extraction.metrics))
-                # AI 评估异步补：不阻塞回执，后台生成后写回草稿
+                logger.info("体检报告预填草稿已生成 -> %s metrics=%d fp=%s",
+                            external_userid[:8],
+                            len(payload.get("metrics") or []),
+                            expected_fp)
+                # AI 评估异步补：不阻塞回执，后台生成后写回草稿（带指纹防竞态）
                 asyncio.create_task(
-                    self._fill_report_comments(external_userid, open_kfid, extraction))
+                    self._fill_report_comments(
+                        external_userid, open_kfid, comment_ext,
+                        expected_fp=expected_fp))
                 return
             # 顾问账号：若图是产品包装（即使没说口令）也进待确认
             session = get_session()
@@ -2149,11 +2171,16 @@ class KfPipeline:
     # ---------- 发送 ----------
 
     async def _fill_report_comments(self, external_userid: str, open_kfid: str,
-                                    extraction) -> None:
-        """异步生成 AI 健康评估并写回草稿（S17 回执不等待 LLM 第二次调用）"""
+                                    extraction, expected_fp: str = "") -> None:
+        """异步生成 AI 健康评估并写回草稿（S17 回执不等待 LLM 第二次调用）。
+
+        expected_fp：生成时所依据的 metrics 指纹。写回时若草稿已被更新的报告合并/
+        覆盖（指纹变化），丢弃本次评估，避免「生化文案盖到 CT 核对表」错位。
+        """
         import asyncio as _aio
         try:
             from ai_platform.understand.health_comments import HealthCommenter
+            from ai_platform.understand.report_ocr import metrics_fingerprint
             comments = await _aio.to_thread(HealthCommenter().generate, extraction)
             if not comments:
                 return
@@ -2164,9 +2191,18 @@ class KfPipeline:
                 if draft is None:  # 客户已确认并清空草稿
                     return
                 payload = dict(draft.payload or {})
+                current_fp = (payload.get("metrics_fp")
+                              or metrics_fingerprint(payload.get("metrics") or []))
+                if expected_fp and current_fp != expected_fp:
+                    logger.info(
+                        "跳过过期健康评估写回 -> %s expected=%s current=%s",
+                        external_userid[:8], expected_fp, current_fp)
+                    return
                 payload["comments"] = comments
+                payload["metrics_fp"] = current_fp
                 repo.save_draft(external_userid, open_kfid, payload)
-                logger.info("AI 健康评估已写回草稿 -> %s", external_userid[:8])
+                logger.info("AI 健康评估已写回草稿 -> %s fp=%s",
+                            external_userid[:8], current_fp)
             finally:
                 session.close()
         except Exception as e:

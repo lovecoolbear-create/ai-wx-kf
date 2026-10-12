@@ -759,7 +759,7 @@ class MessageLogRepository:
 
 
 class DraftRepository:
-    """S17 体检报告预填草稿（每人至多一份，新报告覆盖旧草稿）"""
+    """S17 体检报告预填草稿（每人至多一份；连发多张时由 pipeline 合并指标后写入）"""
 
     def __init__(self, session: Session):
         self.s = session

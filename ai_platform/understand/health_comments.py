@@ -24,13 +24,24 @@ _SYSTEM_PROMPT = """你是一名谨慎的营养师助理。根据客户体检报
 1. 只做一般性健康解读与生活方式建议，不做疾病诊断、不评估病情严重程度、不提及具体药物。
 2. 遇到明显异常指标，提示「建议咨询医生复查确认」。
 3. 语气友好、通俗，客户非医学专业人士。
-4. 严格按以下结构输出（纯文本，不要 markdown 符号，不要序号之外的格式）：
+4. **只能提及下方「体检指标」列表中实际出现的项目**；禁止编造或提及未列出的指标（例如列表没有血糖/血脂时，不得写空腹血糖、胆固醇、甘油三酯、低密度脂蛋白等）。
+5. 严格按以下结构输出（纯文本，不要 markdown 符号，不要序号之外的格式）：
 
-【初步评估】1-3 句话概括整体情况，点出需要关注的指标。
-【饮食建议】2-3 条具体可执行的建议。
+【初步评估】1-3 句话概括整体情况，点出需要关注的指标（必须来自列表）。
+【饮食建议】2-3 条具体可执行的建议（须与列出的指标相关）。
 【运动与生活方式】1-2 条建议。
 
 总长度控制在 200 字以内。指标若全部正常，简短肯定并给 1-2 条保持性建议。"""
+
+# 若评估文案点名这些指标，则 metrics brief 中必须能对上；否则视为幻觉，丢弃整段评估。
+_CLAIM_TERMS = (
+    "空腹血糖", "餐后血糖", "血糖", "糖化血红蛋白", "糖化",
+    "总胆固醇", "甘油三酯", "低密度脂蛋白", "高密度脂蛋白",
+    "尿酸", "收缩压", "舒张压", "血压",
+    "白细胞", "红细胞", "血红蛋白", "血小板",
+    "谷丙", "谷草", "ALT", "AST", "肌酐", "尿素氮",
+    "CA19-9", "甲胎蛋白", "癌胚抗原",
+)
 
 
 def advice_state(payload: dict | None) -> str:
@@ -66,6 +77,29 @@ def _metrics_brief(extraction) -> str:
             seg += " ↓偏低"
         lines.append(seg)
     return "\n".join(lines)
+
+
+def comments_grounded(text: str, brief: str) -> bool:
+    """True if comments do not name high-risk lab terms absent from the metrics brief.
+
+    Imaging-only drafts (cyst sizes etc.) must not get metabolic boilerplate.
+    """
+    if not (text or "").strip():
+        return False
+    corpus = f"{brief or ''}"
+    # also allow matching against raw metric type tokens embedded in brief
+    for term in _CLAIM_TERMS:
+        if term in text and term not in corpus:
+            # 「血糖」alone: allow if 空腹血糖/餐后血糖 present in corpus
+            if term == "血糖" and ("空腹血糖" in corpus or "餐后血糖" in corpus):
+                continue
+            if term == "血压" and ("收缩压" in corpus or "舒张压" in corpus):
+                continue
+            if term == "糖化" and "糖化血红蛋白" in corpus:
+                continue
+            logger.info("健康评估未接地，丢弃：提及「%s」但指标列表无此项目", term)
+            return False
+    return True
 
 
 class HealthCommenter:
@@ -106,4 +140,7 @@ class HealthCommenter:
             return None
         if not text:
             return None
-        return text[:600]  # 硬上限防刷屏
+        text = text[:600]  # 硬上限防刷屏
+        if not comments_grounded(text, brief):
+            return None
+        return text
