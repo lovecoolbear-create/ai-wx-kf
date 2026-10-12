@@ -1,10 +1,12 @@
 """报告身份不符闸门 + 亲属档容量 + 选择解析（无 DashScope）"""
 from __future__ import annotations
 
+import asyncio
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+from ai_platform.understand.report_ocr import ReportExtraction, ReportMetric
 from shared.utils.report_identity import (
     MAX_RELATIVES,
     can_accept_relative,
@@ -183,3 +185,424 @@ def test_full_relative_keeps_pending_then_analyze_only(monkeypatch):
         assert DraftRepository(s).get_draft(user) is None
     finally:
         s.close()
+
+
+
+class _FakeKf:
+    def __init__(self):
+        self.sent = []
+
+    def trans_service_state(self, *a, **k):
+        pass
+
+    def send_text(self, u, k, c):
+        self.sent.append(c)
+
+    def get_media(self, media_id):
+        return b"fake-image-bytes"
+
+
+class _SeqExtractor:
+    def __init__(self, items):
+        self._items = list(items)
+
+    def extract(self, image_bytes):
+        return self._items.pop(0)
+
+
+def _ext(summary, *, age=70, gender="男", name="张华斌", metrics=None, findings=None):
+    return ReportExtraction(
+        doc_kind="lab_report",
+        patient_name=name,
+        age=age,
+        gender=gender,
+        metrics=metrics or [
+            ReportMetric(
+                type="blood_glucose", name="空腹血糖", value=9.0,
+                unit="mmol/L", category="biochem", flag="H",
+            ),
+        ],
+        findings=findings or [],
+        summary=summary,
+    )
+
+
+def test_three_mismatch_images_ask_once(monkeypatch):
+    """连发三张身份不符体检图：只问一次，指标合并进同一挂起包。"""
+    from ai_platform.understand.understander import Understander
+    from gateway.pipeline import CursorStore, KfPipeline
+    from persistence import db
+    from persistence.repositories import ClientRepository, DraftRepository
+    from shared.constants import service_messages as sm
+
+    workdir = tempfile.mkdtemp(prefix="t_ri_dedupe_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    db.reset_for_tests()
+    db.init_db()
+
+    page1 = _ext("生化检验：空腹血糖偏高", metrics=[
+        ReportMetric(type="blood_glucose", name="空腹血糖", value=9.09,
+                     unit="mmol/L", category="biochem", flag="H"),
+    ])
+    page2 = _ext("上腹部CT", age=70, gender="男", name="张华斌", metrics=[
+        ReportMetric(type="other", name="肝内囊性低密度灶长径", value=20.0,
+                     unit="mm", category="other"),
+    ], findings=["肝囊肿"])
+    page3 = ReportExtraction(
+        doc_kind="lab_report", patient_name=None, age=None, gender=None,
+        metrics=[
+            ReportMetric(type="other", name="双肾囊性低密度灶较大者长径",
+                         value=40.0, unit="mm", category="other"),
+        ],
+        findings=["双肾囊性灶"],
+        summary="CT续页",
+    )
+
+    kf = _FakeKf()
+    understander = Understander(api_key="")
+    pipe = KfPipeline(
+        kf=kf, understander=understander,
+        report_extractor=_SeqExtractor([page1, page2, page3]),
+        cursor_store=CursorStore(Path(workdir) / "c.json"))
+
+    async def _noop(*a, **k):
+        return None
+    monkeypatch.setattr(pipe, "_fill_report_comments", _noop)
+
+    user, open_kf = "u_zhb", "kf1"
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(user, open_kf, sm.CONSENT_VERSION)
+        # 档案 45 男，报告 70 男 → 年龄差触发身份不符
+        ClientRepository(s).update_profile(user, open_kf, age=45, gender="男")
+    finally:
+        s.close()
+
+    for i in range(3):
+        msg = {
+            "msgtype": "image", "origin": 3, "external_userid": user,
+            "msgid": f"img{i}", "image": {"media_id": f"m{i}"},
+        }
+        asyncio.run(pipe._process_msg(open_kf, msg))
+
+    asks = [c for c in kf.sent if c.startswith("这份报告上的信息")]
+    assert len(asks) == 1, kf.sent
+    assert "张华斌" in asks[0] and "70" in asks[0] and "45" in asks[0]
+
+    key = (open_kf, user)
+    assert key in pipe._pending_report_identity
+    pending = pipe._pending_report_identity[key]["payload"]
+    names = {m["name"] for m in pending.get("metrics") or []}
+    assert "空腹血糖" in names
+    assert "肝内囊性低密度灶长径" in names
+    assert "双肾囊性低密度灶较大者长径" in names
+    findings = pending.get("findings") or []
+    assert "肝囊肿" in findings and "双肾囊性灶" in findings
+
+    s = db.get_session()
+    try:
+        # 绝不落本人草稿
+        assert DraftRepository(s).get_draft(user) is None
+        p = ClientRepository(s).get_or_create(user, open_kf)
+        assert p.age == 45 and p.gender == "男"
+    finally:
+        s.close()
+
+
+def test_matching_lab_reports_one_prefill(monkeypatch):
+    """本人匹配时连发两张：只发一次预填链接，草稿合并。"""
+    from ai_platform.understand.understander import Understander
+    from gateway.pipeline import CursorStore, KfPipeline, LAB_REPORT_COALESCE_SEC
+    from persistence import db
+    from persistence.repositories import ClientRepository, DraftRepository
+    from shared.constants import service_messages as sm
+
+    workdir = tempfile.mkdtemp(prefix="t_ri_prefill_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    db.reset_for_tests()
+    db.init_db()
+
+    a = _ext("生化", age=45, gender="男", name="本人", metrics=[
+        ReportMetric(type="blood_glucose", name="空腹血糖", value=5.2,
+                     unit="mmol/L", category="biochem", flag="N"),
+    ])
+    b = _ext("血脂", age=45, gender="男", name="本人", metrics=[
+        ReportMetric(type="blood_lipid_tc", name="总胆固醇", value=4.8,
+                     unit="mmol/L", category="biochem", flag="N"),
+    ])
+
+    kf = _FakeKf()
+    pipe = KfPipeline(
+        kf=kf, understander=Understander(api_key=""),
+        report_extractor=_SeqExtractor([a, b]),
+        cursor_store=CursorStore(Path(workdir) / "c.json"))
+
+    async def _noop(*a, **k):
+        return None
+    monkeypatch.setattr(pipe, "_fill_report_comments", _noop)
+
+    user, open_kf = "u_self", "kf1"
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(user, open_kf, sm.CONSENT_VERSION)
+        ClientRepository(s).update_profile(user, open_kf, age=45, gender="男")
+    finally:
+        s.close()
+
+    for i in range(2):
+        msg = {
+            "msgtype": "image", "origin": 3, "external_userid": user,
+            "msgid": f"p{i}", "image": {"media_id": f"m{i}"},
+        }
+        asyncio.run(pipe._process_msg(open_kf, msg))
+
+    prefills = [c for c in kf.sent if "预填了健康档案" in c or "识别到您的体检报告" in c]
+    assert len(prefills) == 1, kf.sent
+    assert LAB_REPORT_COALESCE_SEC >= 60
+
+    s = db.get_session()
+    try:
+        draft = DraftRepository(s).get_draft(user)
+        assert draft is not None
+        names = {m["name"] for m in (draft.payload or {}).get("metrics") or []}
+        assert "空腹血糖" in names and "总胆固醇" in names
+    finally:
+        s.close()
+
+
+
+def test_relative_h5_shows_report_identity_hides_owner(monkeypatch):
+    """亲属档 H5：表单身份是报告就诊人，不展示本人年龄/慢病/用药。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from h5.routes import router as h5_router
+    from h5.sign import sign_uid
+    from persistence import db
+    from persistence.repositories import ClientRepository, DraftRepository
+    from shared.constants import service_messages as sm
+
+    workdir = tempfile.mkdtemp(prefix="t_ri_h5_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.setenv("PROFILE_LINK_SECRET", "test-only-secret")
+    db.reset_for_tests()
+    db.init_db()
+
+    user = "u_rel_h5"
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(user, "kf1", sm.CONSENT_VERSION)
+        ClientRepository(s).update_profile(user, "kf1", age=45, gender="男",
+                                           tags=["高血压"], tags_confirmed=True,
+                                           meds=["缬沙坦"], meds_confirmed=True)
+        DraftRepository(s).save_draft(user, "kf1", {
+            "doc_kind": "lab_report",
+            "archive_target": "relative",
+            "patient_name": "张华斌",
+            "age": 70,
+            "gender": "男",
+            "exam_date": "2025-01-10",
+            "summary": "生化检验：空腹血糖偏高",
+            "metrics": [{
+                "type": "blood_glucose", "name": "空腹血糖", "value": 9.09,
+                "unit": "mmol/L", "category": "biochem", "ref_range": "3.9-6.1",
+                "flag": "H",
+            }],
+            "findings": [],
+            "comments": "",
+        })
+    finally:
+        s.close()
+
+    app = FastAPI()
+    app.include_router(h5_router)
+    client = TestClient(app)
+    sig = sign_uid(user)
+    r = client.get(f"/h5/profile?u={user}&sig={sig}")
+    assert r.status_code == 200
+    assert "完善亲属健康档案" in r.text
+    assert "亲属身份（可改）" in r.text
+    assert 'name="rel_name"' in r.text and "张华斌" in r.text
+    assert 'value="70"' in r.text
+    assert "不会改动" in r.text and ("本人" in r.text or "我的" in r.text)
+    # Tab：我的 / 亲属
+    assert ">我的<" in r.text and ">亲属<" in r.text
+    assert "tab=relative" in r.text and "tab=self" in r.text
+    assert 'class="tab on"' in r.text  # 默认落在亲属
+    # 本人画像不得出现在亲属可编辑区
+    assert "缬沙坦" not in r.text
+    assert 'name="tags"' not in r.text
+    assert 'name="meds"' not in r.text
+    assert "保存到亲属档" in r.text
+    # 本人 45 不应作为年龄输入值（亲属页）
+    assert 'value="45"' not in r.text
+
+    # 切到「我的」：只读本人，年龄 45，不出现亲属年龄输入 70 作为可编辑本人框
+    r_self = client.get(f"/h5/profile?u={user}&sig={sig}&tab=self")
+    assert r_self.status_code == 200
+    assert "只读" in r_self.text or "我的身份" in r_self.text
+    assert "45" in r_self.text
+    assert 'name="rel_name"' not in r_self.text
+    assert 'name="tags"' not in r_self.text  # 亲属写档中本人页不开放改档
+
+    # POST：改亲属年龄，本人画像不变
+    r = client.post(
+        f"/h5/profile?u={user}&sig={sig}",
+        data={
+            "rel_name": "张华斌",
+            "age": "71",
+            "gender": "男",
+            "m0_on": "1", "m0_value": "9.09", "m0_type": "blood_glucose",
+            "m0_unit": "mmol/L", "m0_name": "空腹血糖",
+        },
+    )
+    assert r.status_code == 200
+    assert "亲属档" in r.text
+    s = db.get_session()
+    try:
+        p = ClientRepository(s).get_or_create(user, "kf1")
+        assert p.age == 45 and p.gender == "男"
+        assert p.tags == ["高血压"] and p.meds == ["缬沙坦"]
+        rels = ClientRepository(s).list_relatives(user)
+        assert len(rels) == 1
+        assert rels[0]["name"] == "张华斌"
+        assert rels[0]["age"] == 71
+        assert rels[0]["gender"] == "男"
+        assert DraftRepository(s).get_draft(user) is None
+    finally:
+        s.close()
+
+
+def test_overall_analysis_uses_draft_not_bmi(monkeypatch):
+    """「整体分析体检报告」走草稿指标，不回体成分空 BMI。"""
+    from ai_platform.understand.understander import Understander
+    from gateway.pipeline import CursorStore, KfPipeline
+    from persistence import db
+    from persistence.repositories import ClientRepository, DraftRepository
+    from shared.constants import service_messages as sm
+    from shared.utils.report_text import (
+        is_lab_report_overall_ask, looks_like_body_comp_compare,
+    )
+
+    ask = "我想让你整体分析下这份体检报告"
+    assert is_lab_report_overall_ask(ask)
+    assert not looks_like_body_comp_compare(ask)
+
+    workdir = tempfile.mkdtemp(prefix="t_ri_overall_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    db.reset_for_tests()
+    db.init_db()
+
+    user, open_kf = "u_overall", "kf1"
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(user, open_kf, sm.CONSENT_VERSION)
+        ClientRepository(s).update_profile(user, open_kf, age=45, gender="男")
+        DraftRepository(s).save_draft(user, open_kf, {
+            "doc_kind": "lab_report",
+            "patient_name": "张华斌",
+            "age": 70,
+            "gender": "男",
+            "summary": "生化检验：空腹血糖偏高",
+            "metrics": [{
+                "type": "blood_glucose", "name": "空腹血糖", "value": 9.09,
+                "unit": "mmol/L", "category": "biochem", "ref_range": "3.9-6.1",
+                "flag": "H",
+            }],
+            "findings": ["肝内囊性低密度灶"],
+            "comments": "【初步评估】空腹血糖偏高，建议复查明日饮食。",
+        })
+    finally:
+        s.close()
+
+    kf = _FakeKf()
+    pipe = KfPipeline(
+        kf=kf, understander=Understander(api_key=""),
+        cursor_store=CursorStore(Path(workdir) / "c.json"))
+    reply = pipe._reply([ask], open_kf, user, "ov1")
+    assert "BMI" not in reply and "体脂" not in reply
+    assert "图里没有对上体重" not in reply
+    assert "9.09" in reply or "空腹血糖" in reply
+    assert "肝内囊性" in reply or "初步评估" in reply
+
+
+def test_overall_ask_while_pending_is_analyze_only(monkeypatch):
+    """身份挂起时说整体分析 → 只解读，不落本人草稿。"""
+    from ai_platform.understand.understander import Understander
+    from gateway.pipeline import CursorStore, KfPipeline
+    from persistence import db
+    from persistence.repositories import ClientRepository, DraftRepository
+    from shared.constants import service_messages as sm
+
+    workdir = tempfile.mkdtemp(prefix="t_ri_ov_pending_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    db.reset_for_tests()
+    db.init_db()
+
+    user, open_kf = "u_ov_p", "kf1"
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(user, open_kf, sm.CONSENT_VERSION)
+        ClientRepository(s).update_profile(user, open_kf, age=45, gender="男")
+    finally:
+        s.close()
+
+    kf = _FakeKf()
+    pipe = KfPipeline(
+        kf=kf, understander=Understander(api_key=""),
+        cursor_store=CursorStore(Path(workdir) / "c.json"))
+    pipe._pending_report_identity[(open_kf, user)] = {
+        "payload": {
+            "doc_kind": "lab_report",
+            "patient_name": "张华斌",
+            "age": 70,
+            "gender": "男",
+            "summary": "空腹血糖偏高",
+            "metrics": [{
+                "type": "blood_glucose", "name": "空腹血糖", "value": 9.09,
+                "unit": "mmol/L", "flag": "H",
+            }],
+            "findings": ["双肾囊性灶"],
+            "comments": "【初步评估】血糖偏高需关注。",
+        },
+        "mismatch": {
+            "profile_age": 45, "profile_gender": "男",
+            "report_age": 70, "report_gender": "男",
+            "report_name": "张华斌", "reasons": ["年龄 45 vs 70"],
+        },
+        "open_kfid": open_kf,
+        "asked_at": 0,
+    }
+    reply = pipe._reply(["我想让你整体分析下这份体检报告"], open_kf, user, "ov2")
+    assert sm.REPORT_ANALYZE_ONLY_PREFIX in reply or "不写入" in reply
+    assert "BMI" not in reply and "图里没有对上体重" not in reply
+    assert "9.09" in reply or "血糖" in reply or "初步评估" in reply
+    assert (open_kf, user) not in pipe._pending_report_identity
+    s = db.get_session()
+    try:
+        assert DraftRepository(s).get_draft(user) is None
+        p = ClientRepository(s).get_or_create(user, open_kf)
+        assert p.age == 45
+    finally:
+        s.close()
+
+
+def test_body_comp_compare_still_works():
+    from shared.utils.report_text import (
+        compare_report_numbers, looks_like_body_comp_compare,
+        looks_like_health_report,
+    )
+    batch = "\n".join([
+        "[图片] 2026-10-08 体重 70.2 BMI 24.1 体脂率 28.5 内脏脂肪 10",
+        "[图片] 2026-10-09 体重 69.8 BMI 23.9 体脂率 28.1 内脏脂肪 9",
+        "[图片] 今天 体重 69.4 BMI 23.8 体脂率 27.6 内脏脂肪 9",
+        "这个从上到下是三天前，10/08、10/09和今天的，帮我梳理一下对比",
+    ])
+    assert looks_like_health_report(batch)
+    assert looks_like_body_comp_compare(batch)
+    compared = compare_report_numbers(batch)
+    assert "70.2" in compared and "69.4" in compared
