@@ -156,22 +156,31 @@ def rule_fallback_critique(
         head = "已收到这张图。" if logged else "从照片看，"
         return head + "和健康相关的信息有限；若要记账，直接说是饮食还是运动就行。"
     desc = (meal_desc or "").strip() or "这餐"
+    # 更正后重算只认客户改过的菜名，避免「糙米饭」又被关键字收成「米饭」
+    named_meal = re.search(r"客户更正后的这餐[:：]\s*([^。\n]+)", desc)
     veg = _hits(desc, _VEG)
     protein = _hits(desc, _PROTEIN)
     starch = _hits(desc, _STARCH)
     oily = _hits(desc, _OILY)
     soup = _hits(desc, _SOUP)
+    # 「米饭」嵌在「糙米饭」里不是白米饭，不另算一碗白饭的热量
+    plain_rice = bool(re.search(r"(?<![糙杂全])米饭", desc) or "白饭" in desc or "白米饭" in desc)
 
-    named = []
-    for group in (veg[:3], protein[:2], starch[:1], soup[:1]):
-        named.extend(group)
-    # 去重保序；丢掉「肉/猪/汤」这种过宽的字
-    seen = []
-    for n in named:
-        if n in ("肉", "猪", "汤", "菜") or n in seen:
-            continue
-        seen.append(n)
-    dish = "、".join(seen) if seen else "这几盘菜"
+    if named_meal:
+        dish = named_meal.group(1).strip() or "这几盘菜"
+    else:
+        named = []
+        for group in (veg[:3], protein[:2], starch[:1], soup[:1]):
+            named.extend(group)
+        # 去重保序；丢掉「肉/猪/汤」这种过宽的字
+        seen = []
+        for n in named:
+            if n in ("肉", "猪", "汤", "菜") or n in seen:
+                continue
+            if n == "米饭" and not plain_rice:
+                continue
+            seen.append(n)
+        dish = "、".join(seen) if seen else "这几盘菜"
     parts: list[str] = []
     if logged:
         parts.append("已记下这餐。")
@@ -192,7 +201,7 @@ def rule_fallback_critique(
     parts.append(f"整体评价：{verdict}")
 
     kcal_lines = ["热量估算（大概值，按一个人吃各来一些，不是把整桌精确称过）："]
-    if starch or "饭" in desc:
+    if plain_rice:
         kcal_lines.append("· 米饭一小碗：约 150–200 大卡")
     if collagen:
         kcal_lines.append("· 猪耳/肥腻部位：约 150–250 大卡，主要是皮和油")
@@ -238,7 +247,7 @@ def rule_fallback_critique(
         swaps.append("猪耳少夹几块，换成瘦肉或鱼")
     if oily_hit:
         swaps.append("炒菜时油少放一勺")
-    if starch or "饭" in desc:
+    if plain_rice:
         swaps.append("米饭先盛小半碗，先吃菜")
     if not swaps:
         swaps.append("下一顿加一份蛋或瘦肉，油继续收着")

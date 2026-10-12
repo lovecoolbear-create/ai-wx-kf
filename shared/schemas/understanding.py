@@ -98,6 +98,8 @@ class DietItem(BaseModel):
     item: str
     amount_text: Optional[str] = None
     meal: Optional[Meal] = None
+    # 代码侧：餐评认出的菜名清单（客户更正时按项替换，健康本按项展示）
+    foods: Optional[list[str]] = None
 
 
 class ExerciseItem(BaseModel):

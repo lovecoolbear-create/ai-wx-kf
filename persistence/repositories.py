@@ -313,6 +313,106 @@ class RecordRepository:
         self.s.commit()
         return True
 
+    def replace_diet_foods(self, record: HealthRecord, foods: list[str], *,
+                           note: str | None = None) -> bool:
+        """客户指认食材后按项替换这餐的菜名（不另开一条）。
+
+        首次改动把原 item 存进 original_item 留痕；item 改写为菜名清单，
+        健康本/近餐/周报都读到更正后的内容。返回是否已提交。
+        """
+        from datetime import datetime
+        from sqlalchemy.orm.attributes import flag_modified
+        from shared.utils.health_context import is_revoked_record
+        if record is None or is_revoked_record(record) or not record.diet or not foods:
+            return False
+        diet = [dict(d) for d in record.diet]
+        first = diet[0]
+        # 同一条记录里的多行是同一餐：收成一行，避免只改 diet[0]、兄弟行还留着旧菜
+        if not any(d.get("original_item") for d in diet):
+            originals = []
+            for d in diet:
+                prev = str(d.get("item") or "").strip()
+                if prev and prev not in originals:
+                    originals.append(prev)
+            if originals:
+                first["original_item"] = originals[0] if len(originals) == 1 else "、".join(originals)
+        else:
+            first.setdefault("original_item", first.get("item"))
+        first["foods"] = list(foods)
+        first["item"] = "、".join(foods)
+        if note:
+            piece = note if note.startswith("客户更正：") else f"客户更正：{note}"
+            existing = (first.get("note") or "").strip()
+            if note not in existing:
+                first["note"] = f"{existing}；{piece}" if existing else piece
+        record.diet = [first]
+        flag_modified(record, "diet")
+        raw = (record.raw_text or "").rstrip()
+        if note and note not in raw:
+            record.raw_text = f"{raw}\n客户更正：{note}" if raw else f"客户更正：{note}"
+        record.edited_at = datetime.utcnow()
+        self.s.commit()
+        return True
+
+    def same_meal_records(self, anchor: HealthRecord, *, minutes: int = 20) -> list[HealthRecord]:
+        """同一餐被拆成多条打卡时，把时间靠近、餐次相同的记录找齐。
+
+        餐次不同（午餐 / 晚餐）的不算兄弟，避免把上一餐的菜并进来。
+        """
+        from datetime import timedelta
+        from shared.utils.health_context import is_revoked_record
+
+        def slot_of(rec: HealthRecord) -> str | None:
+            for d in rec.diet or []:
+                if isinstance(d, dict) and d.get("meal"):
+                    return str(d.get("meal"))
+            return None
+
+        if anchor is None:
+            return []
+        if not anchor.diet or anchor.created_at is None:
+            return [anchor]
+        anchor_slot = slot_of(anchor)
+        since = anchor.created_at - timedelta(minutes=minutes)
+        out: list[HealthRecord] = []
+        for rec in self.list_since(anchor.client_id, since):
+            if is_revoked_record(rec) or not rec.diet or rec.created_at is None:
+                continue
+            if rec.created_at > anchor.created_at + timedelta(seconds=2):
+                continue
+            if rec.id == anchor.id:
+                out.append(rec)
+                continue
+            gap = abs((anchor.created_at - rec.created_at).total_seconds())
+            if gap > minutes * 60:
+                continue
+            other = slot_of(rec)
+            if anchor_slot and other and anchor_slot == other:
+                out.append(rec)
+            elif anchor_slot is None and other is None and gap <= 180:
+                out.append(rec)
+        if not any(r.id == anchor.id for r in out):
+            out.append(anchor)
+        return out
+
+    def detach_sibling_meals(self, anchor: HealthRecord, siblings: list[HealthRecord]) -> bool:
+        """兄弟行的菜已经并进 anchor，清掉它们的饮食行，健康本才不会再显示旧菜。"""
+        from datetime import datetime
+        from sqlalchemy.orm.attributes import flag_modified
+        if anchor is None:
+            return False
+        changed = False
+        for other in siblings or []:
+            if other is None or other.id == anchor.id or not other.diet:
+                continue
+            other.diet = []
+            flag_modified(other, "diet")
+            other.edited_at = datetime.utcnow()
+            changed = True
+        if changed:
+            self.s.commit()
+        return True
+
     def append_diet_correction(self, record: HealthRecord, user_text: str) -> bool:
         return self.append_record_correction(record, user_text, kind="diet")
 

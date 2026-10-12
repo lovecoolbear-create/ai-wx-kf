@@ -212,7 +212,8 @@ def test_meal_correction_rewrites_diet_record(env):
     finally:
         s.close()
     assert not u.calls
-    assert any("更正记下" in m for m in kf.sent)
+    # 「表面橙色的是肉松」是补充配料，只记备注；回执不得声称已改菜名
+    assert any("加上备注" in m and "肉松" in m for m in kf.sent)
 
     _say(pipe, "这样吃对稳血糖有帮助吗", "m-q")
     s = db.get_session()

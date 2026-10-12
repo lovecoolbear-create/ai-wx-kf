@@ -487,7 +487,7 @@ def test_fact_correction_short_ack_and_meal_slot(monkeypatch):
         s.close()
     _say(pipe, "营养粉不是奶粉", "m-fix")
     assert stub.calls == 0
-    assert any("更正记下" in m and "营养粉" in m for m in pipe.kf.sent)
+    assert any("加上备注" in m and "营养粉" in m for m in pipe.kf.sent)
     _say(pipe, "改成晚餐", "m-slot")
     s = db.get_session()
     try:
@@ -525,7 +525,8 @@ def test_chatter_after_meal_is_not_a_correction(monkeypatch):
     pid = _seed_acked_meal()
     _say(pipe, "我今天好累", "m-tired")
     assert stub.calls >= 1
-    assert not any("更正记下" in m for m in pipe.kf.sent)
+    assert not any(("更正记下" in m or "加上备注" in m or "已把这餐里的" in m)
+                   for m in pipe.kf.sent)
     s = db.get_session()
     try:
         rec = RecordRepository(s).latest_with_diet(pid)
@@ -547,7 +548,8 @@ def test_glucose_checkin_after_meal_is_not_a_correction(monkeypatch):
     pid = _seed_acked_meal()
     _say(pipe, "血糖 6.5", "m-glu")
     assert stub.calls >= 1
-    assert not any("更正记下" in m for m in pipe.kf.sent)
+    assert not any(("更正记下" in m or "加上备注" in m or "已把这餐里的" in m)
+                   for m in pipe.kf.sent)
     s = db.get_session()
     try:
         rec = RecordRepository(s).latest_with_diet(pid)
@@ -570,8 +572,9 @@ def test_real_corrections_still_rewrite_the_meal(monkeypatch):
     _say(pipe, "那盘其实是鸡胸", "m-chicken")
     _say(pipe, "营养粉不是奶粉", "m-powder")
     assert stub.calls == 0
-    assert any("更正记下" in m and "鸡胸" in m for m in pipe.kf.sent)
-    assert any("更正记下" in m and "营养粉" in m for m in pipe.kf.sent)
+    # 单菜「那盘其实是鸡胸」：按项替换并核验；「营养粉不是奶粉」只是备注
+    assert any("已把这餐里的「菠萝炒饭」改成「鸡胸」" in m for m in pipe.kf.sent)
+    assert any("加上备注" in m and "营养粉" in m for m in pipe.kf.sent)
     s = db.get_session()
     try:
         rec = RecordRepository(s).latest_with_diet(pid)

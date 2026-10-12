@@ -205,8 +205,14 @@ def gate_howami_draft(draft: str, *, meds: list | None = None,
 
 def generate_howami(shadow: dict, *, meds: list | None = None,
                     completeness: float = 0.9,
-                    profile_summary: dict | None = None) -> dict[str, Any]:
+                    profile_summary: dict | None = None,
+                    newest_record_at: datetime | None = None) -> dict[str, Any]:
+    from shared.utils.health_book import summary_is_stale
     sliced = slice_recent(shadow, days=WINDOW_DAYS)
+    # 摘要比最新记录旧 / 已出窗口：不再拿旧摘要当开头，直接按近窗明细重写
+    stale = summary_is_stale(profile_summary, newest_record_at)
+    if stale:
+        profile_summary = None
     if profile_summary and str(profile_summary.get("text") or "").strip():
         raw = build_howami_from_summary(profile_summary, sliced)
         used_summary = True
@@ -217,6 +223,7 @@ def generate_howami(shadow: dict, *, meds: list | None = None,
     return {
         "window_days": WINDOW_DAYS,
         "used_summary": used_summary,
+        "summary_stale": stale,
         "slice": {
             "vitals_n": len(sliced["vitals"]),
             "meals_n": len(sliced["meals"]),

@@ -18,10 +18,13 @@ from ai_platform.shadow.howami import generate_howami
 from h5.sign import me_url, profile_url, verify_uid
 from persistence.db import get_session, init_db
 from persistence.repositories import (
-    AdviceDraftRepository, ClientRepository, ShadowRepository,
+    AdviceDraftRepository, ClientRepository, RecordRepository, ShadowRepository,
 )
 from shared.constants import service_messages as sm
 from shared.constants.service_mode import MODE_ADVISOR_BOUND, normalize_service_mode
+from shared.utils.health_book import (
+    WINDOW_DAYS, build_health_book, draft_is_stale, merge_shadow, records_as_shadow,
+)
 from shared.utils.shadow_trend import LABELS, render_shadow_trend_charts
 
 router = APIRouter(prefix="/h5", tags=["h5-personal"])
@@ -84,6 +87,15 @@ input[type=text] {{ width:100%; padding:10px; border:1px solid var(--line); bord
 </body></html>"""
 
 
+def _load_book(session, client, shadow: dict) -> dict:
+    """近 14 天客户自己的打卡记录 → 健康本视图模型。"""
+    from datetime import datetime, timedelta, timezone
+    since = (datetime.now(timezone.utc).replace(tzinfo=None)
+             - timedelta(days=WINDOW_DAYS))
+    records = RecordRepository(session).list_since(client.id, since)
+    return build_health_book(records, shadow)
+
+
 @router.get("/me", response_class=HTMLResponse)
 def my_health_book(u: str = Query(""), sig: str = Query(""),
                    ok: str = Query("")):
@@ -96,6 +108,8 @@ def my_health_book(u: str = Query(""), sig: str = Query(""),
         shadow = ShadowRepository(session).get_shadow(u)
         howami = AdviceDraftRepository(session).latest_howami_self(u)
         howami_text = (howami.draft_text if howami else "") or ""
+        howami_at = getattr(howami, "created_at", None) if howami else None
+        book = _load_book(session, client, shadow)
     finally:
         session.close()
 
@@ -143,6 +157,10 @@ def my_health_book(u: str = Query(""), sig: str = Query(""),
         f"<button class='primary' type='submit'>生成摘要</button></form>"
     )
     if howami_text:
+        if draft_is_stale(howami_at, book["newest_record_at"]):
+            howami_block += (
+                "<p class='hint' id='me-howami-stale'>下面这份摘要生成后又有新记录，"
+                "点「生成摘要」更新。</p>")
         howami_block += (
             f"<div class='draft' id='me-howami'>{html.escape(howami_text)}</div>")
     howami_block += "</section>"
@@ -182,23 +200,48 @@ def my_health_book(u: str = Query(""), sig: str = Query(""),
         parts.append(
             f"<section><h2>体征</h2>{charts or ''}<ul>{items}</ul></section>")
 
-    if meals:
+    # 打卡记录（health_record）：客户在微信里记下的，含更正后的菜名
+    if book["metrics"]:
         items = "".join(
-            f"<li>{html.escape(str(m.get('time') or '随手'))} · "
-            f"{html.escape(str(m.get('text','')))}</li>"
-            for m in meals[-8:][::-1]
+            f"<li>{html.escape(v['time'])} · {html.escape(str(v['label']))} "
+            f"<b>{html.escape(str(v['value']))}</b> {html.escape(str(v['unit']))}</li>"
+            for v in book["metrics"][:12]
         )
-        parts.append(f"<section><h2>最近饮食</h2><ul>{items}</ul></section>")
+        parts.append(
+            f"<section id='me-metrics'><h2>最近指标（近 {WINDOW_DAYS} 天）</h2>"
+            f"<ul>{items}</ul></section>")
 
-    if exercise:
-        items = "".join(
+    if book["meals"] or meals:
+        rows = []
+        for m in book["meals"][:20]:
+            head = " ".join(x for x in (m["time"], m["meal"]) if x)
+            note = ""
+            if m["note"]:
+                note = f"<br><span class='hint'>{html.escape(m['note'])}</span>"
+            rows.append(
+                f"<li>{html.escape(head)} · {html.escape(m['text'])}{note}</li>")
+        for m in meals[-8:][::-1]:
+            rows.append(
+                f"<li>{html.escape(str(m.get('time') or '聊天里提到'))} · "
+                f"{html.escape(str(m.get('text','')))}</li>")
+        parts.append(
+            f"<section id='me-meals'><h2>最近饮食（近 {WINDOW_DAYS} 天）</h2>"
+            f"<ul>{''.join(rows)}</ul></section>")
+
+    if book["exercise"] or exercise:
+        rows = [
+            f"<li>{html.escape(e['time'])} · {html.escape(e['text'])}</li>"
+            for e in book["exercise"][:12]
+        ]
+        rows += [
             f"<li>{html.escape(str(e.get('activity') or ''))}"
             f"{(' · ' + html.escape(str(e['distance_text']))) if e.get('distance_text') else ''}"
             f"{(' · ' + html.escape(str(e['duration_text']))) if e.get('duration_text') else ''}"
             f"</li>"
             for e in exercise[-8:][::-1]
-        )
-        parts.append(f"<section><h2>最近运动</h2><ul>{items}</ul></section>")
+        ]
+        parts.append(
+            f"<section id='me-exercise'><h2>最近运动</h2><ul>{''.join(rows)}</ul></section>")
 
     if emotion:
         chips = " ".join(
@@ -223,7 +266,8 @@ def my_health_book(u: str = Query(""), sig: str = Query(""),
                 f"<div class='row'>{chips}</div></section>"
             )
 
-    if not (vitals or meals or exercise or safety or meds or emotion or lifestyle):
+    if not (vitals or meals or exercise or safety or meds or emotion or lifestyle
+            or book["meals"] or book["metrics"] or book["exercise"]):
         parts.append(
             "<section><p class='hint'>还没有记录。在微信里跟助手说："
             "「空腹血糖 6.8」「中午吃了沙拉」「骑车半小时」即可记上。</p></section>"
@@ -241,11 +285,13 @@ def me_howami(u: str = Form(...), sig: str = Form(...)):
     try:
         client = ClientRepository(session).get_or_create(u, "")
         shadow = ShadowRepository(session).get_shadow(u)
+        book = _load_book(session, client, shadow)
         result = generate_howami(
-            shadow,
+            merge_shadow(shadow, records_as_shadow(book)),
             meds=list(client.meds or []),
             completeness=float(client.profile_completeness or 0.0),
             profile_summary=dict(client.profile_summary or {}),
+            newest_record_at=book["newest_record_at"],
         )
         AdviceDraftRepository(session).save(
             client_id=client.id,
