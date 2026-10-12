@@ -2317,6 +2317,7 @@ class KfPipeline:
 
         有内容才拦截；没有报告上下文则返回 None，让理解层继续。
         绝不调用 compare_report_numbers（那是体成分读数模板）。
+        模板分段（企微可读）为底；COMPOSER_ENABLED 时用终审按用户问句改写。
         """
         payload = None
         if pending_ri and isinstance(pending_ri.get("payload"), dict):
@@ -2349,10 +2350,42 @@ class KfPipeline:
             except Exception as e:
                 logger.warning("整体分析评估生成失败: %s", e)
 
-        body = format_lab_report_brief(payload)
+        body = format_lab_report_brief(payload, user_ask=text or "")
         if not body:
             return None
-        reply = ("按您这份体检报告整理如下（只对照已识别项目，不做诊断）：\n" + body)
+        template = (
+            "按您这份体检报告整理如下（只对照已识别项目，不做诊断）：\n"
+            + body
+        )
+        reply = template
+        # COMPOSER 开着时：用结构化模板当草稿，按用户原问改写（答「怎么回事/补充什么」）
+        try:
+            from ai_platform.generate.composer import (
+                build_composer_payload, compose, composer_enabled,
+            )
+            if composer_enabled():
+                composed = compose(build_composer_payload(
+                    text or "请整体分析这份体检报告",
+                    [],
+                    {},
+                    template,
+                    {
+                        "action": "allow",
+                        "instruction": (
+                            "按 reference_draft 的分段结构回复，必须保留换行与「· 」条目，"
+                            "不要把指标堆成一段。对准 user_text："
+                            "若问异常怎么回事，用通俗非诊断说明；"
+                            "若问需要补充什么，写缺页/常见复查（问医生口径），非医嘱。"
+                            "禁止疾病诊断、用药建议、危急数值判定。"
+                            "结尾保留「正式结论须顾问复核」。总长 ≤600 字。"
+                        ),
+                    },
+                ))
+                if composed and len(composed.strip()) >= 40:
+                    reply = composed.strip()
+        except Exception as e:
+            logger.warning("整体分析终审合成失败，用模板: %s", e)
+
         MessageLogRepository(session).log(
             open_kfid, external_userid, "out", reply,
             gate_action="lab_report_overall")
@@ -2383,7 +2416,7 @@ class KfPipeline:
         summary = payload.get("summary") or "已识别报告内容"
 
         if choice == "analyze_only":
-            # 不落草稿、不改档案；尽量给解读，失败则短回执
+            # 不落草稿、不改档案；尽量给分段解读，失败则短回执
             comments = (payload.get("comments") or "").strip()
             if not comments:
                 try:
@@ -2392,9 +2425,15 @@ class KfPipeline:
                         {k: v for k, v in payload.items()
                          if k in ReportExtraction.model_fields})
                     comments = (HealthCommenter().generate(ext) or "").strip()
+                    if comments:
+                        payload = dict(payload)
+                        payload["comments"] = comments
                 except Exception as e:
                     logger.warning("只解读评估失败: %s", e)
                     comments = ""
+            body = format_lab_report_brief(payload)
+            if body:
+                return sm.REPORT_ANALYZE_ONLY_PREFIX + body
             if comments:
                 return sm.REPORT_ANALYZE_ONLY_PREFIX + comments
             return sm.REPORT_ANALYZE_ONLY_EMPTY.format(summary=summary)

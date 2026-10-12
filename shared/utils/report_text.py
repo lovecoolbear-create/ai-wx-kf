@@ -150,8 +150,191 @@ def compare_report_numbers(text: str) -> str:
     return "\n".join(lines)
 
 
-def format_lab_report_brief(payload: dict | None) -> str:
-    """用草稿/挂起包里的指标与结论拼一段整体解读骨架（无 LLM）。"""
+
+# 指标分组：企微可读分段，避免「需关注：A；B；C」堆成一坨。
+_SECTION_RULES: list[tuple[str, tuple[str, ...]]] = (
+    ("血糖血脂", (
+        "blood_glucose", "blood_sugar", "glucose",
+        "血糖", "空腹血糖", "餐后血糖", "糖化", "糖化血红蛋白",
+        "总胆固醇", "胆固醇", "甘油三酯", "低密度", "高密度",
+        "ldl", "hdl", "cholesterol", "triglyceride",
+        "total_cholesterol", "ldl_c", "hdl_c",
+    )),
+    ("肝功 / 肿瘤标志", (
+        "alt", "ast", "ggt", "alp", "谷丙", "谷草", "转氨酶",
+        "胆红素", "bilirubin", "白蛋白", "albumin",
+        "ca19", "ca12", "ca15", "afp", "cea", "psa",
+        "甲胎", "癌胚", "肿瘤标志", "糖类抗原",
+    )),
+    ("肾功能 / 尿酸", (
+        "肌酐", "尿素", "尿酸", "egfr", "creatinine", "urea", "uric",
+        "血尿素氮", "bun",
+    )),
+    ("血常规", (
+        "白细胞", "红细胞", "血红蛋白", "血小板", "中性粒", "淋巴",
+        "wbc", "rbc", "hgb", "plt", "hemoglobin",
+    )),
+)
+
+
+def _metric_blob(m: dict) -> str:
+    name = str(m.get("name") or m.get("type") or "")
+    typ = str(m.get("type") or "")
+    return f"{name} {typ}".lower()
+
+
+def _section_for_metric(m: dict) -> str:
+    blob = _metric_blob(m)
+    for title, keys in _SECTION_RULES:
+        for key in keys:
+            if key.lower() in blob:
+                return title
+    cat = str(m.get("category") or "").lower()
+    if cat in ("immune",):
+        return "肝功 / 肿瘤标志"
+    if cat in ("blood_rt",):
+        return "血常规"
+    if cat in ("biochem",):
+        return "其他生化"
+    return "其他指标"
+
+
+def _format_metric_line(m: dict) -> str:
+    name = m.get("name") or m.get("type") or "项目"
+    val = m.get("value")
+    unit = m.get("unit") or ""
+    flag = str(m.get("flag") or "").upper()
+    ref = str(m.get("ref_range") or "").strip()
+    unit_s = f" {unit}" if unit else ""
+    bit = f"{name} {val}{unit_s}".strip()
+    if flag == "H":
+        bit += " ↑"
+    elif flag == "L":
+        bit += " ↓"
+    if ref:
+        bit += f"（参考 {ref}）"
+    return f"· {bit}"
+
+
+def _plain_why_lines(flagged: list[dict], findings: list[str]) -> list[str]:
+    """异常怎么回事：通俗、非诊断、可复用模板。"""
+    reasons: list[str] = []
+    seen: set[str] = set()
+
+    def add(key: str, line: str) -> None:
+        if key in seen:
+            return
+        seen.add(key)
+        reasons.append(line)
+
+    for m in flagged:
+        blob = _metric_blob(m)
+        flag = str(m.get("flag") or "").upper()
+        direction = "偏高" if flag == "H" else ("偏低" if flag == "L" else "异常")
+        if any(k in blob for k in (
+                "blood_glucose", "blood_sugar", "glucose", "血糖", "糖化")):
+            add("glucose",
+                f"· 血糖相关读数{direction}：常见与近期饮食、睡眠或糖代谢状态有关，"
+                "是否达到糖尿病诊断标准须医生结合病史判断，这里不做定性。")
+        elif any(k in blob for k in (
+                "胆固醇", "甘油三酯", "低密度", "高密度", "ldl", "hdl",
+                "cholesterol", "triglyceride")):
+            add("lipid",
+                f"· 血脂读数{direction}：多与饮食结构、代谢相关，生活方式调整常有帮助；"
+                "要不要用药、目标值多少请问医生。")
+        elif any(k in blob for k in (
+                "alt", "ast", "ggt", "谷丙", "谷草", "转氨酶", "胆红素",
+                "bilirubin")):
+            add("liver",
+                f"· 肝功相关读数{direction}：常反映肝细胞负荷偏大，诱因很多"
+                "（脂肪肝、药物、感染等），需复查确认，不能单凭一次化验下结论。")
+        elif any(k in blob for k in (
+                "ca19", "ca12", "afp", "cea", "psa", "甲胎", "癌胚",
+                "肿瘤标志", "糖类抗原")):
+            add("tumor",
+                f"· 肿瘤标志物{direction}：可受炎症、胆道等问题影响，"
+                "单次升高不能定性，须专科结合影像与病史复核。")
+        elif any(k in blob for k in ("肌酐", "尿素", "尿酸", "uric", "creatinine")):
+            add("kidney",
+                f"· 肾功/尿酸读数{direction}：与饮水、饮食、代谢等相关，"
+                "是否需要干预请医生看趋势与伴随症状。")
+        elif any(k in blob for k in (
+                "白细胞", "红细胞", "血红蛋白", "血小板", "wbc", "rbc", "hgb")):
+            add("cbc",
+                f"· 血常规读数{direction}：原因较杂（感染、缺铁、慢性病等），"
+                "须结合症状由医生解读。")
+
+    finding_blob = " ".join(findings)
+    if any(k in finding_blob for k in ("囊", "囊肿", "囊性")):
+        add("cyst",
+            "· 肝/肾囊性灶：体检常见囊性改变，多数需按大小与形态随访，"
+            "具体间隔与是否处理须影像科/临床判断。")
+    if any(k in finding_blob for k in ("支扩", "支气管扩张", "肺")):
+        add("lung",
+            "· 肺部影像改变：含义因部位与范围而异，是否需要进一步检查请呼吸/影像科判断。")
+
+    if not reasons and flagged:
+        reasons.append(
+            "· 以上偏高/偏低项目提示需要关注，具体原因因人而异，"
+            "请顾问或医生结合完整报告判断，这里不做疾病诊断。")
+    return reasons
+
+
+def _supplement_lines(payload: dict, flagged: list[dict],
+                      findings: list[str], metric_count: int) -> list[str]:
+    """需要补充什么：缺页、常见复查（问医生口径），非医嘱。"""
+    lines: list[str] = []
+    names = " ".join(
+        str(m.get("name") or m.get("type") or "") for m in flagged).lower()
+    all_names = " ".join(
+        str(m.get("name") or m.get("type") or "")
+        for m in (payload.get("metrics") or []) if isinstance(m, dict)
+    ).lower()
+
+    # 缺页提示：指标很少或明显只有局部面板
+    if metric_count < 6:
+        lines.append(
+            "· 若还有血常规、尿常规、乙肝五项、甲功等未发页，补发后对照会更全。")
+    else:
+        missing_hints = []
+        if "血糖" not in all_names and "glucose" not in all_names:
+            missing_hints.append("血糖")
+        if not any(k in all_names for k in ("血红蛋白", "白细胞", "wbc", "hgb")):
+            missing_hints.append("血常规")
+        if missing_hints:
+            lines.append(
+                "· 当前页未见 "
+                + "、".join(missing_hints)
+                + " 等，若报告里有可补发，便于整体对照。")
+
+    if any(k in names for k in ("血糖", "glucose", "糖化")):
+        lines.append(
+            "· 可与医生确认：空腹血糖复测时机，是否需要查糖化血红蛋白。")
+    if any(k in names for k in ("alt", "ast", "谷丙", "谷草", "胆红素", "转氨酶")):
+        lines.append(
+            "· 可与医生确认：肝功复查时间，以及近期用药/饮酒情况是否需要说明。")
+    if any(k in names for k in ("ca19", "甲胎", "癌胚", "肿瘤")):
+        lines.append(
+            "· 肿瘤标志异常时，建议把完整肿瘤标志页与影像一并给专科看，勿自行解读。")
+    if findings:
+        lines.append(
+            "· 影像结论建议对照原片/报告单，向医生确认随访间隔或是否需增强检查。")
+    if flagged:
+        lines.append(
+            "· 生活方式上可先关注少油少糖与规律作息（一般性参考，不构成医嘱）。")
+    if not lines:
+        lines.append(
+            "· 若感觉报告页不齐，把缺页补发即可；正式下一步检查以医生意见为准。")
+    return lines[:6]
+
+
+def format_lab_report_brief(payload: dict | None, *,
+                            user_ask: str = "") -> str:
+    """用草稿/挂起包拼企微分段整体解读（模板路径，无 LLM）。
+
+    分段：身份摘要 → 分类异常指标 → 影像 → 异常怎么回事 → 需要补充什么。
+    不做诊断；正式结论须顾问复核。
+    """
     payload = payload or {}
     lines: list[str] = []
     summary = (payload.get("summary") or "").strip()
@@ -161,45 +344,75 @@ def format_lab_report_brief(payload: dict | None) -> str:
         str(payload.get("gender") or "").strip(),
     ] if x]
     exam_date = str(payload.get("exam_date") or "").strip()
-    head = "、".join(who_bits) if who_bits else ""
+    head = " · ".join(who_bits) if who_bits else ""
     if exam_date:
         head = f"{head} · {exam_date}" if head else exam_date
-    if head or summary:
-        lines.append(f"报告要点：{head + '；' if head else ''}{summary or '已识别主要项目'}".rstrip("；"))
+    if head:
+        lines.append(f"报告：{head}")
+    if summary:
+        lines.append(f"摘要：{summary}")
 
-    metrics = payload.get("metrics") or []
-    flagged = []
-    normals = []
-    for m in metrics[:40]:
-        if not isinstance(m, dict):
-            continue
-        name = m.get("name") or m.get("type") or "项目"
-        val = m.get("value")
-        unit = m.get("unit") or ""
-        flag = str(m.get("flag") or "").upper()
-        bit = f"{name} {val}{unit}".strip()
-        if flag == "H":
-            flagged.append(f"{bit}↑")
-        elif flag == "L":
-            flagged.append(f"{bit}↓")
-        else:
-            normals.append(bit)
-    if flagged:
-        lines.append("需关注：" + "；".join(flagged[:12]) + "。")
+    metrics = [m for m in (payload.get("metrics") or [])[:40]
+               if isinstance(m, dict)]
+    flagged = [m for m in metrics
+               if str(m.get("flag") or "").upper() in ("H", "L")]
+    # 按分组收集异常；无 flag 时不硬塞到「需关注」
+    sections: dict[str, list[str]] = {}
+    order: list[str] = []
+    for m in flagged:
+        title = _section_for_metric(m)
+        if title not in sections:
+            sections[title] = []
+            order.append(title)
+        sections[title].append(_format_metric_line(m))
+
+    if order:
+        preferred = [t for t, _ in _SECTION_RULES] + ["其他生化", "其他指标"]
+        shown = [t for t in preferred if t in sections]
+        for t in order:
+            if t not in shown:
+                shown.append(t)
+        for title in shown:
+            lines.append("")
+            lines.append(f"【{title}】")
+            lines.extend(sections[title][:8])
     elif metrics:
-        lines.append(f"已核对 {len(metrics)} 项指标（未见明确偏高/偏低标记）。")
-
-    findings = [str(f).strip() for f in (payload.get("findings") or []) if str(f).strip()]
-    if findings:
-        lines.append("影像/文字结论：" + "；".join(findings[:8]) + "。")
-
-    comments = (payload.get("comments") or "").strip()
-    if comments:
         lines.append("")
-        lines.append(comments)
+        lines.append(f"【指标】已核对 {len(metrics)} 项（未见明确偏高/偏低标记）。")
 
-    if not lines:
+    findings = [str(f).strip() for f in (payload.get("findings") or [])
+                if str(f).strip()]
+    if findings:
+        lines.append("")
+        lines.append("【影像】")
+        for f in findings[:8]:
+            # 单条过长时截断，避免微信气泡墙
+            clip = f if len(f) <= 120 else (f[:117] + "…")
+            lines.append(f"· {clip}")
+
+    why = _plain_why_lines(flagged, findings)
+    if why:
+        lines.append("")
+        lines.append("【异常怎么回事】（通俗参考，不是诊断）")
+        lines.extend(why)
+
+    supp = _supplement_lines(payload, flagged, findings, len(metrics))
+    if supp and (flagged or findings or "补充" in (user_ask or "")
+                 or "缺" in (user_ask or "")):
+        lines.append("")
+        lines.append("【需要补充什么】")
+        lines.extend(supp)
+
+    # 不再整段粘贴 HealthCommenter 长文，避免与分段重复堆字；
+    # 若有简短生活方式句且未覆盖，可留一行提示去 H5/顾问看完整评估。
+    comments = (payload.get("comments") or "").strip()
+    if comments and "【初步评估】" in comments:
+        lines.append("")
+        lines.append("（完整生活方式建议已写入草稿，顾问复核后可同步到档案。）")
+
+    if not any([head, summary, metrics, findings, comments]):
         return ""
-    if not comments:
-        lines.append("以上仅按报告读数整理，不做诊断；正式结论须顾问复核。")
-    return "\n".join(lines)
+
+    lines.append("")
+    lines.append("以上仅按已识别读数整理，不做疾病诊断；正式结论须顾问复核。")
+    return "\n".join(lines).strip()
