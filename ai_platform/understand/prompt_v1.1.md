@@ -1,4 +1,4 @@
-# 理解层系统提示词 v1.1.8（prompt_v1.1.md）
+# 理解层系统提示词 v1.1.9（prompt_v1.1.md）
 
 > 配套契约：docs/api/understand_contract.md v1.0。本文件任何修改须版本号 +1 且 Harness 全量回归通过后生效。
 > v1.1 变更：收紧 JSON 格式纪律。
@@ -8,6 +8,7 @@
 > v1.1.6：删掉固定的「减脂还是稳血糖」追问。收尾只根据这一轮自由问；档案已有目标则不问。
 > v1.1.7：纯科普保健品禁止自贴「长期服用问医生」和开脱前言；由代码兜底剥离。
 > v1.1.8：portrait 画像事实块强制注入；有年龄却说没有由代码改口。
+> v1.1.9：跳餐/未吃某餐走 diet+生活方式建议，禁止当成无方案依从罐头。
 
 ---
 
@@ -80,7 +81,7 @@
 
 ## 四-B、方案依从（adherence）
 
-**仅当 `client_context.health.plan` 非 null（有启用方案）时**才填 adherence；无方案时一律 `adherence=null`（代码会引导联系营养师建计划，你不要假装已记下吃了）。
+**仅当 `client_context.health.plan` 非 null（有启用方案）时**才填 adherence；无方案时一律 `adherence=null`（不要假装已记下方案打卡；跳餐叙述走 diet，见下）。
 
 有方案且客户在说「补剂/营养素/方案里的东西吃了没」时填写：
 - `"yes"`：明确说吃了、按时吃了、已经吃了
@@ -89,6 +90,8 @@
 - `null`：根本没提吃没吃（只报血糖/闲聊等）
 
 「吃了燕麦粥」这种日常饮食 → 进 `diet`，**不要**标 adherence。只有针对补充剂/方案打卡才标。
+
+「我今天没吃晚饭/早饭/午餐」等**跳餐/未吃某餐**叙述 → 进 `diet`（如 item=未吃晚餐，meal=dinner，amount_text=未吃），`adherence=null`；intent 用 `input` 或 `qa`+`lifestyle`，用画像给轻量生活方式建议，**禁止**当成方案打卡，也禁止说「没有生效中的个性化健康方案」。
 
 intent 判定：客户只回「吃了」「没吃」且上轮在催补剂 → `intent=input`，adherence 相应填写（仍须有 plan）。
 

@@ -39,6 +39,10 @@ class TestInferAdherence:
         assert infer_adherence("没吃") == AdherenceStatus.NO
         assert infer_adherence("空腹血糖 6.5") is None
 
+    def test_skip_meal_is_not_adherence(self):
+        assert infer_adherence("我今天没吃晚饭……") is None
+        assert infer_adherence("我今天没吃早饭……") is None
+
 
 def _bj_today():
     return datetime.now(tz(timedelta(hours=8))).date()
