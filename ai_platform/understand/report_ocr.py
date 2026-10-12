@@ -122,3 +122,86 @@ class ReportExtractor:
                 m.category = "other"
         result.metrics = result.metrics[:30]
         return result
+
+
+# ---------- S17 多报告草稿合并 / 异步评估指纹 ----------
+
+def metrics_fingerprint(metrics) -> str:
+    """Stable short fingerprint of metric name/value/unit for stale-writeback detection."""
+    import hashlib
+    rows = []
+    for m in metrics or []:
+        if isinstance(m, dict):
+            name = str(m.get("name") or "")
+            typ = str(m.get("type") or "")
+            try:
+                val = float(m.get("value"))
+            except (TypeError, ValueError):
+                val = 0.0
+            unit = str(m.get("unit") or "")
+        else:
+            name = str(getattr(m, "name", "") or "")
+            typ = str(getattr(m, "type", "") or "")
+            try:
+                val = float(getattr(m, "value", 0) or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            unit = str(getattr(m, "unit", "") or "")
+        rows.append((name.strip(), typ.strip(), round(val, 6), unit.strip()))
+    rows.sort()
+    return hashlib.sha1(repr(rows).encode("utf-8")).hexdigest()[:16]
+
+
+def merge_report_metrics(old_metrics, new_metrics, limit: int = 30) -> list[dict]:
+    """Merge two metric lists; same (name, type) keeps the newer value. Cap at limit."""
+    by_key: dict[tuple[str, str], dict] = {}
+    order: list[tuple[str, str]] = []
+    for src in (old_metrics or [], new_metrics or []):
+        for m in src:
+            d = m if isinstance(m, dict) else (
+                m.model_dump() if hasattr(m, "model_dump") else dict(m))
+            key = (str(d.get("name") or "").strip(), str(d.get("type") or "").strip())
+            if not key[0] and not key[1]:
+                continue
+            if key not in by_key:
+                order.append(key)
+            by_key[key] = d
+    return [by_key[k] for k in order][:limit]
+
+
+def merge_report_payload(old_payload: dict | None, new_payload: dict) -> dict:
+    """Merge a new lab_report extraction into an existing draft payload.
+
+    - metrics: union by (name, type), newer wins
+    - age/gender: keep new if present else old
+    - tags/meds: union preserving order
+    - summary: join distinct summaries (short)
+    - comments: always cleared (must regenerate against merged metrics)
+    """
+    old = dict(old_payload or {})
+    merged = dict(new_payload or {})
+    merged["metrics"] = merge_report_metrics(
+        old.get("metrics") or [], merged.get("metrics") or [])
+    if not merged.get("age") and old.get("age"):
+        merged["age"] = old.get("age")
+    if not merged.get("gender") and old.get("gender"):
+        merged["gender"] = old.get("gender")
+    tags = []
+    for t in list(old.get("tags") or []) + list(merged.get("tags") or []):
+        if t and t not in tags:
+            tags.append(t)
+    merged["tags"] = tags
+    meds = []
+    for m in list(old.get("meds") or []) + list(merged.get("meds") or []):
+        if m and m not in meds:
+            meds.append(m)
+    merged["meds"] = meds
+    summaries = []
+    for s in (old.get("summary"), merged.get("summary")):
+        s = (s or "").strip()
+        if s and s not in summaries:
+            summaries.append(s)
+    merged["summary"] = "；".join(summaries)[:120]
+    merged["comments"] = ""  # stale comments must not outlive metrics
+    merged["metrics_fp"] = metrics_fingerprint(merged["metrics"])
+    return merged
