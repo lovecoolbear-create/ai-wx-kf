@@ -313,6 +313,38 @@ class RecordRepository:
         self.s.commit()
         return True
 
+    def replace_diet_foods(self, record: HealthRecord, foods: list[str], *,
+                           note: str | None = None) -> bool:
+        """客户指认食材后按项替换这餐的菜名（不另开一条）。
+
+        首次改动把原 item 存进 original_item 留痕；item 改写为菜名清单，
+        健康本/近餐/周报都读到更正后的内容。返回是否已提交。
+        """
+        from datetime import datetime
+        from sqlalchemy.orm.attributes import flag_modified
+        from shared.utils.health_context import is_revoked_record
+        if record is None or is_revoked_record(record) or not record.diet or not foods:
+            return False
+        diet = [dict(d) for d in record.diet]
+        first = diet[0]
+        first.setdefault("original_item", first.get("item"))
+        first["foods"] = list(foods)
+        first["item"] = "、".join(foods)
+        if note:
+            piece = note if note.startswith("客户更正：") else f"客户更正：{note}"
+            existing = (first.get("note") or "").strip()
+            if note not in existing:
+                first["note"] = f"{existing}；{piece}" if existing else piece
+        diet[0] = first
+        record.diet = diet
+        flag_modified(record, "diet")
+        raw = (record.raw_text or "").rstrip()
+        if note and note not in raw:
+            record.raw_text = f"{raw}\n客户更正：{note}" if raw else f"客户更正：{note}"
+        record.edited_at = datetime.utcnow()
+        self.s.commit()
+        return True
+
     def append_diet_correction(self, record: HealthRecord, user_text: str) -> bool:
         return self.append_record_correction(record, user_text, kind="diet")
 
