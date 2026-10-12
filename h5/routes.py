@@ -93,20 +93,44 @@ def profile_form(u: str = Query(""), sig: str = Query("")):
         metrics_html = ""
         if draft is not None:
             p = draft.payload or {}
-            age = p.get("age") or age
-            gender = p.get("gender") or gender
-            if p.get("tags"):
-                tags = set(p["tags"])
-                tags_none = False
-            if p.get("meds"):
-                meds = "、".join(p["meds"])
-                meds_none = False
+            target = (p.get("archive_target") or "self")
+            if target != "relative":
+                age = p.get("age") or age
+                gender = p.get("gender") or gender
+                if p.get("tags"):
+                    tags = set(p["tags"])
+                    tags_none = False
+                if p.get("meds"):
+                    meds = "、".join(p["meds"])
+                    meds_none = False
             summary = html.escape(p.get("summary", ""))
-            draft_banner = (
-                f'<div class="banner">'
-                f'已根据您的体检报告预填以下内容（{summary}）。'
-                f'<b>请逐项核对修改后再保存</b>，保存后才会写入您的档案。</div>')
-            metrics_html = _render_metrics_review(p.get("metrics") or [])
+            exam_date = html.escape(str(p.get("exam_date") or ""))
+            who = "、".join(x for x in [
+                html.escape(str(p.get("patient_name") or "")),
+                (f'{p.get("age")}岁' if p.get("age") else ""),
+                html.escape(str(p.get("gender") or "")),
+            ] if x)
+            if target == "relative":
+                draft_banner = (
+                    f'<div class="banner">'
+                    f'将写入<strong>亲属档</strong>（{who or "报告就诊人"}'
+                    f'{(" · "+exam_date) if exam_date else ""}；{summary}）。'
+                    f'<b>不会改动您本人的年龄/性别/慢病/用药</b>。'
+                    f'请核对指标后保存到亲属档。</div>')
+            else:
+                draft_banner = (
+                    f'<div class="banner">'
+                    f'已根据您的体检报告预填以下内容（{summary}'
+                    f'{(" · "+exam_date) if exam_date else ""}）。'
+                    f'<b>请逐项核对修改后再保存</b>，保存后才会写入您的档案。</div>')
+            findings = p.get("findings") or []
+            findings_html = ""
+            if findings:
+                items = "".join(f"<li>{html.escape(str(f))}</li>" for f in findings[:20])
+                findings_html = (
+                    f'<div class="grp">影像/文字结论（只读，随档案一并保存）</div>'
+                    f'<ul style="font-size:13px;line-height:1.6">{items}</ul>')
+            metrics_html = findings_html + _render_metrics_review(p.get("metrics") or [])
             comments = (p.get("comments") or "").strip()
             if not comments and p.get("metrics"):
                 # 兜底：回执后异步生成未完成时，打开 H5 现场补一次
@@ -216,18 +240,27 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
     session = get_session()
     metrics_flushed = 0
     metrics_total = 0
+    archive_note = ""
     try:
-        profile = ClientRepository(session).update_profile(
-            u, "", age=age, gender=gender,
-            tags=tags, tags_confirmed=tags_confirmed,
-            meds=meds, meds_confirmed=meds_confirmed)
+        draft = DraftRepository(session).get_draft(u)
+        target = ((draft.payload or {}).get("archive_target") if draft else None) or "self"
+        crepo = ClientRepository(session)
+        if target == "relative":
+            # 亲属档：绝不改本人 age/gender/tags/meds
+            profile = crepo.get_or_create(u, "")
+        else:
+            profile = crepo.update_profile(
+                u, "", age=age, gender=gender,
+                tags=tags, tags_confirmed=tags_confirmed,
+                meds=meds, meds_confirmed=meds_confirmed)
         pct = round(profile.profile_completeness * 100)
         # S17：客户已确认 → 勾选的指标（含客户改过的值）落打卡记录，草稿清除
-        draft = DraftRepository(session).get_draft(u)
         if draft is not None:
-            metrics_total = len((draft.payload or {}).get("metrics") or [])
+            payload = draft.payload or {}
+            metrics_total = len(payload.get("metrics") or [])
             from shared.schemas.understanding import ExtractedData, Metric
             selected = []
+            selected_dicts = []
             for key in form.keys():
                 if not (key.startswith("m") and key.endswith("_on")):
                     continue
@@ -236,36 +269,69 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
                     value = float(form.get(f"m{i}_value"))
                 except (TypeError, ValueError):
                     continue
+                mtype = form.get(f"m{i}_type") or "other"
+                munit = form.get(f"m{i}_unit") or ""
+                mname = form.get(f"m{i}_name") or None
                 selected.append(Metric(
-                    type=form.get(f"m{i}_type") or "other",
-                    value=value,
-                    unit=form.get(f"m{i}_unit") or "",
-                    name=form.get(f"m{i}_name") or None))
-            if selected:
-                # 客户可改写建议正文；落库一律 pending，须顾问复核后才算正式解读
-                comment = (form.get("comments") or "").strip() or None
-                if comment is None:
-                    comment = (draft.payload or {}).get("comments") or None
-                    comment = (comment or "").strip() or None
+                    type=mtype, value=value, unit=munit, name=mname))
+                selected_dicts.append({
+                    "type": mtype, "value": value, "unit": munit,
+                    "name": mname or "",
+                })
+            comment = (form.get("comments") or "").strip() or None
+            if comment is None:
+                comment = (payload.get("comments") or "").strip() or None
+            if target == "relative":
+                entry = crepo.upsert_relative_archive(
+                    u,
+                    age=payload.get("age"), gender=payload.get("gender"),
+                    name=payload.get("patient_name"),
+                    metrics=selected_dicts,
+                    findings=payload.get("findings") or [],
+                    exam_date=payload.get("exam_date"),
+                    summary=payload.get("summary"),
+                    comments=comment or "",
+                )
+                if entry is None:
+                    archive_note = (
+                        "<p style='color:#c0392b'>亲属档已满 2 位，未能保存。"
+                        "本人档案未被修改。</p>")
+                else:
+                    metrics_flushed = len(selected_dicts)
+                    findings_n = len(payload.get("findings") or [])
+                    archive_note = (
+                        f"<p>已写入亲属档第 {entry.get('slot')} 位"
+                        f"（{metrics_flushed} 项指标"
+                        f"{f' · {findings_n} 条结论' if findings_n else ''}）。"
+                        f"您本人的年龄/性别未被改动。</p>")
+            elif selected:
+                # 本人或新建挂靠客户：指标进打卡 + 影子
+                date_bit = payload.get("exam_date") or ""
+                findings_bit = "；".join(payload.get("findings") or [])[:200]
+                raw = f"[体检报告] {payload.get('summary', '')}"
+                if date_bit:
+                    raw = f"[体检报告:{date_bit}] {payload.get('summary', '')}"
+                if findings_bit:
+                    raw = (raw + "｜" + findings_bit)[:500]
                 RecordRepository(session).save_input(
                     client_id=profile.id,
-                    raw_text=f"[体检报告] {(draft.payload or {}).get('summary', '')}"[:500],
+                    raw_text=raw[:500],
                     extracted=ExtractedData(metrics=selected),
                     normalized_metrics=None, confidence=0.6,
                     msgid=f"report_draft_{draft.id}",
                     ai_comment=comment,
                     ai_comment_status="pending" if comment else None)
                 metrics_flushed = len(selected)
-                # 同步写入影子档案，侧边栏 / 健康本可见
                 from ai_platform.shadow.report_to_shadow import metrics_to_vitals
                 ShadowRepository(session).append_vitals(
                     u, metrics_to_vitals(selected), source="lab_report")
             DraftRepository(session).clear_draft(u)
     finally:
         session.close()
-    flushed_line = (f"<p>已同步 {metrics_flushed} 项（共提取 {metrics_total} 项）"
-                    f"报告指标到健康记录与健康本，侧边栏也能看到。</p>"
-                    ) if metrics_flushed else ""
+    flushed_line = archive_note or (
+        (f"<p>已同步 {metrics_flushed} 项（共提取 {metrics_total} 项）"
+         f"报告指标到健康记录与健康本，侧边栏也能看到。</p>")
+        if metrics_flushed else "")
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

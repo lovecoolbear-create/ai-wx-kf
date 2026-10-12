@@ -20,7 +20,7 @@ from ai_platform.understand.vl_models import vl_model_chain, with_vl_http_params
 logger = logging.getLogger("report_ocr")
 
 DASHSCOPE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-PROMPT_PATH = Path(__file__).resolve().parent / "prompt_report_v1.1.md"
+PROMPT_PATH = Path(__file__).resolve().parent / "prompt_report_v1.2.md"
 
 
 class ReportMetric(BaseModel):
@@ -36,11 +36,14 @@ class ReportMetric(BaseModel):
 class ReportExtraction(BaseModel):
     """体检报告结构化提取结果（草稿，未确认）"""
     doc_kind: str = "other"           # lab_report / body_comp / physical_exam / other
+    patient_name: Optional[str] = None
+    exam_date: Optional[str] = None
     age: Optional[int] = None
     gender: Optional[str] = None
     tags: list[str] = Field(default_factory=list)
     meds: list[str] = Field(default_factory=list)
     metrics: list[ReportMetric] = Field(default_factory=list)
+    findings: list[str] = Field(default_factory=list)  # 影像/文字结论
     summary: str = ""
     comments: str = ""              # AI 初步健康评估（参考性，H5 只读展示）
 
@@ -109,18 +112,18 @@ class ReportExtractor:
         kind = (result.doc_kind or "").lower()
         if any(token in kind for token in ("body", "体成分", "体测", "inbody")):
             result.doc_kind = "body_comp"
-        elif any(token in kind for token in ("report", "检验", "化验", "lab")):
+        elif any(token in kind for token in ("report", "检验", "化验", "lab", "影像", "ct", "mri", "超声", "彩超")):
             result.doc_kind = "lab_report"
         elif any(token in kind for token in ("physical", "体格", "体检")):
             result.doc_kind = "physical_exam"
         else:
             result.doc_kind = "other"
-        # 容错：非法分组归类 other；指标数硬上限 30
+        # 容错：非法分组归类 other；指标数硬上限 40
         valid_cats = {"general", "blood_rt", "urine", "biochem", "immune", "other"}
         for m in result.metrics:
             if m.category not in valid_cats:
                 m.category = "other"
-        result.metrics = result.metrics[:30]
+        result.metrics = result.metrics[:40]
         return result
 
 
@@ -152,7 +155,7 @@ def metrics_fingerprint(metrics) -> str:
     return hashlib.sha1(repr(rows).encode("utf-8")).hexdigest()[:16]
 
 
-def merge_report_metrics(old_metrics, new_metrics, limit: int = 30) -> list[dict]:
+def merge_report_metrics(old_metrics, new_metrics, limit: int = 40) -> list[dict]:
     """Merge two metric lists; same (name, type) keeps the newer value. Cap at limit."""
     by_key: dict[tuple[str, str], dict] = {}
     order: list[tuple[str, str]] = []
@@ -201,7 +204,17 @@ def merge_report_payload(old_payload: dict | None, new_payload: dict) -> dict:
         s = (s or "").strip()
         if s and s not in summaries:
             summaries.append(s)
-    merged["summary"] = "；".join(summaries)[:120]
+    merged["summary"] = "；".join(summaries)[:160]
+    findings = []
+    for f in list(old.get("findings") or []) + list(merged.get("findings") or []):
+        f = (f or "").strip()
+        if f and f not in findings:
+            findings.append(f)
+    merged["findings"] = findings[:40]
+    if not merged.get("exam_date") and old.get("exam_date"):
+        merged["exam_date"] = old.get("exam_date")
+    if not merged.get("patient_name") and old.get("patient_name"):
+        merged["patient_name"] = old.get("patient_name")
     merged["comments"] = ""  # stale comments must not outlive metrics
     merged["metrics_fp"] = metrics_fingerprint(merged["metrics"])
     return merged
