@@ -72,7 +72,8 @@ def test_reports_page_renders(env):
     assert "月报草稿审核" in resp.text
     assert "生成月报草稿" in resp.text
     assert "草稿队列" in resp.text
-    assert 'class="navitem active"' in resp.text   # 当前页高亮
+    # 月报已收进「更多」菜单：当前页在下拉里以 class="on" 高亮
+    assert 'class="on" href="/workbench/reports' in resp.text
 
 
 def test_reports_page_requires_token(env):

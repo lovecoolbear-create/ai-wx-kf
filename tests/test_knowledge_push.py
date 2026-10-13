@@ -110,8 +110,8 @@ class TestKnowledgePush:
 
 def test_workbench_kb_switch_rename(wb):
     page = wb.get(f"/workbench/client?t={TOKEN}&u={UID}")
-    assert "小知识推送开关" in page.text
-    assert "方案打卡追踪" in page.text or "催办无关" in page.text
+    assert "小知识" in page.text and "保存开关" in page.text
+    assert "不影响方案催办" in page.text
     r = wb.post(
         f"/workbench/client/outreach?t={TOKEN}",
         data={"u": UID, "accept": "0"},
@@ -124,7 +124,7 @@ def test_workbench_kb_switch_rename(wb):
     finally:
         s.close()
     page2 = wb.get(f"/workbench/client?t={TOKEN}&u={UID}")
-    assert "小知识推送开关" in page2.text
+    assert "小知识" in page2.text and "保存开关" in page2.text
 
 
 def test_scheduler_has_no_auto_knowledge_job():
