@@ -154,17 +154,8 @@ def profile_form(u: str = Query(""), sig: str = Query(""),
                     f'<ul style="font-size:13px;line-height:1.6">{items}</ul>')
             metrics_html = findings_html + _render_metrics_review(p.get("metrics") or [])
             comments = (p.get("comments") or "").strip()
-            if not comments and p.get("metrics"):
-                try:
-                    from ai_platform.understand.health_comments import HealthCommenter
-                    from ai_platform.understand.report_ocr import ReportExtraction
-                    c = HealthCommenter().generate(ReportExtraction.model_validate(p))
-                    if c:
-                        comments = c
-                        p["comments"] = c
-                        DraftRepository(session).save_draft(u, draft.open_kfid, p)
-                except Exception:
-                    pass
+            # GET 绝不调用 HealthCommenter：评估只由上传链路异步写入。
+            # 未就绪显示「评估生成中」；已尝试仍空显示「暂无」。
             if comments:
                 body = html.escape(comments)
                 metrics_html = (
@@ -173,6 +164,15 @@ def profile_form(u: str = Query(""), sig: str = Query(""),
                     f'{body}</textarea>'
                     f'<div class="cnote">可先改写明显不符处。保存后进入顾问待复核；'
                     f'顾问确认前不算正式档案解读，亦不构成医疗诊断。</div>'
+                ) + metrics_html
+            elif p.get("metrics"):
+                if p.get("comments_assessed"):
+                    note = "暂无评估（可先核对下方指标；需要时请让顾问在工作台补充）。"
+                else:
+                    note = "评估生成中，请稍候刷新本页；也可先核对下方指标。"
+                metrics_html = (
+                    f'<div class="grp">AI 初步评估与建议</div>'
+                    f'<div class="cnote">{note}</div>'
                 ) + metrics_html
     finally:
         session.close()

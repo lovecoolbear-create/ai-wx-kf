@@ -222,6 +222,17 @@ def merge_report_payload(old_payload: dict | None, new_payload: dict) -> dict:
     ):
         if old.get(key) not in (None, "") and merged.get(key) in (None, ""):
             merged[key] = old.get(key)
-    merged["comments"] = ""  # stale comments must not outlive metrics
-    merged["metrics_fp"] = metrics_fingerprint(merged["metrics"])
+    new_fp = metrics_fingerprint(merged["metrics"])
+    old_fp = old.get("metrics_fp") or metrics_fingerprint(old.get("metrics") or [])
+    merged["metrics_fp"] = new_fp
+    if new_fp != old_fp:
+        # 指标变了：旧评估作废，须重跑
+        merged["comments"] = ""
+        merged["comments_assessed"] = False
+    else:
+        # 指纹未变（重复页/无新指标）：保留已有评估，避免连发反复打模型
+        if not (merged.get("comments") or "").strip():
+            merged["comments"] = old.get("comments") or ""
+        if old.get("comments_assessed") and not merged.get("comments_assessed"):
+            merged["comments_assessed"] = True
     return merged

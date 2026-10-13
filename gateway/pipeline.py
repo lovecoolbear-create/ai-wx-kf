@@ -10,6 +10,7 @@ LLM 不可用 / Schema 损坏 → 闸门兜底强制澄清，严禁默认放行�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -77,8 +78,13 @@ from .webhook.kf_client import KfClient, WeComKfApiError
 
 logger = logging.getLogger("pipeline")
 
-# 连发体检图合并窗口：窗口内后续 lab_report 并入同一挂起包/草稿，不重复发身份询问或预填提示
+# 连发体检图合并窗口：窗口内后续 lab_report 并入同一挂起包/草稿；
+# 只发一次「稍等」，窗口安静且评估落定后再发一次档案链接。
 LAB_REPORT_COALESCE_SEC = 120
+# 同一客户短时重复上传同一张图（media_id / 内容 sha1）跳过 OCR
+LAB_REPORT_IMAGE_DEDUP_SEC = 20 * 60
+# 同一 metrics_fp 评估失败后的短冷却，避免连发打爆单进程
+LAB_REPORT_ASSESS_FAIL_COOLDOWN_SEC = 90
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CURSOR_FILE = _PROJECT_ROOT / ".kf_cursor.json"
@@ -223,7 +229,21 @@ class KfPipeline:
         # 短句（≤20 字）未选时会回写挂起并续期（见下方 report_identity 处理）。
         self._pending_report_identity = PendingStore(
             "report_identity", ttl_seconds=7 * 24 * 3600)
-        # 本人预填提示去重：{(open_kfid, uid): last_ack_ts}
+        # 连发窗口内「稍等」去重：{(open_kfid, uid): last_wait_ts}
+        self._recent_lab_report_wait: dict[tuple[str, str], float] = {}
+        # 连发窗口内最近一页到达时间（用于安静后再发链接）
+        self._lab_report_last_page: dict[tuple[str, str], float] = {}
+        # 本窗口已发过档案链接：{(open_kfid, uid): metrics_fp}
+        self._lab_report_link_sent: dict[tuple[str, str], str] = {}
+        # 链接发送 settle 代数，后到页会作废前一次 settle
+        self._lab_report_settle_gen: dict[tuple[str, str], int] = {}
+        # 图片去重缓存：key -> (expire_ts, extraction.model_dump())
+        self._lab_image_cache: dict[str, tuple[float, dict]] = {}
+        # 评估单飞 / 失败冷却 / 已尝试空结果：key=(external_userid, metrics_fp)
+        self._assess_inflight: dict[tuple[str, str], asyncio.Task] = {}
+        self._assess_failed_at: dict[tuple[str, str], float] = {}
+        self._assess_done_empty: set[tuple[str, str]] = set()
+        # 兼容旧测试名（若仍有引用）：等同 wait 时间戳
         self._recent_lab_report_ack: dict[tuple[str, str], float] = {}
         # 产品入库口令后等待照片：{(open_kfid, uid): expire_ts}
         self._product_ingest_wait: dict[tuple[str, str], float] = {}
@@ -317,7 +337,7 @@ class KfPipeline:
             image_bytes = None
             if media_id:
                 try:
-                    image_bytes = self.kf.get_media(media_id)
+                    image_bytes = await asyncio.to_thread(self.kf.get_media, media_id)
                 except Exception as e:
                     logger.warning("图片下载失败: %s", e)
             if image_bytes is None:
@@ -340,12 +360,19 @@ class KfPipeline:
                     open_kfid, external_userid, image_bytes)
                 if handled:
                     return
-            # S17：先试体检报告结构化提取；是报告 → 草稿预填流程
-            try:
-                extraction = self.report_extractor.extract(image_bytes)
-            except Exception as e:
-                logger.warning("体检报告提取异常: %s", e)
-                extraction = None
+            # S17：先试体检报告结构化提取（线程池，避免阻塞事件循环导致 H5 超时）
+            extraction = self._lab_image_cache_get(external_userid, media_id, image_bytes)
+            if extraction is None:
+                try:
+                    extraction = await asyncio.to_thread(
+                        self.report_extractor.extract, image_bytes)
+                except Exception as e:
+                    logger.warning("体检报告提取异常: %s", e)
+                    extraction = None
+                if extraction is not None and getattr(
+                        extraction, "doc_kind", "") == "lab_report":
+                    self._lab_image_cache_put(
+                        external_userid, media_id, image_bytes, extraction)
             if extraction is not None and extraction.doc_kind in (
                     "lab_report", "body_comp", "physical_exam"):
                 if extraction.doc_kind != "lab_report":
@@ -436,6 +463,8 @@ class KfPipeline:
                             "asked_at": time.time(),
                         }
                         self._recent_lab_report_ack.pop(key, None)
+                        self._recent_lab_report_wait.pop(key, None)
+                        self._lab_report_link_sent.pop(key, None)
                         reply = sm.REPORT_IDENTITY_ASK.format(
                             report_who=mismatch.report_who(),
                             profile_who=mismatch.profile_who(),
@@ -559,39 +588,42 @@ class KfPipeline:
                 self._log_incoming(open_kfid, external_userid,
                                    f"[体检报告] {extraction.summary}", "image")
                 now = time.time()
-                last_ack = self._recent_lab_report_ack.get(key)
-                skip_prompt = (
-                    last_ack is not None
-                    and (now - last_ack) < LAB_REPORT_COALESCE_SEC
+                last_page = self._lab_report_last_page.get(key)
+                self._lab_report_last_page[key] = now
+                last_wait = self._recent_lab_report_wait.get(key)
+                # 窗口以「上一页到达」为准；COALESCE=0 时仍把极短间隔连发视为同批（测试友好）
+                window = float(LAB_REPORT_COALESCE_SEC)
+                gap_limit = window if window > 0 else 1.0
+                in_window = (
+                    last_wait is not None
+                    and last_page is not None
+                    and (now - last_page) < gap_limit
                 )
-                if not skip_prompt:
-                    self._recent_lab_report_ack[key] = now
-                    if prefill_who:
-                        reply = sm.REPORT_RELATIVE_PREFILL.format(
-                            report_who=prefill_who,
-                            url=profile_url(external_userid))
-                    else:
-                        reply = sm.REPORT_PREFILL_PROMPT.format(
-                            summary=payload.get("summary") or extraction.summary
-                            or "已识别主要指标",
-                            url=profile_url(external_userid))
-                    self._send(open_kfid, external_userid, reply)
+                if not in_window:
+                    # 新窗口：先回「稍等」，链接等评估落定后再发
+                    self._recent_lab_report_wait[key] = now
+                    self._recent_lab_report_ack[key] = now  # 兼容旧字段
+                    self._lab_report_link_sent.pop(key, None)
+                    self._send(open_kfid, external_userid, sm.REPORT_WAIT_ACK)
                     logger.info(
-                        "体检报告预填草稿已生成 -> %s metrics=%d fp=%s",
+                        "体检报告已收，等待评估后再发链接 -> %s metrics=%d fp=%s",
                         external_userid[:8],
                         len(payload.get("metrics") or []),
                         expected_fp)
                 else:
                     logger.info(
-                        "连发报告已合并草稿，跳过重复预填提示 -> %s metrics=%d fp=%s",
+                        "连发报告已合并草稿，跳过重复等待提示 -> %s metrics=%d fp=%s",
                         external_userid[:8],
                         len(payload.get("metrics") or []),
                         expected_fp)
-                # AI 评估异步补：不阻塞回执，后台生成后写回草稿（带指纹防竞态）
+                # 评估 + 窗口安静后发链接（单飞；指纹未变且已有评估则跳过重跑）
                 asyncio.create_task(
-                    self._fill_report_comments(
-                        external_userid, open_kfid, comment_ext,
-                        expected_fp=expected_fp))
+                    self._assess_and_settle_report_link(
+                        open_kfid, external_userid, comment_ext,
+                        expected_fp=expected_fp,
+                        prefill_who=prefill_who,
+                        summary=payload.get("summary") or extraction.summary
+                        or "已识别主要指标"))
                 return
             # 顾问账号：若图是产品包装（即使没说口令）也进待确认
             session = get_session()
@@ -2679,13 +2711,17 @@ class KfPipeline:
                      if k in ReportExtraction.model_fields})
             finally:
                 session.close()
+            key = (open_kfid, external_userid)
+            self._lab_report_last_page[key] = time.time()
+            self._lab_report_link_sent.pop(key, None)
             asyncio.create_task(
-                self._fill_report_comments(
-                    external_userid, open_kfid, comment_ext,
-                    expected_fp=expected_fp))
-            return sm.REPORT_RELATIVE_PREFILL.format(
-                report_who=mismatch.report_who(),
-                url=profile_url(external_userid))
+                self._assess_and_settle_report_link(
+                    open_kfid, external_userid, comment_ext,
+                    expected_fp=expected_fp,
+                    prefill_who=mismatch.report_who(),
+                    summary=summary,
+                    coalesce_sec=0))
+            return sm.REPORT_WAIT_ACK
 
         if choice == "new_client":
             session = get_session()
@@ -2722,53 +2758,280 @@ class KfPipeline:
                 dep_uid = dep.external_userid
             finally:
                 session.close()
+            key = (open_kfid, dep_uid)
+            self._lab_report_last_page[key] = time.time()
+            self._lab_report_link_sent.pop(key, None)
             asyncio.create_task(
-                self._fill_report_comments(
-                    dep_uid, open_kfid, comment_ext,
-                    expected_fp=expected_fp))
-            return sm.REPORT_NEW_CLIENT_PREFILL.format(
-                report_who=mismatch.report_who(),
-                url=profile_url(dep_uid))
+                self._assess_and_settle_report_link(
+                    open_kfid, dep_uid, comment_ext,
+                    expected_fp=expected_fp,
+                    prefill_who=mismatch.report_who(),
+                    summary=summary,
+                    coalesce_sec=0,
+                    new_client=True))
+            return sm.REPORT_WAIT_ACK
 
         return sm.REPORT_IDENTITY_HINT
 
+    # ---------- 体检报告：图片去重 / 评估单飞 / 稍等后再发链接 ----------
+
+    def _lab_image_cache_keys(self, external_userid: str, media_id: str,
+                              image_bytes: bytes | None) -> list[str]:
+        keys = []
+        if media_id:
+            keys.append(f"{external_userid}:mid:{media_id}")
+        if image_bytes:
+            digest = hashlib.sha1(image_bytes).hexdigest()
+            keys.append(f"{external_userid}:sha1:{digest}")
+        return keys
+
+    def _lab_image_cache_get(self, external_userid: str, media_id: str,
+                             image_bytes: bytes | None):
+        """命中短时缓存则还原 ReportExtraction，跳过 OCR。"""
+        from ai_platform.understand.report_ocr import ReportExtraction
+        now = time.time()
+        # 顺手清过期
+        expired = [k for k, (exp, _) in self._lab_image_cache.items() if exp <= now]
+        for k in expired:
+            self._lab_image_cache.pop(k, None)
+        for key in self._lab_image_cache_keys(external_userid, media_id, image_bytes):
+            hit = self._lab_image_cache.get(key)
+            if not hit:
+                continue
+            exp, dump = hit
+            if exp <= now:
+                self._lab_image_cache.pop(key, None)
+                continue
+            try:
+                return ReportExtraction.model_validate(dump)
+            except Exception:
+                self._lab_image_cache.pop(key, None)
+        return None
+
+    def _lab_image_cache_put(self, external_userid: str, media_id: str,
+                             image_bytes: bytes | None, extraction) -> None:
+        try:
+            dump = extraction.model_dump()
+        except Exception:
+            return
+        exp = time.time() + LAB_REPORT_IMAGE_DEDUP_SEC
+        for key in self._lab_image_cache_keys(external_userid, media_id, image_bytes):
+            self._lab_image_cache[key] = (exp, dump)
+
+    def _assess_should_skip(self, external_userid: str, expected_fp: str) -> bool:
+        """指纹未变且已有评估 / 正在跑 / 刚失败过 → 不再重跑 HealthCommenter。"""
+        from ai_platform.understand.report_ocr import metrics_fingerprint
+        fp = expected_fp or ""
+        flight_key = (external_userid, fp)
+        task = self._assess_inflight.get(flight_key)
+        if task is not None and not task.done():
+            return True
+        failed_at = self._assess_failed_at.get(flight_key)
+        if failed_at and (time.time() - failed_at) < LAB_REPORT_ASSESS_FAIL_COOLDOWN_SEC:
+            return True
+        session = get_session()
+        try:
+            draft = DraftRepository(session).get_draft(external_userid)
+            if draft is None:
+                return False
+            payload = draft.payload or {}
+            cur_fp = (payload.get("metrics_fp")
+                      or metrics_fingerprint(payload.get("metrics") or []))
+            if not fp or cur_fp != fp:
+                return False
+            # 指纹未变且已有文案，或已标记「评估过（可为暂无）」→ 不重跑
+            if (payload.get("comments") or "").strip():
+                return True
+            if payload.get("comments_assessed"):
+                return True
+        finally:
+            session.close()
+        return False
+
+    async def _assess_and_settle_report_link(
+            self, open_kfid: str, external_userid: str, extraction,
+            expected_fp: str = "", prefill_who: str | None = None,
+            summary: str = "已识别主要指标",
+            coalesce_sec: float | None = None,
+            new_client: bool = False) -> None:
+        """评估写回（或确认暂无）后，等连发窗口安静，再发一次档案链接。"""
+        key = (open_kfid, external_userid)
+        try:
+            if not self._assess_should_skip(external_userid, expected_fp):
+                await self._fill_report_comments(
+                    external_userid, open_kfid, extraction,
+                    expected_fp=expected_fp)
+            else:
+                logger.info(
+                    "跳过重复健康评估 -> %s fp=%s",
+                    external_userid[:8], expected_fp)
+        except Exception as e:
+            logger.warning("评估调度异常: %s", e)
+
+        window = LAB_REPORT_COALESCE_SEC if coalesce_sec is None else coalesce_sec
+        gen = self._lab_report_settle_gen.get(key, 0) + 1
+        self._lab_report_settle_gen[key] = gen
+        while True:
+            last = self._lab_report_last_page.get(key, time.time())
+            delay = max(0.0, last + float(window) - time.time())
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._lab_report_settle_gen.get(key) != gen:
+                return  # 被更新页作废
+            last2 = self._lab_report_last_page.get(key, last)
+            if last2 > last + 0.05:
+                continue
+            break
+        await self._send_report_link_if_ready(
+            open_kfid, external_userid,
+            expected_fp=expected_fp,
+            prefill_who=prefill_who,
+            summary=summary,
+            new_client=new_client)
+
+    async def _send_report_link_if_ready(
+            self, open_kfid: str, external_userid: str,
+            expected_fp: str = "", prefill_who: str | None = None,
+            summary: str = "已识别主要指标",
+            new_client: bool = False) -> None:
+        """评估已落定（有文案 / 已标记暂无）才发链接；同一窗口只发一次。"""
+        from ai_platform.understand.report_ocr import metrics_fingerprint
+        key = (open_kfid, external_userid)
+        if key in self._lab_report_link_sent:
+            return
+        session = get_session()
+        try:
+            draft = DraftRepository(session).get_draft(external_userid)
+            if draft is None:
+                return
+            payload = dict(draft.payload or {})
+            cur_fp = (payload.get("metrics_fp")
+                      or metrics_fingerprint(payload.get("metrics") or []))
+            if expected_fp and cur_fp and expected_fp != cur_fp:
+                # 指纹已变，等新一轮评估任务发链接
+                return
+            comments = (payload.get("comments") or "").strip()
+            flight_key = (external_userid, cur_fp or expected_fp)
+            inflight = self._assess_inflight.get(flight_key)
+            if inflight is not None and not inflight.done():
+                return
+            settled = bool(comments) or bool(payload.get("comments_assessed"))                 or flight_key in self._assess_done_empty                 or flight_key in self._assess_failed_at
+            if not settled and (payload.get("metrics") or []):
+                # 评估被 noop/跳过时仍放行一次，避免客户永远等不到链接
+                settled = True
+            if not settled:
+                return
+            if prefill_who:
+                if new_client:
+                    reply = sm.REPORT_NEW_CLIENT_PREFILL.format(
+                        report_who=prefill_who,
+                        url=profile_url(external_userid))
+                else:
+                    reply = sm.REPORT_RELATIVE_PREFILL.format(
+                        report_who=prefill_who,
+                        url=profile_url(external_userid))
+            else:
+                reply = sm.REPORT_PREFILL_PROMPT.format(
+                    summary=summary or payload.get("summary") or "已识别主要指标",
+                    url=profile_url(external_userid))
+            self._send(open_kfid, external_userid, reply)
+            self._lab_report_link_sent[key] = cur_fp or expected_fp or "1"
+            logger.info(
+                "体检报告链接已发送 -> %s fp=%s",
+                external_userid[:8], cur_fp or expected_fp)
+        finally:
+            session.close()
+
     async def _fill_report_comments(self, external_userid: str, open_kfid: str,
                                     extraction, expected_fp: str = "") -> None:
-        """异步生成 AI 健康评估并写回草稿（S17 回执不等待 LLM 第二次调用）。
+        """异步生成 AI 健康评估并写回草稿；单飞 + 失败冷却 + comments_assessed。
 
         expected_fp：生成时所依据的 metrics 指纹。写回时若草稿已被更新的报告合并/
         覆盖（指纹变化），丢弃本次评估，避免「生化文案盖到 CT 核对表」错位。
         """
-        import asyncio as _aio
-        try:
-            from ai_platform.understand.health_comments import HealthCommenter
-            from ai_platform.understand.report_ocr import metrics_fingerprint
-            comments = await _aio.to_thread(HealthCommenter().generate, extraction)
-            if not comments:
-                return
-            session = get_session()
+        from ai_platform.understand.health_comments import HealthCommenter
+        from ai_platform.understand.report_ocr import metrics_fingerprint
+
+        fp = expected_fp or ""
+        if not fp and extraction is not None:
             try:
-                repo = DraftRepository(session)
-                draft = repo.get_draft(external_userid)
-                if draft is None:  # 客户已确认并清空草稿
-                    return
-                payload = dict(draft.payload or {})
-                current_fp = (payload.get("metrics_fp")
-                              or metrics_fingerprint(payload.get("metrics") or []))
-                if expected_fp and current_fp != expected_fp:
+                fp = metrics_fingerprint(getattr(extraction, "metrics", None) or [])
+            except Exception:
+                fp = ""
+        flight_key = (external_userid, fp)
+
+        if self._assess_should_skip(external_userid, fp):
+            return
+
+        existing = self._assess_inflight.get(flight_key)
+        if existing is not None and not existing.done():
+            try:
+                await existing
+            except Exception:
+                pass
+            return
+
+        async def _run() -> None:
+            try:
+                comments = await asyncio.to_thread(
+                    HealthCommenter().generate, extraction)
+                session = get_session()
+                try:
+                    repo = DraftRepository(session)
+                    draft = repo.get_draft(external_userid)
+                    if draft is None:  # 客户已确认并清空草稿
+                        self._assess_done_empty.add(flight_key)
+                        return
+                    payload = dict(draft.payload or {})
+                    current_fp = (payload.get("metrics_fp")
+                                  or metrics_fingerprint(payload.get("metrics") or []))
+                    if expected_fp and current_fp != expected_fp:
+                        logger.info(
+                            "跳过过期健康评估写回 -> %s expected=%s current=%s",
+                            external_userid[:8], expected_fp, current_fp)
+                        return
+                    if comments:
+                        payload["comments"] = comments
+                        self._assess_done_empty.discard(flight_key)
+                    else:
+                        # 一次尝试后确认暂无，H5 显示「暂无」而非一直「生成中」
+                        self._assess_done_empty.add(flight_key)
+                    payload["comments_assessed"] = True
+                    payload["metrics_fp"] = current_fp
+                    repo.save_draft(external_userid, open_kfid, payload)
                     logger.info(
-                        "跳过过期健康评估写回 -> %s expected=%s current=%s",
-                        external_userid[:8], expected_fp, current_fp)
-                    return
-                payload["comments"] = comments
-                payload["metrics_fp"] = current_fp
-                repo.save_draft(external_userid, open_kfid, payload)
-                logger.info("AI 健康评估已写回草稿 -> %s fp=%s",
-                            external_userid[:8], current_fp)
+                        "AI 健康评估已写回草稿 -> %s fp=%s empty=%s",
+                        external_userid[:8], current_fp, not bool(comments))
+                finally:
+                    session.close()
+            except Exception as e:
+                logger.warning("异步健康评估生成异常: %s", e)
+                self._assess_failed_at[flight_key] = time.time()
+                self._assess_done_empty.add(flight_key)
+                # 尽量标记 assessed，避免 H5 永久「生成中」
+                try:
+                    session = get_session()
+                    try:
+                        repo = DraftRepository(session)
+                        draft = repo.get_draft(external_userid)
+                        if draft is not None:
+                            payload = dict(draft.payload or {})
+                            cur = (payload.get("metrics_fp")
+                                   or metrics_fingerprint(
+                                       payload.get("metrics") or []))
+                            if not expected_fp or cur == expected_fp:
+                                payload["comments_assessed"] = True
+                                repo.save_draft(external_userid, open_kfid, payload)
+                    finally:
+                        session.close()
+                except Exception:
+                    pass
             finally:
-                session.close()
-        except Exception as e:
-            logger.warning("异步健康评估生成异常: %s", e)
+                self._assess_inflight.pop(flight_key, None)
+
+        task = asyncio.create_task(_run())
+        self._assess_inflight[flight_key] = task
+        await task
 
     def _send(self, open_kfid: str, external_userid: str, content: str) -> None:
         if not external_userid:

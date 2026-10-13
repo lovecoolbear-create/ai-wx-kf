@@ -35,7 +35,7 @@ class FakeKf:
         self.sent.append(c)
 
     def get_media(self, media_id):
-        return b"fake-image-bytes"
+        return f"fake-image-{media_id}".encode()
 
 
 class StubLabExtractor:
@@ -74,6 +74,8 @@ def env(monkeypatch):
     kf = FakeKf()
     understander = Understander(api_key="x")
     understander.api_key = ""  # LLM 不可用，走兜底
+    import gateway.pipeline as gp
+    monkeypatch.setattr(gp, "LAB_REPORT_COALESCE_SEC", 0)
     pipe = KfPipeline(kf=kf, understander=understander,
                       report_extractor=StubLabExtractor(),
                       cursor_store=CursorStore(Path(workdir) / "c.json"))
@@ -83,18 +85,35 @@ def env(monkeypatch):
     return pipe, kf
 
 
-def _send_image(pipe, msgid="img1"):
+async def _drain():
+    """跑完 _process_msg 后的后台评估/发链接任务。"""
+    for _ in range(40):
+        pending = [t for t in asyncio.all_tasks()
+                   if t is not asyncio.current_task() and not t.done()]
+        if not pending:
+            break
+        await asyncio.wait(pending, timeout=0.2)
+
+
+def _send_image(pipe, msgid="img1", media_id="mid1"):
     msg = {"msgtype": "image", "origin": 3, "external_userid": USER,
-           "msgid": msgid, "image": {"media_id": "mid1"}}
-    asyncio.run(pipe._process_msg(KF, msg))
+           "msgid": msgid, "image": {"media_id": media_id}}
+
+    async def _run():
+        await pipe._process_msg(KF, msg)
+        await _drain()
+
+    asyncio.run(_run())
 
 
 def test_lab_report_creates_draft_and_sends_link(env):
     pipe, kf = env
     _send_image(pipe)
-    assert len(kf.sent) == 1
-    reply = kf.sent[0]
-    assert "体检报告" in reply and "/h5/profile" in reply
+    # 先「稍等」，评估落定（空 API → 暂无）后再发带链接的预填
+    assert any("稍等" in m or "识别整理" in m for m in kf.sent), kf.sent
+    links = [m for m in kf.sent if "/h5/profile" in m]
+    assert len(links) == 1, kf.sent
+    assert "体检报告" in links[0] or "预填" in links[0]
     s = db.get_session()
     try:
         draft = DraftRepository(s).get_draft(USER)
