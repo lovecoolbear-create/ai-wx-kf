@@ -51,6 +51,7 @@ from shared.utils.meal_critique import (
     wants_photo_analysis, wants_photo_auto,
 )
 from shared.utils.claims import resolve_false_claims
+from persistence.pending_store import PendingStore
 from shared.utils.report_text import (
     compare_report_numbers, format_lab_report_brief, is_lab_report_overall_ask,
     lab_report_overall_subject, looks_like_body_comp_compare,
@@ -211,13 +212,17 @@ class KfPipeline:
         # 重启会重放未冲刷消息（打卡落库有 msgid 去重），好过静默丢消息。
         self._unflushed: dict[str, int] = {}
         self._pending_cursor: dict[str, str] = {}
-        # 重复打卡待确认：{(open_kfid, external_userid): pending dict}
-        # 内存态，重启丢失——最坏情况是客户重发一次，生产应落库（技术债）
-        self._pending_overwrite: dict[tuple[str, str], dict] = {}
-        # 模糊意图待确认（纯图疑似运动/饮食）：{(open_kfid, uid): pending}
-        self._pending_confirm: dict[tuple[str, str], dict] = {}
-        # 体检报告身份不符待选择：{(open_kfid, uid): {payload, mismatch, ...}}
-        self._pending_report_identity: dict[tuple[str, str], dict] = {}
+        # 挂起态落库（pending_state 表，带 TTL）：重启 / 多 worker 不丢。
+        # 接口仍是 dict 风格：{(open_kfid, external_userid): pending dict}
+        # 重复打卡待确认（覆盖/新增）
+        self._pending_overwrite = PendingStore("overwrite", ttl_seconds=24 * 3600)
+        # 模糊意图待确认（纯图疑似运动/饮食）
+        self._pending_confirm = PendingStore("confirm", ttl_seconds=24 * 3600)
+        # 体检报告身份不符待选择：{payload, mismatch, ...}
+        # TTL 7 天（比打卡确认长）：客户可能隔几天才回「亲属档/只解读」。
+        # 短句（≤20 字）未选时会回写挂起并续期（见下方 report_identity 处理）。
+        self._pending_report_identity = PendingStore(
+            "report_identity", ttl_seconds=7 * 24 * 3600)
         # 本人预填提示去重：{(open_kfid, uid): last_ack_ts}
         self._recent_lab_report_ack: dict[tuple[str, str], float] = {}
         # 产品入库口令后等待照片：{(open_kfid, uid): expire_ts}
@@ -1242,6 +1247,7 @@ class KfPipeline:
                     choice = "analyze_only"
                 if choice is None:
                     # 未选：保留挂起，轻提示；当前句若像普通闲聊则继续链路
+                    # 短句回写 = 续期（PendingStore.__setitem__ 重置 expires_at）
                     if len((text or "").strip()) <= 20:
                         self._pending_report_identity[key] = pending_ri
                         reply = sm.REPORT_IDENTITY_HINT
@@ -1343,9 +1349,19 @@ class KfPipeline:
                 # 无关：不默认落库（与重复打卡不同），当前句继续正常理解
                 logger.info("确认挂起取消(接话茬) -> %s", external_userid[:8])
 
-            # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库
+            # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库。
+            # TTL 过期后 pop 得到 None：若客户仍回「覆盖/新增」，须提示重报，禁止静默丢数。
             pending = self._pending_overwrite.pop(key, None)
-            if pending is not None and redline_now:
+            if pending is None:
+                decision = sm.overwrite_decision(text)
+                if decision in ("overwrite", "append"):
+                    reply = sm.OVERWRITE_EXPIRED
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action="overwrite_expired")
+                    logger.info("重复打卡挂起已过期/不存在 -> %s decision=%s",
+                                external_userid[:8], decision)
+                    return reply
+            elif pending is not None and redline_now:
                 records.save_input(**pending["save_kwargs"])
                 logger.info("重复打卡默认落库后继续红线 -> %s", external_userid[:8])
             elif pending is not None:

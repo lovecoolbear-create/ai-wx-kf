@@ -435,3 +435,20 @@ class AdvisorTask(Base):
     status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PendingState(Base):
+    """会话挂起态（重复打卡覆盖/新增、模糊意图确认、报告身份分流）。
+
+    原先放在进程内存，重启或多 worker 会丢；落库后任一 worker 都能接上。
+    每个 (namespace, open_kfid, external_userid) 只保留一条，过期即视为不存在。
+    """
+
+    __tablename__ = "pending_state"
+
+    namespace: Mapped[str] = mapped_column(String(32), primary_key=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    external_userid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
