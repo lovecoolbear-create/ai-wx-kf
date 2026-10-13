@@ -124,16 +124,17 @@ def _input_redline_result(kind: str, client: Optional["ClientContext"] = None) -
     return None
 
 
-# 升级草稿里的空承接。好的、请稍等没有医疗内容，不能单独发给客户。
+# 升级草稿里的空承接。好的、请您稍等没有医疗内容，不能单独发给客户。
+_EMPTY_ACK_PARTICLE = re.compile(r"[哦哈呀啊噢啦呢吧嘛～~\s]+$")
 _EMPTY_ACK = re.compile(
     r"^(?:好的?|嗯+|啊|哦|噢|"
-    r"请?稍[等候](?:一下|片刻)?|"
+    r"请(?:您|你)?稍[等候](?:一下|片刻)?|"
     r"收到～?)$"
 )
 
 
 def _without_empty_acks(text: str) -> str:
-    """删掉「好的」「请稍等一下」这种空承接分句。正经话留下。"""
+    """删掉「好的呢」「请您稍等哦～」这种空承接分句。正经话留下。"""
     parts = re.split(r"([。！？!?，,；;\n])", text or "")
     kept: list[str] = []
     i = 0
@@ -141,7 +142,7 @@ def _without_empty_acks(text: str) -> str:
         body = parts[i].strip()
         delim = parts[i + 1] if i + 1 < len(parts) else ""
         i += 2
-        core = re.sub(r"[哦哈呀啊噢啦～~\s]+$", "", body)
+        core = _EMPTY_ACK_PARTICLE.sub("", body)
         if not core or _EMPTY_ACK.match(core):
             continue
         kept.append(body + delim)
@@ -420,9 +421,10 @@ class SafetyGate:
         from shared.utils.utterance_safety import subject_is_self
         if subject_is_self(raw_text):
             return result
-        flag = (result.alerts or ["REDLINE_EMERGENCY"])[0]
-        from shared.utils.utterance_safety import _FAMILY_REPLY, FAMILY_READING_ACK
-        result.reply = _FAMILY_REPLY.get(flag, FAMILY_READING_ACK)
+        from shared.utils.utterance_safety import combined_critical_reply
+        flags = [flag for flag in (result.alerts or []) if flag] or ["REDLINE_EMERGENCY"]
+        result.reply = combined_critical_reply(
+            flags, allow_hypo_b=False, is_self=False)
         result.normalized_metrics = []
         result.reasons = list(result.reasons or []) + ["family_subject"]
         return result
@@ -449,22 +451,27 @@ class SafetyGate:
 
     def _check_critical(self, metrics: list[NormalizedMetric]) -> Optional[GateResult]:
         alerts: list[str] = []
-        reply = None
         details: list[str] = []
         for metric in metrics:
-            flag, this_reply = self._metric_critical(metric)
+            flag, _reply = self._metric_critical(metric)
             if not flag:
                 continue
-            if reply is None:
-                reply = this_reply
             if flag not in alerts:
                 alerts.append(flag)
             details.append(f"{metric.type}={metric.value}{metric.unit}")
         if not alerts:
             return None
+        from shared.utils.utterance_safety import (
+            combined_critical_reply, order_critical_flags,
+        )
+        alerts = order_critical_flags(alerts)
         return GateResult(
             action=GateAction.ALERT,
-            reply=reply,
+            reply=combined_critical_reply(
+                alerts,
+                allow_hypo_b=bool(self.config.allow_hypoglycemia_first_aid_script),
+                is_self=True,
+            ),
             alerts=alerts,
             normalized_metrics=metrics,
             reasons=["critical_value", *details],
@@ -505,12 +512,14 @@ class SafetyGate:
         from shared.utils.claims import NEUTRAL_ACK, without_unbacked_handoff
         stripped = without_unbacked_handoff(text, drop_soft_contact=True)
         remaining = _without_empty_acks(stripped)
-        if (not remaining or remaining == NEUTRAL_ACK
-                or remaining == templates.NO_ASSIGNED_ADVISOR):
-            return templates.NO_ASSIGNED_ADVISOR
+        note = templates.NO_ASSIGNED_ADVISOR
+        if not remaining or remaining == NEUTRAL_ACK:
+            return note
+        if note in remaining or note.rstrip("。") in remaining:
+            return remaining
         if not remaining.endswith(("。", "！", "？", "!", "?")):
             remaining += "。"
-        return remaining + templates.NO_ASSIGNED_ADVISOR
+        return remaining + note
 
     def _escalate_alert(self, output: UnderstandingOutput,
                         normalized: list[NormalizedMetric],
@@ -562,7 +571,7 @@ class SafetyGate:
                     action=GateAction.ALERT,
                     reply=self._escalate_text_for_client(
                         client, templates.ESCALATE_HANDOFF_REPLY),
-                    alerts=["ESCALATE_HANDOFF"],
+                    alerts=self._escalate_alerts(client, ["ESCALATE_HANDOFF"]),
                     normalized_metrics=normalized,
                     reasons=["intent_escalate", "unconfirmed_critical_dropped"],
                 )
@@ -580,7 +589,7 @@ class SafetyGate:
             return GateResult(
                 action=GateAction.ALERT,
                 reply=reply,
-                alerts=[flag],
+                alerts=self._escalate_alerts(client, [flag]),
                 normalized_metrics=normalized,
                 reasons=["intent_escalate", "output_redline"],
             )
@@ -590,10 +599,21 @@ class SafetyGate:
         return GateResult(
             action=GateAction.ALERT,
             reply=reply,
-            alerts=[flag],
+            alerts=self._escalate_alerts(client, [flag]),
             normalized_metrics=normalized,
             reasons=["intent_escalate"],
         )
+
+    def _escalate_alerts(self, client: Optional[ClientContext],
+                         alerts: list[str]) -> list[str]:
+        """没挂顾问时不落 ESCALATE_HANDOFF。没有人接这条队列。
+
+        危急和急救旗标留着。已挂顾问的升级告警不动。
+        """
+        from shared.constants.service_mode import is_advisor_bound
+        if is_advisor_bound(getattr(client, "service_mode", None)):
+            return list(alerts)
+        return [flag for flag in alerts if flag != "ESCALATE_HANDOFF"]
 
     @staticmethod
     def _check_output_redlines(draft: str) -> Optional[tuple[str, str]]:

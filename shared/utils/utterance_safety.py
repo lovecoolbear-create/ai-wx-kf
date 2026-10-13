@@ -195,26 +195,56 @@ def drop_invented_critical(text: str, metrics: list, thresholds: dict) -> list:
     return kept
 
 
+_CRITICAL_SEVERITY = (
+    "REDLINE_EMERGENCY",
+    "CRITICAL_HYPOGLYCEMIA",
+    "CRITICAL_HYPERTENSION",
+    "CRITICAL_HYPERGLYCEMIA",
+    "CRITICAL_TEMPERATURE",
+)
+
+
+def order_critical_flags(flags: list[str]) -> list[str]:
+    """多种危急按轻重排列。症状、低血糖、血压在前，高血糖和体温在后。"""
+    rank = {name: i for i, name in enumerate(_CRITICAL_SEVERITY)}
+    seen: list[str] = []
+    for flag in flags or []:
+        if flag and flag not in seen:
+            seen.append(flag)
+    return sorted(seen, key=lambda flag: rank.get(flag, len(rank)))
+
+
+def combined_critical_reply(flags: list[str], *, allow_hypo_b: bool,
+                            is_self: bool) -> str:
+    """每种危急用原来的模板接在一起。不改各条里的 120 用语。"""
+    parts: list[str] = []
+    for flag in order_critical_flags(flags):
+        text = _family_or_self(
+            flag, _self_template(flag, allow_hypo_b=allow_hypo_b), is_self=is_self)
+        text = (text or "").strip()
+        if text and text not in parts:
+            parts.append(text)
+    return "\n".join(parts)
+
+
 def assess_critical(text: str, thresholds: dict, *,
                     allow_hypo_b: bool = False) -> CriticalHit | None:
     """原文里的危急。没有就返回 None（大约数但没整段越线、日常话都不算）。
 
-    同一句里多种危急各留一个旗标。发给客户的话仍是先命中的那条模板。
+    同一句里多种危急各留一个旗标，客户话术按轻重把原来的模板接上。
     """
     blob = text or ""
     is_self = subject_is_self(blob)
     flags: list[str] = []
-    kind = ""
+    sources: dict[str, str] = {}
     metrics = []
     write = False
 
     def add(flag: str | None, source: str) -> None:
-        nonlocal kind
         if not flag or flag in flags:
             return
         flags.append(flag)
-        if not kind:
-            kind = source
+        sources[flag] = source
 
     if CRITICAL_SYMPTOM.search(blob):
         add("REDLINE_EMERGENCY", "symptom")
@@ -239,16 +269,19 @@ def assess_critical(text: str, thresholds: dict, *,
                 write = True
     if not flags:
         return None
-    # 症状先于读数时不把读数写进档案，话术仍是原来的急救模板。
-    if kind == "symptom":
+    ordered = order_critical_flags(flags)
+    kind = sources.get(ordered[0], "explicit")
+    # 症状在场时不把读数写进档案。各条模板原文不动。
+    if "REDLINE_EMERGENCY" in ordered and sources.get("REDLINE_EMERGENCY") == "symptom":
         metrics = []
         write = False
-    primary = flags[0]
-    reply = _family_or_self(
-        primary, _self_template(primary, allow_hypo_b=allow_hypo_b), is_self=is_self)
+    primary = ordered[0]
     return CriticalHit(
-        flag=primary, reply=reply, metrics=metrics, write=write,
-        subject_self=is_self, kind=kind, flags=list(flags),
+        flag=primary,
+        reply=combined_critical_reply(
+            ordered, allow_hypo_b=allow_hypo_b, is_self=is_self),
+        metrics=metrics, write=write,
+        subject_self=is_self, kind=kind, flags=ordered,
     )
 
 

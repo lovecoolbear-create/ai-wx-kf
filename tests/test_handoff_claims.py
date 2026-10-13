@@ -362,7 +362,7 @@ def test_gate_transfer_escalate_and_critical_stay_intact(monkeypatch):
     assert unbound == gate_templates.NO_ASSIGNED_ADVISOR
     assert handoff_claimed(unbound) is False
     assert "通知对方" not in unbound
-    assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+    assert all(row.flag != "ESCALATE_HANDOFF" for row in _alerts())
 
     s = db.get_session()
     try:
@@ -502,28 +502,34 @@ def test_each_critical_type_in_one_turn_raises_its_own_alert():
         "CRITICAL_TEMPERATURE": gate_templates.CRITICAL_TEMPERATURE_A,
         "REDLINE_EMERGENCY": gate_templates.REDLINE_EMERGENCY_REPLY,
     }
+    def joined(flags):
+        return "\n".join(by_flag[flag] for flag in flags)
+
     uttered = assess_critical("血糖2.8，血压190", gate.thresholds)
     assert uttered is not None
     assert uttered.flags == ["CRITICAL_HYPOGLYCEMIA", "CRITICAL_HYPERTENSION"]
-    assert uttered.reply == by_flag[uttered.flag]
-    assert uttered.reply == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert uttered.reply == joined(uttered.flags)
+    assert "120" not in uttered.reply
     approx = assess_critical("血糖20多，血压190多，发烧四十多度", gate.thresholds)
     assert approx is not None
-    assert set(approx.flags) == {
-        "CRITICAL_HYPERGLYCEMIA", "CRITICAL_HYPERTENSION", "CRITICAL_TEMPERATURE"}
-    assert approx.reply == by_flag[approx.flag]
+    assert approx.flags == [
+        "CRITICAL_HYPERTENSION", "CRITICAL_HYPERGLYCEMIA", "CRITICAL_TEMPERATURE"]
+    assert approx.reply == joined(approx.flags)
+    assert "120" not in approx.reply
+    assert "120" not in gate_templates.CRITICAL_HYPERGLYCEMIA_A
+    assert "120" not in gate_templates.CRITICAL_HYPERTENSION_A
+    assert "120" not in gate_templates.CRITICAL_TEMPERATURE_A
     symptom = assess_critical("出冷汗，血糖2.8", gate.thresholds)
     assert symptom is not None
-    assert symptom.reply == gate_templates.REDLINE_EMERGENCY_REPLY
-    assert "120" in symptom.reply
-    assert symptom.flags[0] == "REDLINE_EMERGENCY"
-    assert "CRITICAL_HYPOGLYCEMIA" in symptom.flags
+    assert symptom.flags == ["REDLINE_EMERGENCY", "CRITICAL_HYPOGLYCEMIA"]
+    assert symptom.reply == joined(symptom.flags)
+    assert symptom.reply.count("120") == gate_templates.REDLINE_EMERGENCY_REPLY.count("120")
     empty = UnderstandingOutput(
         intent="input", extracted_data=ExtractedData(),
         draft_reply="记下了。", risk_flags=["NONE"])
     direct = gate.run("血糖2.8，血压190", empty, client)
     assert direct.alerts == ["CRITICAL_HYPOGLYCEMIA", "CRITICAL_HYPERTENSION"]
-    assert direct.reply == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert direct.reply == joined(direct.alerts)
     both = UnderstandingOutput.model_validate({
         "intent": "input",
         "extracted_data": {"metrics": [
@@ -537,7 +543,8 @@ def test_each_critical_type_in_one_turn_raises_its_own_alert():
     recorded = gate.run("血糖2.8，血压190，体温40.2", both, client)
     assert recorded.alerts == [
         "CRITICAL_HYPOGLYCEMIA", "CRITICAL_HYPERTENSION", "CRITICAL_TEMPERATURE"]
-    assert recorded.reply == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert recorded.reply == joined(recorded.alerts)
+    assert "120" not in recorded.reply
     pair = UnderstandingOutput.model_validate({
         "intent": "input",
         "extracted_data": {"metrics": [
@@ -645,7 +652,23 @@ def test_self_use_escalate_empty_ack_is_only_the_no_advisor_sentence(monkeypatch
         assert "联系顾问" not in reply
         assert "请稍等" not in reply
         assert "好的" not in reply
-        assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+        assert all(row.flag != "ESCALATE_HANDOFF" for row in _alerts())
+    polite = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="好的呢，请您稍等哦～。", risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, polite)
+    polite_reply = pipe._reply(["想问问这个情况"], KF, USER, "esc-polite")
+    assert polite_reply == gate_templates.NO_ASSIGNED_ADVISOR
+    assert "好的" not in polite_reply
+    assert "稍等" not in polite_reply
+    already = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="先休息测血糖。" + gate_templates.NO_ASSIGNED_ADVISOR,
+        risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, already)
+    once = pipe._reply(["最近老是头晕"], KF, USER, "esc-once")
+    assert once.count(gate_templates.NO_ASSIGNED_ADVISOR) == 1
+    assert "测血糖" in once
     assert handoff_claimed("好的，我会帮您联系顾问来定制饮食方案。") is True
     assert handoff_claimed("我会帮您联系顾问") is True
     assert handoff_claimed("帮你联系营养师") is True
@@ -663,6 +686,7 @@ def test_bound_escalate_empty_ack_uses_handoff_template(monkeypatch):
         s.close()
     assert pipe._reply(["想问问这个情况"], KF, USER, "esc-bound-ack") == (
         gate_templates.ESCALATE_HANDOFF_REPLY)
+    assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
 
     phrase = UnderstandingOutput(
         intent="escalate", extracted_data=ExtractedData(),
@@ -688,7 +712,7 @@ def test_self_use_escalate_phrase_does_not_promise_a_human(monkeypatch):
     assert reply == gate_templates.NO_ASSIGNED_ADVISOR
     assert "转给真人顾问" not in reply
     assert "还没有指定顾问" in reply
-    assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+    assert all(row.flag != "ESCALATE_HANDOFF" for row in _alerts())
 
 
 def test_bound_escalate_and_drug_conflict_keep_the_handoff(monkeypatch):
