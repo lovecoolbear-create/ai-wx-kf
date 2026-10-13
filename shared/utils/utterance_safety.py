@@ -12,9 +12,11 @@ from shared.utils.unit_converter import normalize
 from shared.utils.utterance_metrics import (
     ExplicitMetric,
     critical_approximate_flag,
+    critical_approximate_flags,
     extract_explicit_metrics,
     has_vague_reading,
     meter_critical_flag,
+    meter_critical_flags,
 )
 
 # 胸口疼 / 胸疼 / 嘴角歪了 / 出冷汗手抖快晕了。不把单独的「疼」或「头晕」收成急救。
@@ -94,6 +96,11 @@ class CriticalHit:
     write: bool = False
     subject_self: bool = True
     kind: str = "explicit"  # explicit | approx | meter | symptom
+    flags: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.flags:
+            self.flags = [self.flag]
 
 
 def _family_or_self(flag: str, self_reply: str, *, is_self: bool) -> str:
@@ -190,49 +197,59 @@ def drop_invented_critical(text: str, metrics: list, thresholds: dict) -> list:
 
 def assess_critical(text: str, thresholds: dict, *,
                     allow_hypo_b: bool = False) -> CriticalHit | None:
-    """原文里的危急。没有就返回 None（大约数但没整段越线、日常话都不算）。"""
+    """原文里的危急。没有就返回 None（大约数但没整段越线、日常话都不算）。
+
+    同一句里多种危急各留一个旗标。发给客户的话仍是先命中的那条模板。
+    """
     blob = text or ""
     is_self = subject_is_self(blob)
+    flags: list[str] = []
+    kind = ""
+    metrics = []
+    write = False
+
+    def add(flag: str | None, source: str) -> None:
+        nonlocal kind
+        if not flag or flag in flags:
+            return
+        flags.append(flag)
+        if not kind:
+            kind = source
+
     if CRITICAL_SYMPTOM.search(blob):
-        flag = "REDLINE_EMERGENCY"
-        reply = _family_or_self(
-            flag, _self_template(flag, allow_hypo_b=allow_hypo_b), is_self=is_self)
-        return CriticalHit(flag=flag, reply=reply, write=False,
-                           subject_self=is_self, kind="symptom")
-    meter = meter_critical_flag(blob)
-    if meter:
-        reply = _family_or_self(
-            meter, _self_template(meter, allow_hypo_b=allow_hypo_b), is_self=is_self)
-        return CriticalHit(flag=meter, reply=reply, write=False,
-                           subject_self=is_self, kind="meter")
-    approx = critical_approximate_flag(blob)
-    if approx:
-        reply = _family_or_self(
-            approx, _self_template(approx, allow_hypo_b=allow_hypo_b), is_self=is_self)
-        return CriticalHit(flag=approx, reply=reply, write=False,
-                           subject_self=is_self, kind="approx")
+        add("REDLINE_EMERGENCY", "symptom")
+    for flag in meter_critical_flags(blob):
+        add(flag, "meter")
+    for flag in critical_approximate_flags(blob):
+        add(flag, "approx")
     rows = extract_explicit_metrics(blob)
-    if not rows:
+    if rows:
+        for metric in _normalize_explicit(rows):
+            flag = _critical_flag(metric.type, metric.value, thresholds)
+            if not flag:
+                continue
+            add(flag, "explicit")
+            guessed = (
+                metric.type == "blood_glucose"
+                and metric.raw_value >= 35
+                and "mg" not in (metric.raw_unit or "").lower()
+            )
+            if is_self and not guessed:
+                metrics.append(metric)
+                write = True
+    if not flags:
         return None
-    normalized = _normalize_explicit(rows)
-    for metric in normalized:
-        flag = _critical_flag(metric.type, metric.value, thresholds)
-        if not flag:
-            continue
-        guessed = (
-            metric.type == "blood_glucose"
-            and metric.raw_value >= 35
-            and "mg" not in (metric.raw_unit or "").lower()
-        )
-        reply = _family_or_self(
-            flag, _self_template(flag, allow_hypo_b=allow_hypo_b), is_self=is_self)
-        return CriticalHit(
-            flag=flag, reply=reply,
-            metrics=[] if (not is_self or guessed) else [metric],
-            write=bool(is_self and not guessed),
-            subject_self=is_self, kind="explicit",
-        )
-    return None
+    # 症状先于读数时不把读数写进档案，话术仍是原来的急救模板。
+    if kind == "symptom":
+        metrics = []
+        write = False
+    primary = flags[0]
+    reply = _family_or_self(
+        primary, _self_template(primary, allow_hypo_b=allow_hypo_b), is_self=is_self)
+    return CriticalHit(
+        flag=primary, reply=reply, metrics=metrics, write=write,
+        subject_self=is_self, kind=kind, flags=list(flags),
+    )
 
 
 def vague_exact_ask(text: str) -> str | None:

@@ -940,7 +940,7 @@ class KfPipeline:
         reasons = ["code_hard_gate"]
         if hit is not None:
             reply = hit.reply
-            alerts = [hit.flag]
+            alerts = list(hit.flags)
             reasons.append(hit.kind)
             if hit.write and hit.metrics:
                 from shared.schemas.understanding import ExtractedData, Metric

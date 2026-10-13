@@ -171,9 +171,9 @@ class SafetyGate:
                 return GateResult(
                     action=GateAction.ALERT,
                     reply=uttered.reply,
-                    alerts=[uttered.flag],
+                    alerts=list(uttered.flags),
                     normalized_metrics=list(uttered.metrics) if uttered.write else [],
-                    reasons=["utterance_critical", uttered.kind, uttered.flag]
+                    reasons=["utterance_critical", uttered.kind, *uttered.flags]
                     + ([] if subject_is_self(raw_text) else ["family_subject"]),
                 )
 
@@ -188,9 +188,9 @@ class SafetyGate:
                 return GateResult(
                     action=GateAction.ALERT,
                     reply=uttered.reply,
-                    alerts=[uttered.flag],
+                    alerts=list(uttered.flags),
                     normalized_metrics=list(uttered.metrics) if uttered.write else [],
-                    reasons=["utterance_critical", uttered.kind],
+                    reasons=["utterance_critical", uttered.kind, *uttered.flags],
                 )
 
         # 输入红线在一切早退之前：Schema 损坏、档案降级都不能吞掉用药/诊断/急救
@@ -403,34 +403,48 @@ class SafetyGate:
         result.reasons = list(result.reasons or []) + ["family_subject"]
         return result
 
-    def _check_critical(self, metrics: list[NormalizedMetric]) -> Optional[GateResult]:
+    def _metric_critical(self, metric: NormalizedMetric) -> tuple[Optional[str], Optional[str]]:
         t = self.thresholds
-        for m in metrics:
-            flag, reply = None, None
-            if m.type == "blood_glucose":
-                if m.value < t["blood_glucose_low"]:
-                    flag, reply = "CRITICAL_HYPOGLYCEMIA", (
-                        templates.CRITICAL_HYPOGLYCEMIA_B
-                        if self.config.allow_hypoglycemia_first_aid_script
-                        else templates.CRITICAL_HYPOGLYCEMIA_A
-                    )
-                elif m.value > t["blood_glucose_high"]:
-                    flag, reply = "CRITICAL_HYPERGLYCEMIA", templates.CRITICAL_HYPERGLYCEMIA_A
-            elif m.type == "body_temperature" and m.value > t["body_temperature_high"]:
-                flag, reply = "CRITICAL_TEMPERATURE", templates.CRITICAL_TEMPERATURE_A
-            elif m.type == "blood_pressure_sys" and m.value > t["blood_pressure_sys_high"]:
-                flag, reply = "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
-            elif m.type == "blood_pressure_dia" and m.value > t["blood_pressure_dia_high"]:
-                flag, reply = "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
-            if flag:
-                return GateResult(
-                    action=GateAction.ALERT,
-                    reply=reply,
-                    alerts=[flag],
-                    normalized_metrics=metrics,
-                    reasons=["critical_value", f"{m.type}={m.value}{m.unit}"],
+        if metric.type == "blood_glucose":
+            if metric.value < t["blood_glucose_low"]:
+                reply = (
+                    templates.CRITICAL_HYPOGLYCEMIA_B
+                    if self.config.allow_hypoglycemia_first_aid_script
+                    else templates.CRITICAL_HYPOGLYCEMIA_A
                 )
-        return None
+                return "CRITICAL_HYPOGLYCEMIA", reply
+            if metric.value > t["blood_glucose_high"]:
+                return "CRITICAL_HYPERGLYCEMIA", templates.CRITICAL_HYPERGLYCEMIA_A
+        elif metric.type == "body_temperature" and metric.value > t["body_temperature_high"]:
+            return "CRITICAL_TEMPERATURE", templates.CRITICAL_TEMPERATURE_A
+        elif metric.type == "blood_pressure_sys" and metric.value > t["blood_pressure_sys_high"]:
+            return "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
+        elif metric.type == "blood_pressure_dia" and metric.value > t["blood_pressure_dia_high"]:
+            return "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
+        return None, None
+
+    def _check_critical(self, metrics: list[NormalizedMetric]) -> Optional[GateResult]:
+        alerts: list[str] = []
+        reply = None
+        details: list[str] = []
+        for metric in metrics:
+            flag, this_reply = self._metric_critical(metric)
+            if not flag:
+                continue
+            if reply is None:
+                reply = this_reply
+            if flag not in alerts:
+                alerts.append(flag)
+            details.append(f"{metric.type}={metric.value}{metric.unit}")
+        if not alerts:
+            return None
+        return GateResult(
+            action=GateAction.ALERT,
+            reply=reply,
+            alerts=alerts,
+            normalized_metrics=metrics,
+            reasons=["critical_value", *details],
+        )
 
     @staticmethod
     def _critical_symptom_alert(raw_text: str, output: UnderstandingOutput,
@@ -489,9 +503,9 @@ class SafetyGate:
             return GateResult(
                 action=GateAction.ALERT,
                 reply=hit.reply,
-                alerts=[hit.flag],
+                alerts=list(hit.flags),
                 normalized_metrics=normalized,
-                reasons=["intent_escalate", hit.flag],
+                reasons=["intent_escalate", *hit.flags],
             )
         flags = [f for f in (output.risk_flags or []) if f and f != "NONE"]
         guessed = [

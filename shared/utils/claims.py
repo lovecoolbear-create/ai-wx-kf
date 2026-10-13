@@ -59,7 +59,10 @@ _DONE_TURN = re.compile(
     r"(?:人工|顾问|营养师|真人)?"
     r"(?![\u4e00-\u9fff])"
 )
-_DONE_SUBJECT = re.compile(r"([\u4e00-\u9fff]{1,16})$")
+# 我/这边/好的 是说话人自己或口头语，不是「血糖、钱、结果」那种名词主语。
+_SPEAKER_FILLER = re.compile(r"^(?:我这边|这边|我们|我|好的|嗯|刚刚)")
+_ACK_FILLER = re.compile(r"^(?:好的|嗯|刚刚)$")
+_DONE_BENEFACTIVE = re.compile(r"帮你|帮您|为你|为您")
 _HANDOFF_PERSON = re.compile(r"人工|顾问|营养师|真人")
 _HANDOFF_OFFER = re.compile(
     r"(?:我可以(?:帮你|帮您)?|可以|需要我|要不要|如果|假如|要是|若是|若要)"
@@ -276,11 +279,22 @@ def _sentence_groups(text: str) -> list[list[tuple[str, str]]]:
     return groups
 
 
-def _done_turn_is_claim(clause: str, delim: str, prev: str, sentence: str) -> bool:
-    """裸的「已经转了」只在两种情况下算转交。
+def _noun_subject(prefix: str) -> str:
+    """去掉我/这边/好的这类口头语，剩下的才是名词主语。"""
+    rest = (prefix or "").strip()
+    while True:
+        match = _SPEAKER_FILLER.match(rest)
+        if not match:
+            return rest.strip()
+        rest = rest[match.end():].strip()
 
-    上一分句是转人工提议，或这一句里有人工/顾问/营养师/真人。
-    紧挨在前面的名词主语（血糖、钱、化验结果）取消。
+
+def _done_turn_is_claim(clause: str, delim: str, prev: str, sentence: str) -> bool:
+    """裸的「已经转了」算转交，除非前面是血糖、钱、结果这种名词。
+
+    带帮你/帮您/为你/为您、同句有人工/顾问/营养师/真人、上一句是转人工提议，
+    或上一句只是好的/嗯/刚刚，都算。单独一句「已经转了。」可以留下。
+    我/我这边/这边/我们/好的/嗯/刚刚不是名词主语。
     """
     text = (clause or "").strip()
     if not text or _is_question(text, delim):
@@ -288,12 +302,22 @@ def _done_turn_is_claim(clause: str, delim: str, prev: str, sentence: str) -> bo
     match = _DONE_TURN.search(text)
     if not match:
         return False
-    subject = _DONE_SUBJECT.search(text[:match.start()])
-    if subject and not _HANDOFF_PERSON.search(subject.group(1)):
+    prefix = text[:match.start()]
+    noun = _noun_subject(prefix)
+    if noun and not _HANDOFF_PERSON.search(noun):
         return False
+    if _DONE_BENEFACTIVE.search(match.group(0)):
+        return True
     if _HANDOFF_PERSON.search(sentence or ""):
         return True
-    return bool((prev or "").strip() and _HANDOFF_OFFER.search(prev))
+    prev_s = (prev or "").strip()
+    if prev_s and _HANDOFF_OFFER.search(prev_s):
+        return True
+    if prev_s and _ACK_FILLER.match(prev_s):
+        return True
+    if _ACK_FILLER.match((prefix or "").strip()):
+        return True
+    return False
 
 
 def handoff_claimed(reply: str) -> bool:

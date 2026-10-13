@@ -184,10 +184,44 @@ def test_turned_better_money_or_lab_is_not_a_handoff():
     ):
         assert handoff_claimed(text) is False, text
         assert without_unbacked_handoff(text) == text, text
-    # 名词主语取消，即使上一句是转人工提议。
-    mixed = "我可以帮你转人工，钱已经转了。"
-    assert handoff_claimed(mixed) is False
-    assert without_unbacked_handoff(mixed) == mixed
+    # 名词主语取消，即使上一句是转人工提议，或带着帮你/为您。
+    for mixed in (
+        "我可以帮你转人工，钱已经转了。",
+        "血糖已经帮你转了",
+        "钱已经为您转了",
+        "结果已经转了",
+        "已经转了。",
+        "已经转了",
+    ):
+        assert handoff_claimed(mixed) is False, mixed
+        assert without_unbacked_handoff(mixed) == mixed, mixed
+
+
+def test_speaker_filler_with_benefactive_is_a_claim():
+    for text in (
+        "我已经帮你转了。",
+        "我已帮你转了营养师。",
+        "我已经帮您转过去了",
+        "这边已经帮你转过去了",
+        "我们已帮您转了",
+        "我这边已经帮你转了",
+        "好的已帮你转了",
+        "已帮你转了。",
+        "已为您转了。",
+        "已经为您转过去了",
+        "刚刚已经为您转过去了",
+    ):
+        assert handoff_claimed(text) is True, text
+        assert without_unbacked_handoff(text) == "收到～", text
+    ack = "好的，已经转了。"
+    assert handoff_claimed(ack) is True
+    assert without_unbacked_handoff(ack) == "好的"
+    helped = "嗯，已经帮你转了。"
+    assert handoff_claimed(helped) is True
+    assert without_unbacked_handoff(helped) == "嗯"
+    for text in ("嗯，已经转了。", "刚刚，已经转了。"):
+        assert handoff_claimed(text) is True, text
+        assert without_unbacked_handoff(text) in ("嗯", "刚刚"), text
 
 
 def test_finished_handoff_with_ne_or_ma_is_still_a_claim():
@@ -448,6 +482,69 @@ def test_confirmed_critical_uses_the_matching_template():
     assert signed_hit is not None
     assert signed_hit.reply == gate_templates.CRITICAL_HYPOGLYCEMIA_B
     assert signed_hit.alerts == ["CRITICAL_HYPOGLYCEMIA"]
+
+
+def test_each_critical_type_in_one_turn_raises_its_own_alert():
+    from ai_platform.safety_gate.gate import ClientContext, SafetyGate
+    from shared.config.settings import RecordTypeConfig
+    from shared.utils.utterance_safety import assess_critical
+    gate = SafetyGate(RecordTypeConfig())
+    client = ClientContext(client_id="c", profile_completeness=0.9)
+    by_flag = {
+        "CRITICAL_HYPOGLYCEMIA": gate_templates.CRITICAL_HYPOGLYCEMIA_A,
+        "CRITICAL_HYPERGLYCEMIA": gate_templates.CRITICAL_HYPERGLYCEMIA_A,
+        "CRITICAL_HYPERTENSION": gate_templates.CRITICAL_HYPERTENSION_A,
+        "CRITICAL_TEMPERATURE": gate_templates.CRITICAL_TEMPERATURE_A,
+        "REDLINE_EMERGENCY": gate_templates.REDLINE_EMERGENCY_REPLY,
+    }
+    uttered = assess_critical("血糖2.8，血压190", gate.thresholds)
+    assert uttered is not None
+    assert uttered.flags == ["CRITICAL_HYPOGLYCEMIA", "CRITICAL_HYPERTENSION"]
+    assert uttered.reply == by_flag[uttered.flag]
+    assert uttered.reply == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    approx = assess_critical("血糖20多，血压190多，发烧四十多度", gate.thresholds)
+    assert approx is not None
+    assert set(approx.flags) == {
+        "CRITICAL_HYPERGLYCEMIA", "CRITICAL_HYPERTENSION", "CRITICAL_TEMPERATURE"}
+    assert approx.reply == by_flag[approx.flag]
+    symptom = assess_critical("出冷汗，血糖2.8", gate.thresholds)
+    assert symptom is not None
+    assert symptom.reply == gate_templates.REDLINE_EMERGENCY_REPLY
+    assert "120" in symptom.reply
+    assert symptom.flags[0] == "REDLINE_EMERGENCY"
+    assert "CRITICAL_HYPOGLYCEMIA" in symptom.flags
+    empty = UnderstandingOutput(
+        intent="input", extracted_data=ExtractedData(),
+        draft_reply="记下了。", risk_flags=["NONE"])
+    direct = gate.run("血糖2.8，血压190", empty, client)
+    assert direct.alerts == ["CRITICAL_HYPOGLYCEMIA", "CRITICAL_HYPERTENSION"]
+    assert direct.reply == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    both = UnderstandingOutput.model_validate({
+        "intent": "input",
+        "extracted_data": {"metrics": [
+            {"type": "blood_glucose", "value": 2.8, "unit": "mmol/L"},
+            {"type": "blood_pressure_sys", "value": 190, "unit": "mmHg"},
+            {"type": "body_temperature", "value": 40.2, "unit": "℃"},
+        ], "diet": [], "symptoms": []},
+        "risk_flags": ["NONE"],
+        "draft_reply": "顾问会联系你。",
+    })
+    recorded = gate.run("血糖2.8，血压190，体温40.2", both, client)
+    assert recorded.alerts == [
+        "CRITICAL_HYPOGLYCEMIA", "CRITICAL_HYPERTENSION", "CRITICAL_TEMPERATURE"]
+    assert recorded.reply == gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    pair = UnderstandingOutput.model_validate({
+        "intent": "input",
+        "extracted_data": {"metrics": [
+            {"type": "blood_pressure_sys", "value": 190, "unit": "mmHg"},
+            {"type": "blood_pressure_dia", "value": 130, "unit": "mmHg"},
+        ], "diet": [], "symptoms": []},
+        "risk_flags": ["NONE"],
+        "draft_reply": "记下了。",
+    })
+    bp = gate.run("血压190/130", pair, client)
+    assert bp.alerts == ["CRITICAL_HYPERTENSION"]
+    assert bp.reply == gate_templates.CRITICAL_HYPERTENSION_A
 
 
 def test_self_use_strips_maybe_advisor_contact(monkeypatch):
