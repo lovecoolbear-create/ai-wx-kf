@@ -977,17 +977,18 @@ class KfPipeline:
 
     def _raise_model_handoff(
         self, alerts, gate_result, output, profile, user_line: str,
-        open_kfid: str, external_userid: str, text: str,
+        open_kfid: str, external_userid: str, text: str, final_reply: str,
     ) -> None:
-        """模型 needs_human 且已挂顾问：落一条 MODEL_HANDOFF。
+        """模型 needs_human 且已挂顾问、这条又不会进草稿：落一条 MODEL_HANDOFF。
 
         没挂顾问不落告警，转交句留给后面的声称核对删掉。
-        危急、用药冲突、升级、症状暂缓仍由代码决定；这一轮已经有转交告警就不再开第二条。
+        危急、用药冲突、升级仍由代码决定。草稿已经暂缓给顾问时不再另开一条告警。
         """
         if output is None or not getattr(output, "needs_human", False):
             return
         from shared.constants.service_mode import is_advisor_bound
         from shared.utils.claims import MODEL_HANDOFF, handoff_backed
+        from shared.utils.send_policy import decide_client_send
         from shared.utils.utterance_safety import symptom_topic
 
         if not is_advisor_bound(getattr(profile, "service_mode", None)):
@@ -999,6 +1000,20 @@ class KfPipeline:
         if symptom_topic(user_line or ""):
             return
         if handoff_backed(getattr(gate_result, "alerts", None)):
+            return
+        qa = None
+        if getattr(output, "qa_subtype", None) is not None:
+            qa = output.qa_subtype.value
+        held = decide_client_send(
+            gate_action=action or "allow",
+            intent=output.intent.value if getattr(output, "intent", None) else None,
+            alerts=list(getattr(gate_result, "alerts", None) or []),
+            reply=final_reply or "",
+            qa_subtype=qa,
+            service_mode=getattr(profile, "service_mode", None) or "self",
+            symptom_topic=symptom_topic(user_line or ""),
+        )
+        if held.mode == "hold":
             return
         reason = (getattr(output, "needs_human_reason", "") or "").strip()[:200]
         if not reason:
@@ -2240,7 +2255,7 @@ class KfPipeline:
                     alert_raiser=_raise_controlled_handoff)
                 self._raise_model_handoff(
                     alerts, gate_result, result.output, profile, user_line,
-                    open_kfid, external_userid, text)
+                    open_kfid, external_userid, text, final_reply)
 
             # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）
             if (result.output is not None

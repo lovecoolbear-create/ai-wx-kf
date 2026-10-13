@@ -227,6 +227,21 @@ def test_build_profile_card_compact():
 
 # ---------- prompt 硬约束章节回归 ----------
 
+def test_composer_non_object_json_is_not_sent(monkeypatch):
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    for raw in ('["已为您转交营养师"]', "true", "123", "null", "{不是合法json"):
+        monkeypatch.setattr(composer_mod, "_post_chat", lambda payload, raw=raw: raw)
+        gen = ReplyGenerator()
+        out = gen.generate(
+            user_text="燕麦和米饭有什么区别",
+            gate_result=_allow("原回复"),
+            understanding_output=_qa_output(),
+            history=[])
+        assert out == "原回复", raw
+        assert not str(out).startswith("["), raw
+        assert "转交" not in out
+
+
 def test_parse_composer_turn_reads_needs_human_without_inventing_it():
     from ai_platform.generate.composer import parse_composer_turn
 
@@ -244,6 +259,8 @@ def test_parse_composer_turn_reads_needs_human_without_inventing_it():
         '{"reply":"先这样。","needs_human":false,"reason":""}')
     assert off is not None
     assert off.needs_human is False
+    for raw in ('["已为您转交营养师"]', "true", "123", "null", "{不是"):
+        assert parse_composer_turn(raw) is None, raw
 
 
 def test_composer_system_has_hard_constraint_sections():

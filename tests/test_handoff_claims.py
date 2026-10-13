@@ -111,6 +111,10 @@ def test_handoff_phrases_that_must_be_caught():
         "已告知顾问",
         "已帮你转给营养师",
         "稍后会有专人联系您",
+        "我会让顾问联系你",
+        "已提交给营养师处理",
+        "我这边已经帮你报给顾问了",
+        "顾问看到后会回复你",
     ):
         assert handoff_claimed(text) is True, text
         assert "收到" in resolve_false_claims(text, set(), set(), handoff_ok=False)
@@ -123,6 +127,7 @@ def test_negation_conditional_and_question_are_not_handoff_claims():
         "不用转人工，我直接答",
         "需要的话可以转人工",
         "要不要我帮你转人工？",
+        "这条不是人工回复",
     ):
         assert handoff_claimed(text) is False, text
         assert resolve_false_claims(text, set(), set(), handoff_ok=False) == text
@@ -329,7 +334,8 @@ def _handoff_flags():
     return [row.flag for row in _alerts() if row.flag != "PROFILE_INCOMPLETE"]
 
 
-def test_needs_human_with_advisor_raises_alert_and_keeps_claim(monkeypatch):
+def test_held_draft_does_not_add_model_handoff(monkeypatch):
+    """顾问暂缓已经把草稿留下，不再另开一条 MODEL_HANDOFF。"""
     out = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
         extracted_data=ExtractedData(),
@@ -344,12 +350,9 @@ def test_needs_human_with_advisor_raises_alert_and_keeps_claim(monkeypatch):
         ClientRepository(s).bind_advisor(USER, KF, "adv_1")
     finally:
         s.close()
-    reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-bound")
-    assert _handoff_flags() == [MODEL_HANDOFF]
-    row = next(item for item in _alerts() if item.flag == MODEL_HANDOFF)
-    assert "客户要顾问看一眼" in (row.detail or "")
-    assert reply != "收到～"
-    assert "转达" in reply or "转交" in reply
+    reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-hold")
+    assert MODEL_HANDOFF not in _handoff_flags()
+    assert reply == QA_HOLD_ACK
     s = db.get_session()
     try:
         drafts = AdviceDraftRepository(s).list_for_client(USER)
@@ -492,9 +495,9 @@ def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
         ),
     )
     out = UnderstandingOutput(
-        intent="qa", qa_subtype="lifestyle",
+        intent="chat",
         extracted_data=ExtractedData(),
-        draft_reply="早餐可以换粗粮。",
+        draft_reply="先这样。",
         risk_flags=["NONE"],
         needs_human=False,
     )
@@ -505,16 +508,11 @@ def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
         ClientRepository(s).bind_advisor(USER, KF, "adv_1")
     finally:
         s.close()
-    pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-composer")
+    reply = pipe._reply(["随便聊一句"], KF, USER, "nh-composer")
     assert _handoff_flags() == [MODEL_HANDOFF]
     row = next(item for item in _alerts() if item.flag == MODEL_HANDOFF)
     assert "终审要顾问看" in (row.detail or "")
-    s = db.get_session()
-    try:
-        drafts = AdviceDraftRepository(s).list_for_client(USER)
-    finally:
-        s.close()
-    assert any("转交" in (item.draft_text or "") for item in drafts)
+    assert "转交" in reply
 
 
 def test_understand_needs_human_defaults_and_string_false():

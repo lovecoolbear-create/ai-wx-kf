@@ -270,30 +270,35 @@ def _as_reason(value) -> str:
 
 
 def parse_composer_turn(raw: str) -> ComposerTurn | None:
-    """JSON 取出正文和 needs_human。旧模型只回正文时保留正文，不臆造转交判断。"""
+    """JSON 取出正文和 needs_human。旧模型只回正文时保留正文，不臆造转交判断。
+
+    解析出来不是对象（数组、数字、true/null）时返回 None，调用方退回原草稿，
+    不要把这段 JSON 发给客户。
+    """
     text = _clean_composed(raw)
     if not text:
         return None
-    if text.startswith("{"):
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
+    looks_like_json = text[:1] in "{["
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        if looks_like_json:
             return None
-        if not isinstance(data, dict):
-            return None
-        reply = data.get("reply")
-        if not isinstance(reply, str) or not reply.strip():
-            return None
-        decided = "needs_human" in data
-        reason = data.get("needs_human_reason")
-        if reason is None:
-            reason = data.get("reason")
-        return ComposerTurn(
-            reply=reply.strip(),
-            needs_human=_as_bool(data.get("needs_human")) if decided else None,
-            reason=_as_reason(reason),
-        )
-    return ComposerTurn(reply=text)
+        return ComposerTurn(reply=text)
+    if not isinstance(data, dict):
+        return None
+    reply = data.get("reply")
+    if not isinstance(reply, str) or not reply.strip():
+        return None
+    decided = "needs_human" in data
+    reason = data.get("needs_human_reason")
+    if reason is None:
+        reason = data.get("reason")
+    return ComposerTurn(
+        reply=reply.strip(),
+        needs_human=_as_bool(data.get("needs_human")) if decided else None,
+        reason=_as_reason(reason),
+    )
 
 
 def reply_text(result) -> str | None:
