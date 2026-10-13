@@ -204,8 +204,16 @@ def test_send_layer_reinjects_real_profile_url():
 
 
 def test_gate_marks_profile_incomplete_on_thin_client():
+    # 10-13：通识科普不再走补档门（不拼固定引导）；个性化提问才标 PROFILE_INCOMPLETE
     r = _gate().run(
         "辅酶Q10 有什么作用",
+        _out(intent="qa", qa_subtype="lifestyle", draft="辅酶Q10 常见用途是……"),
+        CLIENT_THIN,
+    )
+    assert r.action == GateAction.ALLOW
+    assert "PROFILE_INCOMPLETE" not in r.alerts
+    r = _gate().run(
+        "辅酶Q10 我每天吃多少合适",
         _out(intent="qa", qa_subtype="lifestyle", draft="辅酶Q10 常见用途是……"),
         CLIENT_THIN,
     )

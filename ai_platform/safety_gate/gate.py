@@ -27,6 +27,7 @@ from shared.schemas.understanding import (
     compute_confidence,
 )
 from shared.utils import unit_converter
+from shared.utils.profile_tip import needs_personal_context
 from . import templates
 
 
@@ -256,6 +257,8 @@ class SafetyGate:
             and output.qa_subtype is not None
             and output.qa_subtype.value == "lifestyle"
             and client.profile_completeness < self.config.profile_completeness_threshold
+            # 10-13：只在回答确实依赖个人档案时才走补档门；通识科普照常放行，不拼固定引导
+            and needs_personal_context(raw_text)
         ):
             generic = output.draft_reply or "一般建议遵循低 GI 饮食原则，粗细搭配、定时定量。"
             wrapped = templates.profile_incomplete_reply(generic)

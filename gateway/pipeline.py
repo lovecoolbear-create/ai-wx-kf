@@ -2202,12 +2202,20 @@ class KfPipeline:
             # 档案不完备：把「假链接」话术换成真实 H5 签名链接
             if ("PROFILE_INCOMPLETE" in (gate_result.alerts or [])
                     and not critique_locked):
-                url = profile_url(external_userid)
-                out_text = gate_templates.profile_incomplete_reply(
-                    # 闸门回复已含科普正文+引导句；剥掉引导句，只留科普再拼带链接版
-                    gate_templates.strip_profile_incomplete_tip(out_text),
-                    url=url,
-                )
+                # 闸门回复已含科普正文+引导句；先剥掉引导句。
+                # 10-13：同一客户 7 天最多带一次真实链接引导，其余只发正文。
+                from shared.utils.profile_tip import mark_tip_shown, tip_due
+                body = gate_templates.strip_profile_incomplete_tip(out_text)
+                if tip_due(getattr(profile, "shadow_data", None)):
+                    out_text = gate_templates.profile_incomplete_reply(
+                        body, url=profile_url(external_userid))
+                    try:
+                        mark_tip_shown(profile)
+                        session.commit()
+                    except Exception:
+                        logger.exception("补档引导时间写回失败（不影响发送）")
+                else:
+                    out_text = body or out_text
             msglog.log(open_kfid, external_userid, "out", out_text,
                        gate_action=gate_result.action.value,
                        confidence=gate_result.confidence, model=result.model or None)
