@@ -41,26 +41,37 @@ _SENTENCE_END = re.compile(r"(?<=[。！？!?])")
 _CLAUSE_SPLIT = re.compile(r"([。！？!?，,；;\n])")
 NEUTRAL_ACK = "收到～"
 
-# 转人工/转顾问。否定、条件、问句不算已经转交。
+# 已经做成的转交。问句、否定、条件提议不算。
 _HANDOFF = re.compile(
     r"(?:转交|转给(?:顾问|营养师)|转达(?:顾问|营养师)|转接|转人工|"
     r"(?:通知|告知|同步给|反馈给)(?:对方|顾问|营养师)|"
-    r"(?:提交|报)给(?:顾问|营养师)|"
     r"跟(?:顾问|营养师)说|"
-    r"让(?:顾问|营养师).{0,12}(?:联系|回复)|"
-    r"(?:顾问|营养师)(?![不没未])(?:[^不没未]{0,4})后?会(?:联系|回复|关心|介入)|"
     r"(?:顾问|营养师)(?:稍后)?(?:会|将)(?:尽快|马上|立刻|及时)?(?:联系|回复|关心|介入)|"
     r"(?:顾问|营养师)稍后(?:联系|回复|关心|介入)|"
     r"安排人工|人工(?:回复|跟进)|紧急工单|"
     r"专人(?:联系|回复|跟进))"
 )
+# 提交/报给、让顾问联系，必须带完成或承诺（已/已经/我这边帮你、我会让）。
+# 「建议提交」「可以把报告提交」「记得报给」是建议，不是已经转交。
+_HANDOFF_COMMITTED = re.compile(
+    r"(?:已|已经|我(?:这边)?(?:已经)?(?:帮你|帮您)?)(?:提交|报)给(?:顾问|营养师)|"
+    r"我会让(?:顾问|营养师).{0,12}(?:联系|回复)|"
+    r"(?:顾问|营养师)(?![不没未])(?:[^不没未]{0,4})后?会(?:联系|回复|关心|介入)"
+)
 # 紧挨着转交词的否定或「可以转」这类提议，不是已经转交。
 _HANDOFF_GUARD = re.compile(
     r"(?:不需要|不是|无需|不用|不要|如需|要不要|没有|别|没|未|不|可以)$"
 )
-# 问句和条件句是在问能不能转，不是在说已经转了。
-_HANDOFF_NOT_CLAIM = re.compile(
-    r"[？?]|需要的话|如果|假如|要是|若是|若要|如需|要不要"
+# 提议和征询，不是已经转交。单独的「如果」不把整句豁免。
+_HANDOFF_NOT_CLAIM = re.compile(r"需要的话|如需|要不要")
+# 如果你需要…可以转：条件提议。同句里已经写了「已转交」的，仍算声称。
+_CONDITIONAL_OFFER = re.compile(
+    r"(?:如果|假如|要是|若是|若要).{0,16}(?:需要|想).{0,16}"
+    r"(?:可以|可|帮你|帮您)?(?:转交|转给|转达|转接|转人工)"
+)
+# 建议口吻。只用来挡住「提交给/让顾问/也许会联系」这类软说法。
+_ADVICE_NOT_CLAIM = re.compile(
+    r"建议|可以|记得|也许|把.{0,20}给.{0,12}看看"
 )
 
 _METRIC_BODY = (
@@ -112,28 +123,48 @@ def _clauses(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def _clause_claims_handoff(clause: str) -> bool:
+def _is_question(text: str, delim: str) -> bool:
+    """分句时问号被拆出去了，判断时要把分隔符算上。吗/呢 收尾也是问句。"""
+    if delim in ("？", "?"):
+        return True
+    return bool(re.search(r"[吗呢]\s*$", text or ""))
+
+
+def _clause_claims_handoff(clause: str, delim: str = "") -> bool:
     text = (clause or "").strip()
-    if not text or _HANDOFF_NOT_CLAIM.search(text):
+    if not text or _is_question(text, delim):
         return False
+    if _HANDOFF_NOT_CLAIM.search(text):
+        return False
+    offer = _CONDITIONAL_OFFER.search(text)
     match = _HANDOFF.search(text)
-    if not match:
+    committed = _HANDOFF_COMMITTED.search(text)
+    if offer and not (match or (committed and not _ADVICE_NOT_CLAIM.search(text))):
         return False
-    if _HANDOFF_GUARD.search(text[:match.start()]):
+    if match:
+        if _HANDOFF_GUARD.search(text[:match.start()]):
+            if not committed or _ADVICE_NOT_CLAIM.search(text):
+                return False
+        else:
+            return True
+    if not committed or _ADVICE_NOT_CLAIM.search(text):
+        return False
+    if _HANDOFF_GUARD.search(text[:committed.start()]):
         return False
     return True
 
 
 def handoff_claimed(reply: str) -> bool:
     """回复在说已经转交、会有人接手。没有告警或顾问草稿时不能留。"""
-    return any(_clause_claims_handoff(body) for body, _delim in _clauses(reply))
+    return any(
+        _clause_claims_handoff(body, delim) for body, delim in _clauses(reply))
 
 
 def without_unbacked_handoff(reply: str) -> str:
     """删掉声称已经转交的分句。逗号前的正经话留下；一句不剩就回「收到～」。"""
     pieces = []
     for body, delim in _clauses(reply):
-        if not body.strip() or _clause_claims_handoff(body):
+        if not body.strip() or _clause_claims_handoff(body, delim):
             continue
         pieces.append(body.strip() + delim)
     body = re.sub(r"[，,；;\s]+$", "", "".join(pieces)).strip()

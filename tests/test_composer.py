@@ -227,6 +227,20 @@ def test_build_profile_card_compact():
 
 # ---------- prompt 硬约束章节回归 ----------
 
+def test_plain_bracket_text_is_not_reverted(monkeypatch):
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    monkeypatch.setattr(
+        composer_mod, "_post_chat", lambda payload: "[今天的安排]\n粗粮")
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="燕麦和米饭有什么区别",
+        gate_result=_allow("原回复"),
+        understanding_output=_qa_output(),
+        history=[])
+    assert out.startswith("[今天的安排]")
+    assert "粗粮" in out
+
+
 def test_composer_non_object_json_is_not_sent(monkeypatch):
     monkeypatch.setenv("COMPOSER_ENABLED", "true")
     for raw in ('["已为您转交营养师"]', "true", "123", "null", "{不是合法json"):
@@ -261,6 +275,9 @@ def test_parse_composer_turn_reads_needs_human_without_inventing_it():
     assert off.needs_human is False
     for raw in ('["已为您转交营养师"]', "true", "123", "null", "{不是"):
         assert parse_composer_turn(raw) is None, raw
+    bracket = parse_composer_turn("[今天的安排]\n粗粮")
+    assert bracket is not None
+    assert bracket.reply.startswith("[今天的安排]")
 
 
 def test_composer_system_has_hard_constraint_sections():

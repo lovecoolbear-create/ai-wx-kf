@@ -128,9 +128,51 @@ def test_negation_conditional_and_question_are_not_handoff_claims():
         "需要的话可以转人工",
         "要不要我帮你转人工？",
         "这条不是人工回复",
+        "需要我帮你转给顾问吗？",
+        "要我帮您转人工吗？",
+        "需要转人工吗？",
+        "顾问会联系你吗？",
+        "如果你需要可以转人工",
     ):
         assert handoff_claimed(text) is False, text
         assert resolve_false_claims(text, set(), set(), handoff_ok=False) == text
+        assert without_unbacked_handoff(text) == text
+
+
+def test_questions_keep_their_mark_and_are_not_wiped():
+    for text in (
+        "需要我帮你转给顾问吗？",
+        "要我帮您转人工吗？",
+        "需要转人工吗？",
+        "顾问会联系你吗？",
+        "需要转人工吗",
+        "转给顾问呢",
+    ):
+        assert handoff_claimed(text) is False, text
+        assert without_unbacked_handoff(text) == text, text
+
+
+def test_advice_to_submit_or_let_advisor_is_not_a_claim():
+    for text in (
+        "你可以把报告提交给顾问。",
+        "建议把化验单提交给营养师看看。",
+        "记得报给营养师。",
+        "建议你让顾问联系你。",
+        "这个问题建议让顾问回复你更准确。",
+        "顾问也许会联系你。",
+    ):
+        assert handoff_claimed(text) is False, text
+        assert without_unbacked_handoff(text) == text, text
+
+
+def test_ruguo_does_not_exempt_a_completed_handoff():
+    mixed = "已转交顾问。如果你需要可以转人工"
+    assert handoff_claimed(mixed) is True
+    kept = without_unbacked_handoff(mixed)
+    assert "已转交" not in kept
+    assert "如果你需要可以转人工" in kept
+    assert handoff_claimed("已转交顾问如果你还有问题") is True
+    assert without_unbacked_handoff("已转交顾问如果你还有问题") == "收到～"
 
 
 def test_comma_clause_keeps_the_part_before_the_handoff():
@@ -332,6 +374,30 @@ def test_advisor_bound_controlled_defer_raises_alert(monkeypatch):
 
 def _handoff_flags():
     return [row.flag for row in _alerts() if row.flag != "PROFILE_INCOMPLETE"]
+
+
+def test_meal_critique_preserve_full_still_raises_model_handoff(monkeypatch):
+    """餐评定稿是直发。预检必须带上 preserve_full，不能误当成 hold 而不落告警。"""
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="这顿我看清楚了：米饭。已为您转交营养师。",
+        risk_flags=["NONE"],
+        reply_lock="meal_critique",
+        needs_human=True,
+        needs_human_reason="餐评里要顾问看",
+    )
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-critique")
+    assert _handoff_flags() == [MODEL_HANDOFF]
+    assert "看清楚了" in reply
+    assert "转交" in reply
+    assert reply != QA_HOLD_ACK
 
 
 def test_held_draft_does_not_add_model_handoff(monkeypatch):

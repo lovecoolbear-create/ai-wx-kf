@@ -1004,6 +1004,10 @@ class KfPipeline:
         qa = None
         if getattr(output, "qa_subtype", None) is not None:
             qa = output.qa_subtype.value
+        preserve_full = bool(
+            getattr(output, "reply_lock", None) == "meal_critique"
+            and is_meal_critique(final_reply or "")
+        )
         held = decide_client_send(
             gate_action=action or "allow",
             intent=output.intent.value if getattr(output, "intent", None) else None,
@@ -1011,6 +1015,7 @@ class KfPipeline:
             reply=final_reply or "",
             qa_subtype=qa,
             service_mode=getattr(profile, "service_mode", None) or "self",
+            preserve_full=preserve_full,
             symptom_topic=symptom_topic(user_line or ""),
         )
         if held.mode == "hold":

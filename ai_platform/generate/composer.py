@@ -278,11 +278,12 @@ def parse_composer_turn(raw: str) -> ComposerTurn | None:
     text = _clean_composed(raw)
     if not text:
         return None
-    looks_like_json = text[:1] in "{["
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        if looks_like_json:
+        # 「[今天的安排]」这类正文不是 JSON。只有解析成功才判断是不是对象。
+        # 以 { 开头但解析失败的残片仍不发出去。
+        if text.startswith("{"):
             return None
         return ComposerTurn(reply=text)
     if not isinstance(data, dict):
