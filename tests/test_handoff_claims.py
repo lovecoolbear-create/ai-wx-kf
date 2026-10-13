@@ -210,9 +210,14 @@ def test_speaker_filler_with_benefactive_is_a_claim():
         "已为您转了。",
         "已经为您转过去了",
         "刚刚已经为您转过去了",
+        "我已经帮你转了哦",
+        "已帮你转了呀～",
+        "已为您转过去啦",
     ):
         assert handoff_claimed(text) is True, text
         assert without_unbacked_handoff(text) == "收到～", text
+    assert handoff_claimed("钱已经转了哦") is False
+    assert without_unbacked_handoff("钱已经转了哦") == "钱已经转了哦"
     ack = "好的，已经转了。"
     assert handoff_claimed(ack) is True
     assert without_unbacked_handoff(ack) == "好的"
@@ -586,6 +591,41 @@ def test_self_use_drug_redline_does_not_promise_a_person(monkeypatch):
     bound = pipe._reply(["我能不能把药停了，换成阿卡波糖？"], KF, USER, "drug-redline-bound")
     assert bound == gate_templates.REDLINE_DRUG_REPLY
     assert "专业人员" in bound
+
+
+def test_self_use_escalate_never_sends_the_model_draft(monkeypatch):
+    drafts = (
+        "好的，我会帮您联系顾问来定制饮食方案。",
+        "好的，请稍等一下。",
+    )
+    for i, draft in enumerate(drafts):
+        out = UnderstandingOutput(
+            intent="escalate", extracted_data=ExtractedData(),
+            draft_reply=draft, risk_flags=["NONE"])
+        pipe = _pipe(monkeypatch, out)
+        reply = pipe._reply(["想问问这个情况"], KF, USER, f"esc-draft-{i}")
+        assert reply == gate_templates.NO_ASSIGNED_ADVISOR, draft
+        assert draft not in reply
+        assert "联系顾问" not in reply
+        assert "请稍等" not in reply
+        assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+
+    for i, draft in enumerate(drafts):
+        out = UnderstandingOutput(
+            intent="escalate", extracted_data=ExtractedData(),
+            draft_reply=draft, risk_flags=["NONE"])
+        pipe = _pipe(monkeypatch, out)
+        s = db.get_session()
+        try:
+            ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+        finally:
+            s.close()
+        bound = pipe._reply(["想问问这个情况"], KF, USER, f"esc-draft-bound-{i}")
+        assert draft in bound or bound == draft, draft
+        assert bound != gate_templates.NO_ASSIGNED_ADVISOR
+    assert handoff_claimed("好的，我会帮您联系顾问来定制饮食方案。") is True
+    assert handoff_claimed("我会帮您联系顾问") is True
+    assert handoff_claimed("帮你联系营养师") is True
 
 
 def test_self_use_escalate_phrase_does_not_promise_a_human(monkeypatch):

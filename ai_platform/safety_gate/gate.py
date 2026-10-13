@@ -463,23 +463,14 @@ class SafetyGate:
 
     def _escalate_text_for_client(self, client: Optional[ClientContext],
                                   reply: str) -> str:
-        """没挂顾问时，整句都是转交承诺就换成「没有指定顾问」。
+        """没挂顾问的升级一律说「没有指定顾问」，不用模型草稿。
 
-        旁边还有别的话时留下原文，交给发送前的声称核对只删转交分句。
-        已挂顾问的升级话术不动。
+        危急和急救红线在更早的分支返回，不经过这里。已挂顾问的升级话术不动。
         """
         from shared.constants.service_mode import is_advisor_bound
-        from shared.utils.claims import (
-            NEUTRAL_ACK, handoff_claimed, without_unbacked_handoff,
-        )
         if is_advisor_bound(getattr(client, "service_mode", None)):
             return reply
-        text = (reply or "").strip()
-        if not text or text == templates.ESCALATE_HANDOFF_REPLY.strip():
-            return templates.NO_ASSIGNED_ADVISOR
-        if handoff_claimed(text) and without_unbacked_handoff(text) == NEUTRAL_ACK:
-            return templates.NO_ASSIGNED_ADVISOR
-        return reply
+        return templates.NO_ASSIGNED_ADVISOR
 
     def _escalate_alert(self, output: UnderstandingOutput,
                         normalized: list[NormalizedMetric],
