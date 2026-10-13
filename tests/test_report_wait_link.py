@@ -121,7 +121,7 @@ def test_wait_then_link_never_link_before_assess(env, monkeypatch):
             order.append("wait")
         if "/h5/profile" in content:
             order.append("link")
-        real_send(ok, uid, content)
+        return real_send(ok, uid, content)
 
     mp.setattr(pipe, "_fill_report_comments", tracked_fill)
     mp.setattr(pipe, "_send", tracked_send)
@@ -450,3 +450,37 @@ def test_relative_prefill_same_identity_sends_once(env):
     rel = [m for m in kf.sent if "亲属档" in m and "/h5/profile" in m]
     assert len(rel) == 2, kf.sent
     assert len(_outbound_links()) == 2
+
+
+def test_failed_wecom_send_does_not_stick_same_fingerprint(env):
+    """链接发送失败不得占住身份标记；同一指纹之后仍能再发一次。"""
+    from gateway.webhook.kf_client import WeComKfApiError
+
+    pipe, kf, extractor, _ = env
+    page = _glucose()
+    pipe.report_extractor = StubLab([page, page.model_copy()])
+    real = kf.send_text
+    state = {"link_failures": 0}
+
+    def send_text(u, k, c):
+        if "/h5/profile" in c and state["link_failures"] < 1:
+            state["link_failures"] += 1
+            raise WeComKfApiError(45009, "api freq out of limit")
+        real(u, k, c)
+
+    kf.send_text = send_text
+    _send(pipe, msgid="a", media_id="m-a")
+    waits, links = _waits_and_links(kf)
+    assert len(waits) == 1, kf.sent
+    assert links == [], kf.sent
+    assert (KF, USER) not in pipe._lab_report_link_sent
+    assert _outbound_links() == []
+
+    _expire_coalesce(pipe)
+    _send(pipe, msgid="b", media_id="m-b")
+    waits, links = _waits_and_links(kf)
+    assert len(waits) == 2, kf.sent
+    assert len(links) == 1, kf.sent
+    assert (KF, USER) in pipe._lab_report_link_sent
+    assert len(_outbound_links()) == 1
+    assert "/h5/profile" in _outbound_links()[0].content

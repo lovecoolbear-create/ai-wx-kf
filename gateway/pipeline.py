@@ -2926,7 +2926,10 @@ class KfPipeline:
             expected_fp: str = "", prefill_who: str | None = None,
             summary: str = "已识别主要指标",
             new_client: bool = False) -> None:
-        """评估已落定（有文案 / 已标记暂无）才发链接；同一报告身份只发一次。"""
+        """评估已落定（有文案 / 已标记暂无）才发链接；同一报告身份只发一次。
+
+        企微发送失败不写入已发标记，同一身份还可以再试。
+        """
         from ai_platform.understand.report_ocr import metrics_fingerprint
         key = (open_kfid, external_userid)
         session = get_session()
@@ -2968,11 +2971,17 @@ class KfPipeline:
                 reply = sm.REPORT_PREFILL_PROMPT.format(
                     summary=summary or payload.get("summary") or "已识别主要指标",
                     url=profile_url(external_userid))
+            # 企微发送失败时 _send 只记日志不抛错。未真正发出则不占已发标记，
+            # 否则同一报告身份会被去重永久卡住，客户再也收不到链接。
+            if not self._send(open_kfid, external_userid, reply):
+                logger.warning(
+                    "体检报告链接未发出，不记已发，同一报告可再试 -> %s id=%s",
+                    external_userid[:8], cur_id)
+                return
+            self._lab_report_link_sent[key] = cur_id
             MessageLogRepository(session).log(
                 open_kfid, external_userid, "out", reply,
                 gate_action="report_profile_link")
-            self._send(open_kfid, external_userid, reply)
-            self._lab_report_link_sent[key] = cur_id
             logger.info(
                 "体检报告链接已发送 -> %s fp=%s id=%s",
                 external_userid[:8], cur_fp or expected_fp, cur_id)
@@ -3070,9 +3079,10 @@ class KfPipeline:
         self._assess_inflight[flight_key] = task
         await task
 
-    def _send(self, open_kfid: str, external_userid: str, content: str) -> None:
+    def _send(self, open_kfid: str, external_userid: str, content: str) -> bool:
+        """发出一条文本。成功返回 True；无接收人、人工接管静默或企微发送失败返回 False。"""
         if not external_userid:
-            return
+            return False
         # N3：该客户若已被营养师在工作台接管（human 态），AI 不向客户发消息，
         # 避免「AI 抢话 / 双簧」。理解层、落库、告警仍照常（数据不丢、危急值入队列）。
         try:
@@ -3082,7 +3092,7 @@ class KfPipeline:
                 if HandoffRepository(hs).is_human(external_userid):
                     logger.info("客户 %s 处于人工接管态，AI 静默（不回复客户）",
                                 external_userid[:8])
-                    return
+                    return False
             finally:
                 hs.close()
         except Exception as e:
@@ -3097,5 +3107,7 @@ class KfPipeline:
         try:
             self.kf.send_text(external_userid, open_kfid, content)
             logger.info("回复已发送 -> %s: %s", external_userid[:8], content[:50])
+            return True
         except WeComKfApiError as e:
             logger.error("发送失败 %s: %s", e.errcode, e.errmsg)
+            return False
