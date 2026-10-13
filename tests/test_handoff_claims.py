@@ -146,10 +146,22 @@ def test_questions_keep_their_mark_and_are_not_wiped():
         "需要转人工吗？",
         "顾问会联系你吗？",
         "需要转人工吗",
-        "转给顾问呢",
+        "可以转给顾问吗",
     ):
         assert handoff_claimed(text) is False, text
         assert without_unbacked_handoff(text) == text, text
+
+
+def test_finished_handoff_with_ne_or_ma_is_still_a_claim():
+    for text in (
+        "已转交了呢。",
+        "已转交营养师了呢",
+        "顾问会尽快联系您的呢",
+        "已为您转交营养师吗",
+        "转给顾问呢",
+    ):
+        assert handoff_claimed(text) is True, text
+        assert without_unbacked_handoff(text) == "收到～", text
 
 
 def test_advice_to_submit_or_let_advisor_is_not_a_claim():
@@ -163,6 +175,27 @@ def test_advice_to_submit_or_let_advisor_is_not_a_claim():
     ):
         assert handoff_claimed(text) is False, text
         assert without_unbacked_handoff(text) == text, text
+
+
+def test_completion_marker_ignores_later_advice_words():
+    for text in (
+        "我已经帮你提交给顾问了你也可以再问问",
+        "我已提交给顾问可以放心",
+        "我会让顾问联系你也可以再问",
+    ):
+        assert handoff_claimed(text) is True, text
+        assert without_unbacked_handoff(text) == "收到～", text
+
+
+def test_conditional_offer_split_by_comma_stays():
+    text = "如果你需要，我可以帮你转人工。"
+    assert handoff_claimed(text) is False
+    assert without_unbacked_handoff(text) == text
+    assert without_unbacked_handoff("我可以帮您转人工。") == "我可以帮您转人工。"
+    mixed = "已转交顾问。如果你需要，我可以帮你转人工。"
+    kept = without_unbacked_handoff(mixed)
+    assert "已转交" not in kept
+    assert kept == "如果你需要，我可以帮你转人工。"
 
 
 def test_ruguo_does_not_exempt_a_completed_handoff():
@@ -293,9 +326,17 @@ def test_alert_backs_a_handoff_only_for_a_bound_advisor():
     assert handoff_backed(
         ["REDLINE_EMERGENCY"], advisor_bound=False,
         reply=gate_templates.REDLINE_EMERGENCY_REPLY) is True
+    extra = gate_templates.CRITICAL_HYPOGLYCEMIA_A + "已触发紧急工单。"
+    assert extra.strip() != gate_templates.CRITICAL_HYPOGLYCEMIA_A.strip()
+    assert handoff_backed(
+        ["CRITICAL_HYPOGLYCEMIA"], advisor_bound=False, reply=extra) is True
+    assert "紧急工单" in extra
+    assert handoff_backed(
+        ["ESCALATE_HANDOFF"], advisor_bound=False, reply=extra) is False
+    assert "紧急工单" not in without_unbacked_handoff(extra)
     assert handoff_backed(
         [], advisor_bound=False,
-        reply=gate_templates.CRITICAL_HYPERGLYCEMIA_A) is True
+        reply=gate_templates.CRITICAL_HYPERGLYCEMIA_A) is False
     assert handoff_backed(
         ["DRUG_CONFLICT_TRANSFER"], advisor_bound=False,
         reply=gate_templates.DRUG_CONFLICT_TRANSFER_REPLY) is False
@@ -303,6 +344,47 @@ def test_alert_backs_a_handoff_only_for_a_bound_advisor():
     kept = without_unbacked_handoff("先坐下歇一会儿，我帮您转给真人顾问。")
     assert "转给" not in kept
     assert "坐下" in kept
+
+
+def test_self_use_strips_maybe_advisor_contact(monkeypatch):
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="燕麦更稳一些。顾问也许会联系你。",
+        risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, out)
+    reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "maybe-1")
+    assert "燕麦" in reply
+    assert "也许" not in reply
+    assert "联系" not in reply
+    assert without_unbacked_handoff(
+        "顾问也许会联系你。", drop_soft_contact=True) == "收到～"
+    assert without_unbacked_handoff("顾问也许会联系你。") == "顾问也许会联系你。"
+
+
+def test_self_use_drug_redline_does_not_promise_a_person(monkeypatch):
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="medical",
+        extracted_data=ExtractedData(),
+        draft_reply="把药停了就行。",
+        risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, out)
+    reply = pipe._reply(["我能不能把药停了，换成阿卡波糖？"], KF, USER, "drug-redline")
+    assert reply == gate_templates.REDLINE_DRUG_REPLY_SELF
+    assert "专业人员" not in reply
+    assert "会同步" not in reply
+    assert "主治医生" in reply
+    assert any(row.flag == "REDLINE_DRUG_ADVICE" for row in _alerts())
+
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    bound = pipe._reply(["我能不能把药停了，换成阿卡波糖？"], KF, USER, "drug-redline-bound")
+    assert bound == gate_templates.REDLINE_DRUG_REPLY
+    assert "专业人员" in bound
 
 
 def test_self_use_escalate_phrase_does_not_promise_a_human(monkeypatch):

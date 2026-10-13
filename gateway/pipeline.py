@@ -2382,13 +2382,14 @@ class KfPipeline:
                 else:
                     out_text = body or out_text
             # 补档告警不是转人工。没挂顾问时，告警也不撑转交句；
-            # 危急值和急救红线模板除外，原文照发。
+            # 这一轮有危急或急救告警时原文留下，后面多写的紧急工单也留下。
             if not handoff_backed(
                     gate_result.alerts,
                     hold_draft=decision.mode == "hold" and draft_saved,
                     advisor_bound=advisor_bound, reply=out_text):
                 from shared.utils.claims import without_unbacked_handoff
-                out_text = without_unbacked_handoff(out_text)
+                out_text = without_unbacked_handoff(
+                    out_text, drop_soft_contact=not advisor_bound)
             msglog.log(open_kfid, external_userid, "out", out_text,
                        gate_action=gate_result.action.value,
                        confidence=gate_result.confidence, model=result.model or None)

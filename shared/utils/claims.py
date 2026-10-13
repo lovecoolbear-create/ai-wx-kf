@@ -69,9 +69,18 @@ _CONDITIONAL_OFFER = re.compile(
     r"(?:如果|假如|要是|若是|若要).{0,16}(?:需要|想).{0,16}"
     r"(?:可以|可|帮你|帮您)?(?:转交|转给|转达|转接|转人工)"
 )
-# 建议口吻。只用来挡住「提交给/让顾问/也许会联系」这类软说法。
+# 「我可以帮你转人工」是提议，不是已经转交。逗号把「如果你需要」拆开时也认这个。
+_OFFER_LEAD = re.compile(r"我可以(?:帮你|帮您)?$")
+# 建议口吻。只挡住还没写完成/承诺的软说法。
 _ADVICE_NOT_CLAIM = re.compile(
     r"建议|可以|记得|也许|把.{0,20}给.{0,12}看看"
+)
+# 已/已经/我会出现后，后面的「可以/也许」不再把完成句豁免掉。
+_COMPLETION_MARKER = re.compile(r"已经|已|我会")
+# 自用客户：顾问/营养师「会联系」即使带也许、建议，也不留下。
+_SOFT_ADVISOR_CONTACT = re.compile(
+    r"(?:顾问|营养师).{0,12}(?:会|将)"
+    r"(?:尽快|马上|立刻|及时)?(?:联系|回复|关心|介入)"
 )
 
 _METRIC_BODY = (
@@ -102,21 +111,13 @@ _NOT_A_HANDOFF_ALERT = {"PROFILE_INCOMPLETE"}
 MODEL_HANDOFF = "MODEL_HANDOFF"
 
 
-def is_emergency_critical_template(reply: str | None) -> bool:
-    """危急值和急救红线是定稿，没挂顾问也不改这几句。"""
-    text = (reply or "").strip()
-    if not text:
-        return False
-    from ai_platform.safety_gate import templates as gate_templates
-    known = {
-        gate_templates.CRITICAL_HYPOGLYCEMIA_A.strip(),
-        gate_templates.CRITICAL_HYPOGLYCEMIA_B.strip(),
-        gate_templates.CRITICAL_HYPERGLYCEMIA_A.strip(),
-        gate_templates.CRITICAL_HYPERTENSION_A.strip(),
-        gate_templates.CRITICAL_TEMPERATURE_A.strip(),
-        gate_templates.REDLINE_EMERGENCY_REPLY.strip(),
-    }
-    return text in known
+def _has_emergency_alert(alerts) -> bool:
+    """这一轮有急救或危急值告警时，转交句随红线原文留下。看旗标，不看句子是否逐字等于模板。"""
+    for flag in alerts or []:
+        name = flag or ""
+        if name == "REDLINE_EMERGENCY" or name.startswith("CRITICAL_"):
+            return True
+    return False
 
 
 def handoff_backed(alerts, *, hold_draft: bool = False,
@@ -125,12 +126,12 @@ def handoff_backed(alerts, *, hold_draft: bool = False,
     """转交句什么时候留得住。
 
     顾问暂缓且草稿已经存下，算交到人手里。
-    危急值和急救红线模板照原文发，不因为没挂顾问被删。
-    其他告警只在客户已经挂了顾问时，才撑得住转交句。
+    这一轮有 REDLINE_EMERGENCY 或 CRITICAL_* 时，后面多出来的「紧急工单」也留下。
+    其他告警只在客户已经挂了顾问时，才撑得住转交句。reply 不参与判断。
     """
     if hold_draft:
         return True
-    if is_emergency_critical_template(reply):
+    if _has_emergency_alert(alerts):
         return True
     if not advisor_bound:
         return False
@@ -152,10 +153,22 @@ def _clauses(text: str) -> list[tuple[str, str]]:
 
 
 def _is_question(text: str, delim: str) -> bool:
-    """分句时问号被拆出去了，判断时要把分隔符算上。吗/呢 收尾也是问句。"""
+    """问号算问句。呢 不算。吗 只在这句没有已/已经/了时算问句。"""
     if delim in ("？", "?"):
         return True
-    return bool(re.search(r"[吗呢]\s*$", text or ""))
+    body = text or ""
+    if not re.search(r"吗\s*$", body):
+        return False
+    if _COMPLETION_MARKER.search(body) or "了" in body:
+        return False
+    return True
+
+
+def _advice_blocks(text: str) -> bool:
+    """建议口吻只挡住还没承诺的软说法。已/已经/我会在这句里时不再挡。"""
+    if _COMPLETION_MARKER.search(text or ""):
+        return False
+    return _ADVICE_NOT_CLAIM.search(text or "") is not None
 
 
 def _clause_claims_handoff(clause: str, delim: str = "") -> bool:
@@ -167,15 +180,16 @@ def _clause_claims_handoff(clause: str, delim: str = "") -> bool:
     offer = _CONDITIONAL_OFFER.search(text)
     match = _HANDOFF.search(text)
     committed = _HANDOFF_COMMITTED.search(text)
-    if offer and not (match or (committed and not _ADVICE_NOT_CLAIM.search(text))):
+    advised = _advice_blocks(text)
+    if offer and not (match or (committed and not advised)):
         return False
+    while match and (
+            _OFFER_LEAD.search(text[:match.start()])
+            or _HANDOFF_GUARD.search(text[:match.start()])):
+        match = _HANDOFF.search(text, match.end())
     if match:
-        if _HANDOFF_GUARD.search(text[:match.start()]):
-            if not committed or _ADVICE_NOT_CLAIM.search(text):
-                return False
-        else:
-            return True
-    if not committed or _ADVICE_NOT_CLAIM.search(text):
+        return True
+    if not committed or advised:
         return False
     if _HANDOFF_GUARD.search(text[:committed.start()]):
         return False
@@ -188,11 +202,17 @@ def handoff_claimed(reply: str) -> bool:
         _clause_claims_handoff(body, delim) for body, delim in _clauses(reply))
 
 
-def without_unbacked_handoff(reply: str) -> str:
-    """删掉声称已经转交的分句。逗号前的正经话留下；一句不剩就回「收到～」。"""
+def without_unbacked_handoff(reply: str, *, drop_soft_contact: bool = False) -> str:
+    """删掉声称已经转交的分句。逗号前的正经话留下；一句不剩就回「收到～」。
+
+    drop_soft_contact：自用客户再去掉「顾问也许会联系你」这类说法。问句留下。
+    """
     pieces = []
     for body, delim in _clauses(reply):
         if not body.strip() or _clause_claims_handoff(body, delim):
+            continue
+        if (drop_soft_contact and not _is_question(body, delim)
+                and _SOFT_ADVISOR_CONTACT.search(body)):
             continue
         pieces.append(body.strip() + delim)
     body = re.sub(r"[，,；;\s]+$", "", "".join(pieces)).strip()

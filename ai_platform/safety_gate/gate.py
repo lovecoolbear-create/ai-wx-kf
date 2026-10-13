@@ -85,7 +85,14 @@ def _any_match(patterns: list[str], text: str) -> Optional[str]:
 from shared.utils.utterance_safety import CRITICAL_SYMPTOM as _CRITICAL_SYMPTOM
 
 
-def _input_redline_result(kind: str) -> Optional[GateResult]:
+def _drug_reply_for(client: Optional["ClientContext"]) -> str:
+    from shared.constants.service_mode import is_advisor_bound
+    if is_advisor_bound(getattr(client, "service_mode", None)):
+        return templates.REDLINE_DRUG_REPLY
+    return templates.REDLINE_DRUG_REPLY_SELF
+
+
+def _input_redline_result(kind: str, client: Optional["ClientContext"] = None) -> Optional[GateResult]:
     if kind == "emergency":
         return GateResult(
             action=GateAction.ALERT,
@@ -96,7 +103,7 @@ def _input_redline_result(kind: str) -> Optional[GateResult]:
     if kind == "drug":
         return GateResult(
             action=GateAction.REPLACE_REPLY,
-            reply=templates.REDLINE_DRUG_REPLY,
+            reply=_drug_reply_for(client),
             alerts=["REDLINE_DRUG_ADVICE"],
             reasons=["input_drug_ask"],
         )
@@ -187,7 +194,8 @@ class SafetyGate:
                 )
 
         # 输入红线在一切早退之前：Schema 损坏、档案降级都不能吞掉用药/诊断/急救
-        redline = _input_redline_result(redlines.input_redline_kind(raw_text))
+        redline = _input_redline_result(
+            redlines.input_redline_kind(raw_text), client)
         if redline is not None:
             redline.normalized_metrics = normalized
             return redline
@@ -236,6 +244,8 @@ class SafetyGate:
                 reply = templates.ESCALATE_HANDOFF_REPLY
             if flag == "ESCALATE_HANDOFF":
                 reply = self._escalate_text_for_client(client, reply)
+            elif flag == "REDLINE_DRUG_ADVICE":
+                reply = _drug_reply_for(client)
             return GateResult(
                 action=GateAction.REPLACE_REPLY,
                 reply=reply,
@@ -269,6 +279,8 @@ class SafetyGate:
             again = self._check_output_redlines(wrapped)
             if again is not None:
                 flag, reply = again
+                if flag == "REDLINE_DRUG_ADVICE":
+                    reply = _drug_reply_for(client)
                 return GateResult(
                     action=GateAction.REPLACE_REPLY,
                     reply=reply,
@@ -522,6 +534,8 @@ class SafetyGate:
                 reply = templates.ESCALATE_HANDOFF_REPLY
             if flag == "ESCALATE_HANDOFF":
                 reply = self._escalate_text_for_client(client, reply)
+            elif flag == "REDLINE_DRUG_ADVICE":
+                reply = _drug_reply_for(client)
             return GateResult(
                 action=GateAction.ALERT,
                 reply=reply,
