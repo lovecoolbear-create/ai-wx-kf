@@ -452,3 +452,78 @@ class PendingState(Base):
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class RelativeProfile(Base):
+    """亲属档（每位客户至多 2 位，slot=1/2）。亲属的历次报告挂在 health_report.relative_id。
+
+    兼容：shadow_data.relatives 仍照写（旧读取路径不变），本表是结构化的主键来源。
+    """
+
+    __tablename__ = "relative_profile"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    slot: Mapped[int] = mapped_column(Integer)
+    relation: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    age: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    gender: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class HealthReport(Base):
+    """一份体检报告（每次 H5 确认保存都新增一行，本人与亲属都不覆盖）。
+
+    subject_type: self | relative（relative 时 relative_id 指向 relative_profile）。
+    AI 边界：summary/conclusions 只是报告原文整理；ai_comment 为参考建议，
+    ai_comment_status pending→confirmed/rejected 由顾问复核；advisor_status 标记
+    顾问是否已浏览确认本份报告入档。系统不写任何诊断结论。
+    """
+
+    __tablename__ = "health_report"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    subject_type: Mapped[str] = mapped_column(String(16), default="self", index=True)
+    relative_id: Mapped[int | None] = mapped_column(
+        ForeignKey("relative_profile.id"), nullable=True, index=True)
+    doc_kind: Mapped[str] = mapped_column(String(32), default="lab_report")
+    template_version: Mapped[str] = mapped_column(String(16), default="lab_v1")
+    exam_date: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)  # 报告原文日期
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    conclusions: Mapped[list] = mapped_column(JSON, default=list)  # 影像所见/报告结论原文
+    source_record_id: Mapped[int | None] = mapped_column(
+        ForeignKey("health_record.id"), nullable=True)  # 兼容：本人报告对应的打卡记录
+    source_draft_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_comment_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    advisor_status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|confirmed
+    advisor_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+    indicators: Mapped[list["ReportIndicator"]] = relationship(
+        back_populates="report", cascade="all, delete-orphan",
+        order_by="ReportIndicator.seq")
+
+
+class ReportIndicator(Base):
+    """报告内一项指标。code 对齐 shared/constants/lab_report_template_v1；未知为 other（name 保留原名）。"""
+
+    __tablename__ = "report_indicator"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    report_id: Mapped[int] = mapped_column(ForeignKey("health_report.id"), index=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+    code: Mapped[str] = mapped_column(String(32), default="other", index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")      # 模板标准名（other 时为原名）
+    raw_name: Mapped[str] = mapped_column(String(64), default="")  # 报告印出的原名
+    section: Mapped[str] = mapped_column(String(32), default="other")
+    value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unit: Mapped[str] = mapped_column(String(24), default="")
+    ref_range: Mapped[str] = mapped_column(String(48), default="")  # 报告印出的原文
+    abnormal_flag: Mapped[str] = mapped_column(String(4), default="")  # H/L/N/""（照抄报告）
+
+    report: Mapped[HealthReport] = relationship(back_populates="indicators")

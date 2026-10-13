@@ -3167,7 +3167,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
 
     # 体检报告 AI 解读（仅 confirmed 为正式；pending 提示待复核）
     lab_report = next((r for r in records
-                       if r.ai_comment and r.raw_text.startswith("[体检报告]")), None)
+                       if r.ai_comment and r.raw_text.startswith(("[体检报告]", "[体检报告:"))), None)
     ai_card = ""
     if lab_report:
         st = lab_report.ai_comment_status or "pending"
