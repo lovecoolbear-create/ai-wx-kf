@@ -60,16 +60,7 @@ class _StubUnderstander:
         self.hints.append(image_desc)
         assert kwargs.get("scene") == "meal"
         assert kwargs.get("logged") is False
-        return (
-            "这顿我看清楚了：" + image_desc + "\n\n"
-            "整体评价：家常可以。\n\n"
-            "热量估算（大概，按一个人吃）：\n"
-            "· 整顿大约 500–700 大卡\n\n"
-            "蛋白质：看这桌实际食材。\n\n"
-            "几个实在的点：\n· 有蔬菜\n\n"
-            "想改进的话：\n· 主食少一半\n\n"
-            "你最近是在控制饮食，还是想增肌？"
-        )
+        return "刚才那顿是" + image_desc + "。\n大约 500–700 大卡。"
 
 
 def _pipe(monkeypatch):
@@ -135,7 +126,8 @@ def test_nutrient_followup_uses_session_meal_not_old_breakfast(monkeypatch):
     assert hint == DINNER
     assert OLD_BREAKFAST not in hint
     assert "虾仁" not in hint
-    assert "看清楚了" in reply
+    assert "刚才那顿是" in reply
+    assert "看清楚了" not in reply
     assert "UNIQUE_DINNER_TAIL" in reply
     assert "虾仁蛋饼" not in reply
 
@@ -147,6 +139,48 @@ def test_nutrient_followup_uses_session_meal_not_old_breakfast(monkeypatch):
         assert ASK not in (rec.raw_text or "")
     finally:
         s.close()
+
+
+def test_empty_followup_fallback_still_names_the_meal(monkeypatch):
+    """点评层和规则兜底都空时，至少说出刚才那顿是什么。"""
+    pipe, understander = _pipe(monkeypatch)
+    meal = "糊状混合物 UNIQUE_OPAQUE"
+    _save_meal(meal, days_ago=0, msgid="opaque")
+
+    def _empty(image_desc, **kwargs):
+        understander.hints.append(image_desc)
+        return ""
+
+    understander.critique_photo = _empty
+    reply = pipe._reply([ASK], KF, USER, "mid-empty-follow")
+    assert understander.hints
+    hint = understander.hints[-1].strip().rstrip("。.!！")
+    assert reply.strip() == f"刚才那顿是{hint}。"
+    assert "UNIQUE_OPAQUE" in reply
+
+
+def test_empty_timeline_fallback_drops_date_and_caps(monkeypatch):
+    pipe, understander = _pipe(monkeypatch)
+    body = "饮食:" + ("糊状混合物" * 20)
+    timeline = f"2026-10-13 {body}"
+    monkeypatch.setattr(
+        "gateway.pipeline.followup_meal_hint",
+        lambda *a, **k: timeline,
+    )
+
+    def _empty(image_desc, **kwargs):
+        understander.hints.append(image_desc)
+        return ""
+
+    understander.critique_photo = _empty
+    reply = pipe._reply([ASK], KF, USER, "mid-timeline-cap")
+    assert "2026-10-13" not in reply
+    assert reply.startswith("刚才那顿是")
+    inner = reply.removeprefix("刚才那顿是")
+    assert inner.endswith("。")
+    assert len(inner[:-1]) <= 80
+    assert inner[:-1].endswith("…")
+    assert "饮食:" in inner
 
 
 def test_nutrient_followup_without_session_uses_newest_diet(monkeypatch):

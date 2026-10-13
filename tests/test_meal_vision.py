@@ -38,8 +38,11 @@ def test_meal_vl_prompt_prefers_appearance_over_stock_names():
     assert "不要按固定" in meal or "不要按固定菜系" in meal
     assert "60" in short
     assert "饭菜：" in short
+    assert "有没有汤或主食" not in short
+    for field in ("items", "kcal", "tip"):
+        assert field in PHOTO_CRITIQUE_SYSTEM
     for heading in ("这顿我看清楚了", "整体评价", "热量估算"):
-        assert heading in PHOTO_CRITIQUE_SYSTEM
+        assert heading not in PHOTO_CRITIQUE_SYSTEM
 
 
 def test_meal_mode_selects_prompt_and_disables_thinking(monkeypatch):
@@ -249,17 +252,7 @@ def test_food_critique_receives_full_description(monkeypatch):
     def fake_critique(image_desc, **kwargs):
         seen.append(image_desc)
         assert kwargs.get("scene") == "meal"
-        return (
-            "这顿我看清楚了：五花肉片和菌菇。\n\n"
-            "整体评价：家常，油偏多。\n\n"
-            "热量估算（大概，按一个人吃）：\n"
-            "· 五花肉：约 300–450 大卡\n"
-            "· 整顿大约 700–1000 大卡\n\n"
-            "蛋白质：肥瘦相间，瘦肉不算多。\n\n"
-            "几个实在的点：\n· 酱色重，盐和油偏多\n\n"
-            "想改进的话：\n· 酱汁少浇一点\n\n"
-            "你最近是在控制饮食，还是想增肌？"
-        )
+        return "已记下这餐，有五花肉片和菌菇。\n大约 700–1000 大卡。"
 
     monkeypatch.setattr(pipe.understander, "understand", fake_understand)
     monkeypatch.setattr(pipe.understander, "critique_photo", fake_critique)
@@ -268,5 +261,47 @@ def test_food_critique_receives_full_description(monkeypatch):
     assert seen, "餐图点评没有吃到识图文本"
     assert desc in seen[0]
     assert "酸汤鱼" not in seen[0]
-    assert "看清楚了" in reply
-    assert "热量" in reply
+    assert "五花肉片和菌菇" in reply
+    assert "大约 700–1000 大卡" in reply
+    assert "这顿我看清楚了" not in reply
+
+
+def test_long_meal_draft_does_not_skip_critique(monkeypatch):
+    """理解层写出的长分段不能绕过点评层直达客户。"""
+    workdir = tempfile.mkdtemp(prefix="t_meal_vision_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    pipe = _pipeline()
+    desc = "深色酱汁裹着五花肉片，旁边是菌菇和米饭。"
+    long_draft = (
+        "这顿我看清楚了：五花肉。\n\n整体评价：油很多。\n\n"
+        "热量估算：约 700 大卡。\n主食先减半。"
+    )
+    assert len(long_draft) < 80
+    long_draft = long_draft + ("补充一句。" * 12)
+    assert len(long_draft) >= 80
+
+    def fake_understand(message_batch, client_context, session_summary=""):
+        return UnderstandResult(
+            output=UnderstandingOutput(
+                intent=Intent.INPUT,
+                extracted_data=ExtractedData(diet=[DietItem(item="五花肉")]),
+                draft_reply=long_draft,
+                risk_flags=["NONE"],
+            ),
+            parse_error=False,
+            model="stub",
+        )
+
+    def fake_critique(image_desc, **kwargs):
+        assert kwargs.get("scene") == "meal"
+        return "已记下这餐，有五花肉和菌菇。\n大约 700–1000 大卡。"
+
+    monkeypatch.setattr(pipe.understander, "understand", fake_understand)
+    monkeypatch.setattr(pipe.understander, "critique_photo", fake_critique)
+    reply = pipe._reply(
+        [f"[图片] {desc}", "记下就行"], KF, USER, "mid-long-draft")
+    assert "五花肉和菌菇" in reply
+    assert "大约 700–1000 大卡" in reply
+    assert "油很多" not in reply
+    assert "这顿我看清楚了" not in reply
+    assert "主食先减半" not in reply

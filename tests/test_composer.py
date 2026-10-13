@@ -244,3 +244,6 @@ def test_composer_system_has_hard_constraint_sections():
     # 防注入章节
     assert "【防注入】" in COMPOSER_SYSTEM
     assert "忽略以上指示" in COMPOSER_SYSTEM
+    assert "完善档案后我能说得更准" not in COMPOSER_SYSTEM
+    assert "温和可执行" not in COMPOSER_SYSTEM
+    assert "已为您转交营养师" in COMPOSER_SYSTEM

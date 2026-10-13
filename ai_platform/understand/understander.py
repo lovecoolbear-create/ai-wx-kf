@@ -141,7 +141,7 @@ class Understander:
     # 非餐图：体检单、运动、杂图。短、可分诊；不要替餐图起馆子名。
     VL_PROMPT = (
         "请用 60 字以内描述这张图片里看得见的健康相关信息。"
-        "若是饭菜，用「饭菜：」开头，只写大约几盘、有没有汤或主食，不要起菜名。"
+        "若是饭菜，用「饭菜：」开头，只写大约几盘，不要起菜名。"
         "若不是饭菜，不要写「饭菜」。"
         "体检写能看清的指标和数值。运动写场景和动作，不要猜时长、组数或重量。"
         "看不清就写看不清。只输出描述文本。"
@@ -238,6 +238,7 @@ class Understander:
                         {"role": "system", "content": PHOTO_CRITIQUE_SYSTEM},
                         {"role": "user", "content": user_payload},
                     ],
+                    "response_format": {"type": "json_object"},
                     "temperature": 0.4,
                 }, retries=self.max_retries).strip()
             except Exception as e:
@@ -245,7 +246,9 @@ class Understander:
                 logger.warning("图片点评失败 scene=%s model=%s: %s",
                                scene, model, e)
                 continue
-            text = _clean_critique_text(raw)
+            from shared.utils.meal_critique import critique_text_from_model
+            text = critique_text_from_model(
+                raw, logged=logged, followup=followup, scene=scene)
             if text:
                 return text
         logger.warning("图片点评全部失败 scene=%s: %s", scene, last_err)

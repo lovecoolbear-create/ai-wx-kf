@@ -392,9 +392,6 @@ def _supplement_lines(payload: dict, flagged: list[dict],
     if findings:
         lines.append(
             "· 影像结论建议对照原片/报告单，向医生确认随访间隔或是否需增强检查。")
-    if flagged:
-        lines.append(
-            "· 生活方式上可先关注少油少糖与规律作息（一般性参考，不构成医嘱）。")
     if not lines:
         lines.append(
             "· 若感觉报告页不齐，把缺页补发即可；正式下一步检查以医生意见为准。")

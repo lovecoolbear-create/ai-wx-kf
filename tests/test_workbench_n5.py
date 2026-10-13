@@ -100,6 +100,30 @@ def test_generate_creates_draft(env):
     assert abs(bg["avg"] - 7.85) < 0.01
     assert d.content["alerts_count"] == 1
     assert d.content["checkin_days"] == 1   # 三条记录同刻提交，落同一天
+    assert d.content["advisor_flags"] == ["monthly_average_high"]
+    for word in ("偏高", "平稳", "复诊"):
+        assert word not in d.content["summary_text"]
+
+
+def test_generate_high_flag_ignores_postprandial(env):
+    from shared.utils.monthly_report import generate_monthly_report
+    s = db.get_session()
+    client = ClientRepository(s).get_or_create("wmN5pp0000000002", "kf1")
+    cid = client.id
+    s.add(HealthRecord(
+        client_id=cid, raw_text="空腹 6.2", confidence=0.9,
+        metrics=[{"type": "blood_glucose", "value": 6.2, "unit": "mmol/L",
+                  "context": "fasting"}]))
+    s.add(HealthRecord(
+        client_id=cid, raw_text="餐后 11.4", confidence=0.9,
+        metrics=[{"type": "blood_glucose", "value": 11.4, "unit": "mmol/L",
+                  "context": "postprandial"}]))
+    s.commit()
+    content = generate_monthly_report(s, client, _this_month())
+    s.close()
+    assert content["advisor_flags"] == []
+    assert "偏高" not in content["summary_text"]
+    assert "mmol/L" in content["summary_text"]
 
 
 def test_report_preview_renders(env):
@@ -111,6 +135,8 @@ def test_report_preview_renders(env):
     assert "驳回" in resp.text
     assert "指标统计" in resp.text
     assert "7.85" in resp.text              # 血糖均值展示
+    assert "monthly_average_high" in resp.text
+    assert "不会写进发给客户的摘要" in resp.text
     assert "24h" in resp.text or "剩" in resp.text  # 倒计时展示
 
 

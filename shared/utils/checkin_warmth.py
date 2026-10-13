@@ -1,6 +1,6 @@
-"""打卡回执情绪增强：基于档案/近期指标事实，不编造、不开药方。
+"""打卡回执：确认记下了什么。体重相对上次的差值可以带上，其余不追加套话。
 
-位置：闸门放行后的 input 回执；只追加一句短鼓励，不改危急/红线话术。
+位置：闸门放行后的 input 回执；不改危急/红线话术。
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def enrich_checkin_reply(
     exercise: list | None = None,
     health: dict | None = None,
 ) -> str:
-    """在「已记下…」后追加一句基于档案事实的短鼓励。
+    """在「已记下…」后，只在有上次体重对照时补差值。运动、血糖和不点名的庆祝不追加套话。
 
     - 只引用 health / 本条 metrics 里已有数字
     - 不评判「正常/异常」、不开饮食运动处方
@@ -61,12 +61,7 @@ def enrich_checkin_reply(
     wants = bool(_CELEBRATE_CUES.search(text))
     health = health or {}
     hist = (health.get("metrics") or {}) if isinstance(health, dict) else {}
-    tip = _pick_tip(
-        metrics or [], exercise or [], hist, wants,
-        checkin7=int(health.get("checkin_days_7") or 0),
-        user_text=text,
-        base=base,
-    )
+    tip = _pick_tip(metrics or [], hist, wants)
     if not tip:
         return base
     joined = f"{base.rstrip('。.!！')}。{tip}"
@@ -86,9 +81,7 @@ def _looks_like_advice_reply(base: str) -> bool:
     return any(k in base for k in ("建议", "可以尝试", "控制热量", "有氧", "饮食"))
 
 
-def _pick_tip(metrics: list, exercise: list, hist: dict,
-              wants_celebrate: bool, *, checkin7: int,
-              user_text: str = "", base: str = "") -> str:
+def _pick_tip(metrics: list, hist: dict, wants_celebrate: bool) -> str:
     # 1) 体重：相对上次变化（health 是落库前快照，latest=上一次）
     for m in metrics:
         if _metric_type(m) != "weight":
@@ -117,34 +110,5 @@ def _pick_tip(metrics: list, exercise: list, hist: dict,
             return "恭喜迈出记录这一步，之后对照会更有感觉～"
         return "第一条体重已落档，之后对照会更有感觉。"
 
-    # 2) 运动：仅当原文像「做完了」且回执本身是打卡确认
-    if exercise and "已记下" in (base or "") and not _looks_like_advice_ask(user_text):
-        for e in exercise:
-            act = (getattr(e, "activity", None)
-                   or (e.get("activity") if isinstance(e, dict) else "") or "")
-            dist = (getattr(e, "distance_text", None)
-                    or (e.get("distance_text") if isinstance(e, dict) else "") or "")
-            if not act:
-                continue
-            if wants_celebrate or dist:
-                bit = f"{act}" + (f" {dist}" if dist else "")
-                return f"{bit} 很扎实，身体在给你点赞～"
-            return "动起来就很棒，继续保持～"
-
-    # 3) 血糖等：只鼓励坚持记录，不评价高低
-    for m in metrics:
-        if _metric_type(m) == "blood_glucose":
-            if wants_celebrate:
-                return "坚持测、坚持记，本身就很了不起～"
-            if checkin7 >= 3:
-                return f"这周已记 {checkin7} 天，节奏不错。"
-            return ""
-
-    # 4) 仅要庆祝、无指标对比
-    if wants_celebrate:
-        if checkin7 >= 3:
-            return f"这周已坚持记 {checkin7} 天，值得恭喜～"
-        return "记下了，这份用心值得被看见～"
-    if checkin7 >= 5 and metrics:
-        return f"这周已记 {checkin7} 天，节奏不错。"
+    # 运动、血糖、不点名的庆祝：回执只确认记下了什么。
     return ""

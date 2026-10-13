@@ -47,17 +47,66 @@ def _period_bounds(period: str) -> tuple[datetime, datetime]:
     return start, end
 
 
+# 月均血糖达到这个值时给顾问标记。客户摘要只报数字，不写偏高或复诊。
+_GLUCOSE_AVG_HIGH = 7.0
+
+
 def _trend_text(stats: list[dict]) -> str:
-    """基于血糖均值给一句确定性趋势描述（阈值规则，不依赖 AI）"""
+    """血糖只报月均和高低，不判平稳/偏高，也不写复诊或改方案。"""
     bg = next((s for s in stats if s["type"] == "blood_glucose"), None)
     if bg is None:
-        return "本月未见血糖记录，建议保持规律打卡。"
-    avg = bg["avg"]
-    if avg < 7.0:
-        return f"血糖控制平稳（月均 {avg:.1f} mmol/L），请继续保持。"
-    if avg <= 10.0:
-        return f"血糖略偏高（月均 {avg:.1f} mmol/L），建议关注饮食与运动。"
-    return f"血糖明显偏高（月均 {avg:.1f} mmol/L），建议尽快复诊调整方案。"
+        return "本月未见血糖记录。"
+    return (
+        f"血糖月均 {bg['avg']:.1f} mmol/L"
+        f"（最低 {bg['min']:.1f}，最高 {bg['max']:.1f}）。"
+    )
+
+
+_FASTING_CTX = {"fasting", "空腹"}
+_GLUCOSE_CTX = _FASTING_CTX | {"postprandial", "餐后", "random", "随机"}
+
+
+def _glucose_avg_for_flag(
+    stats: list[dict],
+    glucose_readings: list[dict] | None = None,
+) -> float | None:
+    """能分空腹/餐后时只用空腹。分不出来才用全部血糖的月均。"""
+    readings = list(glucose_readings or [])
+    distinguished = any(
+        str(r.get("context") or "").strip().lower() in _GLUCOSE_CTX
+        for r in readings
+    )
+    if distinguished:
+        fasting: list[float] = []
+        for r in readings:
+            ctx = str(r.get("context") or "").strip().lower()
+            if ctx not in _FASTING_CTX:
+                continue
+            try:
+                fasting.append(float(r.get("value")))
+            except (TypeError, ValueError):
+                continue
+        if not fasting:
+            return None
+        return sum(fasting) / len(fasting)
+    bg = next((s for s in stats if s.get("type") == "blood_glucose"), None)
+    if bg is None:
+        return None
+    try:
+        return float(bg.get("avg"))
+    except (TypeError, ValueError):
+        return None
+
+
+def advisor_flags(
+    stats: list[dict],
+    glucose_readings: list[dict] | None = None,
+) -> list[str]:
+    """顾问侧标记。不进入 summary_text，也不发给客户。"""
+    avg = _glucose_avg_for_flag(stats, glucose_readings)
+    if avg is None or avg < _GLUCOSE_AVG_HIGH:
+        return []
+    return ["monthly_average_high"]
 
 
 def generate_monthly_report(session, client: ClientProfile,
@@ -76,6 +125,7 @@ def generate_monthly_report(session, client: ClientProfile,
     # 指标按 type 分组
     buckets: dict[str, list[float]] = {}
     contexts: dict[str, set] = {}
+    glucose_readings: list[dict] = []
     checkin_days: set[str] = set()
     for rec in records:
         if rec.created_at is not None:
@@ -90,6 +140,11 @@ def generate_monthly_report(session, client: ClientProfile,
             buckets.setdefault(t, []).append(v)
             if m.get("context"):
                 contexts.setdefault(t, set()).add(m["context"])
+            if t == "blood_glucose":
+                glucose_readings.append({
+                    "value": v,
+                    "context": m.get("context") or "",
+                })
 
     stats: list[dict] = []
     for t, vals in buckets.items():
@@ -149,6 +204,7 @@ def generate_monthly_report(session, client: ClientProfile,
         "alerts_count": int(alerts_count),
         "stats": stats,
         "summary_text": summary_text,
+        "advisor_flags": advisor_flags(stats, glucose_readings),
     }
 
 
