@@ -200,7 +200,7 @@ class _FakeKf:
         self.sent.append(c)
 
     def get_media(self, media_id):
-        return b"fake-image-bytes"
+        return f"fake-image-{media_id}".encode()
 
 
 class _SeqExtractor:
@@ -314,8 +314,9 @@ def test_three_mismatch_images_ask_once(monkeypatch):
 
 
 def test_matching_lab_reports_one_prefill(monkeypatch):
-    """本人匹配时连发两张：只发一次预填链接，草稿合并。"""
+    """本人匹配时连发两张：一次稍等 + 一次链接，草稿合并。"""
     from ai_platform.understand.understander import Understander
+    import gateway.pipeline as gp
     from gateway.pipeline import CursorStore, KfPipeline, LAB_REPORT_COALESCE_SEC
     from persistence import db
     from persistence.repositories import ClientRepository, DraftRepository
@@ -324,6 +325,7 @@ def test_matching_lab_reports_one_prefill(monkeypatch):
     workdir = tempfile.mkdtemp(prefix="t_ri_prefill_", dir="/tmp")
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.setattr(gp, "LAB_REPORT_COALESCE_SEC", 0.3)
     db.reset_for_tests()
     db.init_db()
 
@@ -354,16 +356,31 @@ def test_matching_lab_reports_one_prefill(monkeypatch):
     finally:
         s.close()
 
-    for i in range(2):
-        msg = {
-            "msgtype": "image", "origin": 3, "external_userid": user,
-            "msgid": f"p{i}", "image": {"media_id": f"m{i}"},
-        }
-        asyncio.run(pipe._process_msg(open_kf, msg))
+    async def _drain():
+        for _ in range(40):
+            pending = [t for t in asyncio.all_tasks()
+                       if t is not asyncio.current_task() and not t.done()]
+            if not pending:
+                break
+            await asyncio.wait(pending, timeout=0.2)
 
-    prefills = [c for c in kf.sent if "预填了健康档案" in c or "识别到您的体检报告" in c]
+    async def _run_all():
+        for i in range(2):
+            msg = {
+                "msgtype": "image", "origin": 3, "external_userid": user,
+                "msgid": f"p{i}", "image": {"media_id": f"m{i}"},
+            }
+            await pipe._process_msg(open_kf, msg)
+        await asyncio.sleep(0.35)
+        await _drain()
+
+    asyncio.run(_run_all())
+
+    waits = [c for c in kf.sent if "稍等" in c or "识别整理" in c]
+    prefills = [c for c in kf.sent if "/h5/profile" in c]
+    assert len(waits) == 1, kf.sent
     assert len(prefills) == 1, kf.sent
-    assert LAB_REPORT_COALESCE_SEC >= 60
+    assert LAB_REPORT_COALESCE_SEC >= 60  # 生产默认仍 ≥60；本测已 monkeypatch=0
 
     s = db.get_session()
     try:
@@ -608,6 +625,8 @@ def _upload(monkeypatch, user, profile_kw, pages):
     db.reset_for_tests()
     db.init_db()
     kf = _FakeKf()
+    import gateway.pipeline as gp
+    monkeypatch.setattr(gp, "LAB_REPORT_COALESCE_SEC", 0)
     pipe = KfPipeline(
         kf=kf, understander=Understander(api_key=""),
         report_extractor=_SeqExtractor(pages),
@@ -616,6 +635,8 @@ def _upload(monkeypatch, user, profile_kw, pages):
     async def _noop(*a, **k):
         return None
     monkeypatch.setattr(pipe, "_fill_report_comments", _noop)
+    # settle 仍会发链接；一并 noop，避免测归人时断言被链接干扰
+    monkeypatch.setattr(pipe, "_assess_and_settle_report_link", _noop)
 
     open_kf = "kf1"
     s = db.get_session()

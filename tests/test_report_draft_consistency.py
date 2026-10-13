@@ -37,7 +37,8 @@ class FakeKf:
         self.sent.append(c)
 
     def get_media(self, media_id):
-        return b"fake-image-bytes"
+        # 每张 media 不同字节，避免 sha1 去重把多页合成一页
+        return f"fake-image-{media_id}".encode()
 
 
 BIOCHEM = ReportExtraction(
@@ -87,10 +88,16 @@ def env(monkeypatch):
     kf = FakeKf()
     understander = Understander(api_key="x")
     understander.api_key = ""
+    import gateway.pipeline as gp
+    monkeypatch.setattr(gp, "LAB_REPORT_COALESCE_SEC", 0)
     # default extractor overwritten per test
     pipe = KfPipeline(kf=kf, understander=understander,
                       report_extractor=SeqExtractor([BIOCHEM]),
                       cursor_store=CursorStore(Path(workdir) / "c.json"))
+
+    async def _noop_settle(*a, **k):
+        return None
+    monkeypatch.setattr(pipe, "_assess_and_settle_report_link", _noop_settle)
     s = db.get_session()
     ClientRepository(s).set_consent(USER, KF, sm.CONSENT_VERSION)
     s.close()
@@ -122,8 +129,10 @@ def test_merge_report_metrics_union_newer_wins():
 def test_merge_payload_clears_stale_comments():
     old = BIOCHEM.model_dump()
     old["comments"] = "【初步评估】空腹血糖偏高。"
+    old["comments_assessed"] = True
     merged = merge_report_payload(old, CT.model_dump())
     assert merged["comments"] == ""
+    assert merged.get("comments_assessed") is False
     names = {m["name"] for m in merged["metrics"]}
     assert "空腹血糖" in names and "肝内囊性低密度灶长径" in names
     assert merged["metrics_fp"] == metrics_fingerprint(merged["metrics"])
@@ -205,3 +214,16 @@ def test_stale_comments_writeback_skipped(env):
         assert not (draft.payload or {}).get("comments")
     finally:
         s.close()
+
+
+def test_merge_same_fp_keeps_comments():
+    """指纹未变时保留评估，避免连发同页清空后重跑。"""
+    old = BIOCHEM.model_dump()
+    old["comments"] = "【初步评估】空腹血糖偏高。"
+    old["comments_assessed"] = True
+    old["metrics_fp"] = metrics_fingerprint(old["metrics"])
+    # 同指标再合并一次
+    merged = merge_report_payload(old, BIOCHEM.model_dump())
+    assert merged["comments"] == "【初步评估】空腹血糖偏高。"
+    assert merged.get("comments_assessed") is True
+    assert merged["metrics_fp"] == old["metrics_fp"]
