@@ -46,8 +46,10 @@ def test_rule_fallback_has_structure_and_tips():
         logged=True,
     )
     assert "已记下" in text
-    assert "看清楚了" in text
+    # 10 月改为口语分段：看清了什么 → 整体评价 → 改进点（原「从照片看/建议」标题已撤）
+    assert "看清楚了" in text and "菜花" in text
     assert "整体评价" in text
+    assert "改进" in text
     assert "热量估算" in text
     assert "蛋白质" in text
     assert "大卡" in text

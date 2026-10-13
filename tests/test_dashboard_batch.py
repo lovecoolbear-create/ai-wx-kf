@@ -71,13 +71,14 @@ def test_flag_helpers():
 def test_dashboard_daily_screen(env):
     resp = env.get(f"/workbench/dashboard?t={TOKEN}")
     assert resp.status_code == 200
-    assert "每日一屏" in resp.text
+    # 10 月改版：「每日一屏」更名为「今日任务」，已确认周/月报并入「材料待发」
+    assert "今日任务" in resp.text
     assert "例行催办" in resp.text
     assert "例外 / 红线" in resp.text
     assert "不可批量" in resp.text
     assert "今天鱼油吃了吗" in resp.text
     assert "须本人处理" in resp.text
-    assert "周报待发" in resp.text
+    assert "材料待发" in resp.text and "周报 1" in resp.text
 
 
 def test_batch_nudge_sends_routine_only(env):
@@ -157,6 +158,6 @@ def test_dashboard_shows_monthly_ready(env):
     s.commit()
     s.close()
     resp = env.get(f"/workbench/dashboard?t={TOKEN}")
-    assert "月报待发" in resp.text
-    assert "八月小结" in resp.text
-    assert "发送所选月报" in resp.text
+    # 月报正文与发送按钮已移到月报页；今日任务只给计数与入口
+    assert "材料待发" in resp.text and "月报 1" in resp.text
+    assert "/workbench/reports" in resp.text
