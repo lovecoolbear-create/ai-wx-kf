@@ -219,7 +219,8 @@ class SafetyGate:
         symptom_hit = self._critical_symptom_alert(raw_text, output, normalized)
         if symptom_hit is not None:
             return symptom_hit
-        escalate_hit = self._escalate_alert(output, normalized, raw_text)
+        escalate_hit = self._escalate_alert(
+            output, normalized, raw_text, client)
         if escalate_hit is not None:
             return escalate_hit
 
@@ -233,6 +234,8 @@ class SafetyGate:
             if flag == "REDLINE_EMERGENCY":
                 flag = "ESCALATE_HANDOFF"
                 reply = templates.ESCALATE_HANDOFF_REPLY
+            if flag == "ESCALATE_HANDOFF":
+                reply = self._escalate_text_for_client(client, reply)
             return GateResult(
                 action=GateAction.REPLACE_REPLY,
                 reply=reply,
@@ -432,9 +435,30 @@ class SafetyGate:
             reasons=["critical_symptom"],
         )
 
+    def _escalate_text_for_client(self, client: Optional[ClientContext],
+                                  reply: str) -> str:
+        """没挂顾问时，整句都是转交承诺就换成「没有指定顾问」。
+
+        旁边还有别的话时留下原文，交给发送前的声称核对只删转交分句。
+        已挂顾问的升级话术不动。
+        """
+        from shared.constants.service_mode import is_advisor_bound
+        from shared.utils.claims import (
+            NEUTRAL_ACK, handoff_claimed, without_unbacked_handoff,
+        )
+        if is_advisor_bound(getattr(client, "service_mode", None)):
+            return reply
+        text = (reply or "").strip()
+        if not text or text == templates.ESCALATE_HANDOFF_REPLY.strip():
+            return templates.NO_ASSIGNED_ADVISOR
+        if handoff_claimed(text) and without_unbacked_handoff(text) == NEUTRAL_ACK:
+            return templates.NO_ASSIGNED_ADVISOR
+        return reply
+
     def _escalate_alert(self, output: UnderstandingOutput,
                         normalized: list[NormalizedMetric],
-                        raw_text: str = "") -> Optional[GateResult]:
+                        raw_text: str = "",
+                        client: Optional[ClientContext] = None) -> Optional[GateResult]:
         """intent=escalate 必须留下告警。只有代码已经确认的危急才走 120。
 
         模型把「头晕」标成 CRITICAL_HYPOGLYCEMIA 时，原文硬闸已经放过。
@@ -483,7 +507,8 @@ class SafetyGate:
                     return None
                 return GateResult(
                     action=GateAction.ALERT,
-                    reply=templates.ESCALATE_HANDOFF_REPLY,
+                    reply=self._escalate_text_for_client(
+                        client, templates.ESCALATE_HANDOFF_REPLY),
                     alerts=["ESCALATE_HANDOFF"],
                     normalized_metrics=normalized,
                     reasons=["intent_escalate", "unconfirmed_critical_dropped"],
@@ -495,6 +520,8 @@ class SafetyGate:
             if not confirmed and flag == "REDLINE_EMERGENCY":
                 flag = "ESCALATE_HANDOFF"
                 reply = templates.ESCALATE_HANDOFF_REPLY
+            if flag == "ESCALATE_HANDOFF":
+                reply = self._escalate_text_for_client(client, reply)
             return GateResult(
                 action=GateAction.ALERT,
                 reply=reply,
@@ -507,6 +534,7 @@ class SafetyGate:
         else:
             flag = flags[0] if flags else "REDLINE_EMERGENCY"
         reply = draft if len(draft) >= 8 else templates.ESCALATE_HANDOFF_REPLY
+        reply = self._escalate_text_for_client(client, reply)
         return GateResult(
             action=GateAction.ALERT,
             reply=reply,

@@ -999,7 +999,8 @@ class KfPipeline:
             return
         if symptom_topic(user_line or ""):
             return
-        if handoff_backed(getattr(gate_result, "alerts", None)):
+        if handoff_backed(
+                getattr(gate_result, "alerts", None), advisor_bound=True):
             return
         qa = None
         if getattr(output, "qa_subtype", None) is not None:
@@ -1134,10 +1135,12 @@ class KfPipeline:
 
             # S16 身份披露：无论是否授权都必须如实回答
             if hit(sm.IDENTITY_ASK_PATTERNS):
+                identity = sm.identity_reply(
+                    getattr(profile, "service_mode", None))
                 msglog.log(open_kfid, external_userid, "in", text)
                 msglog.log(open_kfid, external_userid, "out",
-                           sm.AI_IDENTITY_REPLY, gate_action="identity")
-                self._send(open_kfid, external_userid, sm.AI_IDENTITY_REPLY)
+                           identity, gate_action="identity")
+                self._send(open_kfid, external_userid, identity)
                 logger.info("身份披露回复 -> %s", external_userid[:8])
                 return True
 
@@ -2278,6 +2281,9 @@ class KfPipeline:
             # 没做成的「已记下 / 已改 / 已删」，以及没有告警、也不是顾问暂缓的转交句：
             # 开着终审就重写一次，然后删句。用药打卡不允许声称已记录。
             # 闸门的转人工 / 危急 / 升级模板不进这里。
+            from shared.constants.service_mode import is_advisor_bound
+            advisor_bound = is_advisor_bound(
+                getattr(profile, "service_mode", None))
             if gate_result.action.value == "allow":
                 from shared.utils.send_policy import decide_client_send
                 _intent = (result.output.intent.value
@@ -2312,7 +2318,8 @@ class KfPipeline:
                     rewrite_once=lambda current: self._rewrite_false_claim_once(
                         current, text),
                     handoff_ok=handoff_backed(
-                        gate_result.alerts, hold_draft=_draft_saved))
+                        gate_result.alerts, hold_draft=_draft_saved,
+                        advisor_bound=advisor_bound, reply=final_reply))
 
                 # 画像事实题：模型若否认档案里已有的年龄/性别/档案，代码改口
                 from shared.utils.portrait import guard_portrait_reply
@@ -2374,10 +2381,12 @@ class KfPipeline:
                         logger.exception("补档引导时间写回失败（不影响发送）")
                 else:
                     out_text = body or out_text
-            # 补档告警不是转人工。客户这句话里的转交，只有告警或暂缓草稿撑得住才留。
+            # 补档告警不是转人工。没挂顾问时，告警也不撑转交句；
+            # 危急值和急救红线模板除外，原文照发。
             if not handoff_backed(
                     gate_result.alerts,
-                    hold_draft=decision.mode == "hold" and draft_saved):
+                    hold_draft=decision.mode == "hold" and draft_saved,
+                    advisor_bound=advisor_bound, reply=out_text):
                 from shared.utils.claims import without_unbacked_handoff
                 out_text = without_unbacked_handoff(out_text)
             msglog.log(open_kfid, external_userid, "out", out_text,

@@ -43,7 +43,7 @@ NEUTRAL_ACK = "收到～"
 
 # 已经做成的转交。问句、否定、条件提议不算。
 _HANDOFF = re.compile(
-    r"(?:转交|转给(?:顾问|营养师)|转达(?:顾问|营养师)|转接|转人工|"
+    r"(?:转交|转给(?:真人)?(?:顾问|营养师)|转达(?:顾问|营养师)|转接|转人工|"
     r"(?:通知|告知|同步给|反馈给)(?:对方|顾问|营养师)|"
     r"跟(?:顾问|营养师)说|"
     r"(?:顾问|营养师)(?:稍后)?(?:会|将)(?:尽快|马上|立刻|及时)?(?:联系|回复|关心|介入)|"
@@ -102,10 +102,38 @@ _NOT_A_HANDOFF_ALERT = {"PROFILE_INCOMPLETE"}
 MODEL_HANDOFF = "MODEL_HANDOFF"
 
 
-def handoff_backed(alerts, *, hold_draft: bool = False) -> bool:
-    """转交句成立：有人手上的告警，或顾问暂缓且草稿已经存下。"""
+def is_emergency_critical_template(reply: str | None) -> bool:
+    """危急值和急救红线是定稿，没挂顾问也不改这几句。"""
+    text = (reply or "").strip()
+    if not text:
+        return False
+    from ai_platform.safety_gate import templates as gate_templates
+    known = {
+        gate_templates.CRITICAL_HYPOGLYCEMIA_A.strip(),
+        gate_templates.CRITICAL_HYPOGLYCEMIA_B.strip(),
+        gate_templates.CRITICAL_HYPERGLYCEMIA_A.strip(),
+        gate_templates.CRITICAL_HYPERTENSION_A.strip(),
+        gate_templates.CRITICAL_TEMPERATURE_A.strip(),
+        gate_templates.REDLINE_EMERGENCY_REPLY.strip(),
+    }
+    return text in known
+
+
+def handoff_backed(alerts, *, hold_draft: bool = False,
+                   advisor_bound: bool = False,
+                   reply: str | None = None) -> bool:
+    """转交句什么时候留得住。
+
+    顾问暂缓且草稿已经存下，算交到人手里。
+    危急值和急救红线模板照原文发，不因为没挂顾问被删。
+    其他告警只在客户已经挂了顾问时，才撑得住转交句。
+    """
     if hold_draft:
         return True
+    if is_emergency_critical_template(reply):
+        return True
+    if not advisor_bound:
+        return False
     return any(
         flag and flag not in _NOT_A_HANDOFF_ALERT for flag in (alerts or []))
 

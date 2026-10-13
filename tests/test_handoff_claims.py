@@ -14,7 +14,7 @@ from persistence.repositories import (
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import ExtractedData, UnderstandingOutput
 from shared.utils.claims import (
-    MODEL_HANDOFF, handoff_claimed, resolve_false_claims,
+    MODEL_HANDOFF, handoff_backed, handoff_claimed, resolve_false_claims,
     without_unbacked_handoff,
 )
 from shared.utils.send_policy import QA_HOLD_ACK
@@ -248,8 +248,11 @@ def test_gate_transfer_escalate_and_critical_stay_intact(monkeypatch):
         intent="escalate", extracted_data=ExtractedData(),
         draft_reply="短", risk_flags=["NONE"])
     pipe = _pipe(monkeypatch, escalate)
-    assert pipe._reply(["想问问这个情况"], KF, USER, "esc-1") == (
-        gate_templates.ESCALATE_HANDOFF_REPLY)
+    unbound = pipe._reply(["想问问这个情况"], KF, USER, "esc-1")
+    assert unbound == gate_templates.NO_ASSIGNED_ADVISOR
+    assert handoff_claimed(unbound) is False
+    assert "通知对方" not in unbound
+    assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
 
     s = db.get_session()
     try:
@@ -273,8 +276,109 @@ def test_gate_transfer_escalate_and_critical_stay_intact(monkeypatch):
         s.commit()
     finally:
         s.close()
-    assert pipe._reply(["能不能吃鱼油"], KF, USER, "drug-1") == (
+    drug_reply = pipe._reply(["能不能吃鱼油"], KF, USER, "drug-1")
+    assert "转交" not in drug_reply
+    assert "人工回复" not in drug_reply
+    assert "正在服用药物" in drug_reply
+    assert any(row.flag == "DRUG_CONFLICT_TRANSFER" for row in _alerts())
+
+
+def test_alert_backs_a_handoff_only_for_a_bound_advisor():
+    assert handoff_backed(["ESCALATE_HANDOFF"], advisor_bound=False) is False
+    assert handoff_backed(["ESCALATE_HANDOFF"], advisor_bound=True) is True
+    assert handoff_backed(["PROFILE_INCOMPLETE"], advisor_bound=True) is False
+    assert handoff_backed(
+        ["CRITICAL_HYPOGLYCEMIA"], advisor_bound=False,
+        reply=gate_templates.CRITICAL_HYPOGLYCEMIA_A) is True
+    assert handoff_backed(
+        ["REDLINE_EMERGENCY"], advisor_bound=False,
+        reply=gate_templates.REDLINE_EMERGENCY_REPLY) is True
+    assert handoff_backed(
+        [], advisor_bound=False,
+        reply=gate_templates.CRITICAL_HYPERGLYCEMIA_A) is True
+    assert handoff_backed(
+        ["DRUG_CONFLICT_TRANSFER"], advisor_bound=False,
+        reply=gate_templates.DRUG_CONFLICT_TRANSFER_REPLY) is False
+    assert handoff_claimed("我帮您转给真人顾问") is True
+    kept = without_unbacked_handoff("先坐下歇一会儿，我帮您转给真人顾问。")
+    assert "转给" not in kept
+    assert "坐下" in kept
+
+
+def test_self_use_escalate_phrase_does_not_promise_a_human(monkeypatch):
+    out = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="我帮您转给真人顾问", risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, out)
+    reply = pipe._reply(["想问问这个情况"], KF, USER, "esc-phrase")
+    assert reply == gate_templates.NO_ASSIGNED_ADVISOR
+    assert "转给真人顾问" not in reply
+    assert "还没有指定顾问" in reply
+    assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+
+
+def test_bound_escalate_and_drug_conflict_keep_the_handoff(monkeypatch):
+    escalate = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="短", risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, escalate)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    assert pipe._reply(["想问问这个情况"], KF, USER, "esc-bound") == (
+        gate_templates.ESCALATE_HANDOFF_REPLY)
+
+    phrase = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="我帮您转给真人顾问", risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, phrase)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    bound_phrase = pipe._reply(["想问问这个情况"], KF, USER, "esc-bound-phrase")
+    assert "转给真人顾问" in bound_phrase
+    assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+
+    transfer = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="鱼油可以搭配着吃。",
+        risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, transfer)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        profile.meds = ["二甲双胍"]
+        profile.meds_confirmed = True
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    assert pipe._reply(["能不能吃鱼油"], KF, USER, "drug-bound") == (
         gate_templates.DRUG_CONFLICT_TRANSFER_REPLY)
+
+
+def test_self_use_identity_does_not_promise_a_nutritionist(monkeypatch):
+    out = UnderstandingOutput(
+        intent="chat", extracted_data=ExtractedData(), draft_reply="不该用到")
+    pipe = _pipe(monkeypatch, out)
+    assert pipe._pre_dispatch(KF, USER, "能帮我转人工吗") is True
+    sent = pipe.kf.sent[-1]
+    assert sent == sm.AI_IDENTITY_REPLY_SELF
+    assert "营养师会在工作时间回复您" not in sent
+    assert "还没有指定顾问" in sent
+
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    assert pipe._pre_dispatch(KF, USER, "能帮我转人工吗") is True
+    assert pipe.kf.sent[-1] == sm.AI_IDENTITY_REPLY
+    assert "营养师会在工作时间回复您" in pipe.kf.sent[-1]
 
 
 def test_hold_ack_unchanged_and_failure_still_saves_draft(monkeypatch):
