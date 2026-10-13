@@ -31,3 +31,13 @@
 - 意图模糊 (clarify)：10 条
 - 寒暄闲聊 (chat)：5 条
 - 归因措辞对 (wording_pair)：10 条（5 对 PASS/FAIL）
+
+## 终审合成场景黄金集（composer_golden_v1.csv）
+
+`golden_set/composer_golden_v1.csv`，19 条：多轮指代（它/这个/第二条/她/换成…）、个性化举证
+（标签/用药/近期饮食进 payload 并被引用）、画像守卫、后处理（补剂免责/通用知识尾/鼓励去重）、
+红线回落、不该进合成的路径（问候、阈值问题）。
+
+- 离线（默认，CI/pytest 跑）：`python -m harness.composer_runner`，假模型读 `fake_model_reply`，零额度。
+- 真模型（可选，手动一次）：`HARNESS_ALLOW_REAL=1 python -m harness.composer_runner --real`。
+  「须出现」只记录不判失败；同一天已有报告拒跑（`--force` 覆盖）。
