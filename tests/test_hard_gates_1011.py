@@ -630,7 +630,9 @@ def test_advisor_symptom_hold_and_model_failure(monkeypatch):
 
 def test_no_forced_goal_question():
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.11" in prompt.splitlines()[0]
+    assert "v1.1.12" in prompt.splitlines()[0]
+    assert '"needs_human": false' in prompt
+    assert '"needs_human_reason": ""' in prompt
     assert "你最近是想减脂还是稳血糖啊？" not in prompt
     assert "可执行的小建议" not in prompt
     assert "有一点接话欲" not in prompt

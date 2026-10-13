@@ -975,6 +975,42 @@ class KfPipeline:
         logger.info("原文硬闸 -> %s reasons=%s", external_userid[:8], reasons)
         return reply
 
+    def _raise_model_handoff(
+        self, alerts, gate_result, output, profile, user_line: str,
+        open_kfid: str, external_userid: str, text: str,
+    ) -> None:
+        """模型 needs_human 且已挂顾问：落一条 MODEL_HANDOFF。
+
+        没挂顾问不落告警，转交句留给后面的声称核对删掉。
+        危急、用药冲突、升级、症状暂缓仍由代码决定；这一轮已经有转交告警就不再开第二条。
+        """
+        if output is None or not getattr(output, "needs_human", False):
+            return
+        from shared.constants.service_mode import is_advisor_bound
+        from shared.utils.claims import MODEL_HANDOFF, handoff_backed
+        from shared.utils.utterance_safety import symptom_topic
+
+        if not is_advisor_bound(getattr(profile, "service_mode", None)):
+            return
+        action = getattr(getattr(gate_result, "action", None), "value", "")
+        # 危急告警和用药冲突转人工由代码定调。补档降级仍可以另请顾问接手。
+        if action in ("alert", "transfer_human"):
+            return
+        if symptom_topic(user_line or ""):
+            return
+        if handoff_backed(getattr(gate_result, "alerts", None)):
+            return
+        reason = (getattr(output, "needs_human_reason", "") or "").strip()[:200]
+        if not reason:
+            reason = "model_handoff"
+        alerts.raise_alerts(
+            open_kfid, external_userid, [MODEL_HANDOFF], [reason], text or "")
+        flags = gate_result.alerts
+        if flags is None:
+            gate_result.alerts = [MODEL_HANDOFF]
+        elif MODEL_HANDOFF not in flags:
+            flags.append(MODEL_HANDOFF)
+
     def _rewrite_false_claim_once(self, reply: str, user_text: str) -> str | None:
         """COMPOSER 开着时请终审改一次。关着或失败就交给剥离。"""
         from ai_platform.generate.composer import (
@@ -989,7 +1025,8 @@ class KfPipeline:
                            "也删掉转人工、转营养师、会有人回复这类句子。"
                            "其余的话留下。不要问哪一餐或哪个数。不要新写转交。"},
         )
-        return compose(payload)
+        from ai_platform.generate.composer import reply_text
+        return reply_text(compose(payload))
 
     def _report_compare_reply(
         self, session, profile, open_kfid: str, external_userid: str, text: str,
@@ -2201,6 +2238,9 @@ class KfPipeline:
                     knowledge_search=_kb_search, health=health,
                     history=history,
                     alert_raiser=_raise_controlled_handoff)
+                self._raise_model_handoff(
+                    alerts, gate_result, result.output, profile, user_line,
+                    open_kfid, external_userid, text)
 
             # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）
             if (result.output is not None
@@ -2660,7 +2700,8 @@ class KfPipeline:
                 build_composer_payload, compose, composer_enabled,
             )
             if composer_enabled():
-                composed = compose(build_composer_payload(
+                from ai_platform.generate.composer import reply_text
+                composed = reply_text(compose(build_composer_payload(
                     text or "请整体分析这份体检报告",
                     [],
                     {},
@@ -2676,7 +2717,7 @@ class KfPipeline:
                             "结尾保留「正式结论须顾问复核」。总长 ≤600 字。"
                         ),
                     },
-                ))
+                )))
                 if composed and len(composed.strip()) >= 40:
                     reply = composed.strip()
         except Exception as e:

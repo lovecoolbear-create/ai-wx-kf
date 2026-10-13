@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 
 import httpx
 
@@ -76,7 +77,12 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 - 像朋友聊天：实事求是，不指责；不硬夸"很棒/点赞"。
 - 只依据材料里出现的信息，禁止编造没提到的菜名、数据、病史。
 - lifestyle 类建议 280 字以内；分段换行，条目用"· "开头一行一条；不用 markdown 标题符号和表格。
-- 只输出回复正文，不要解释、不要 JSON、不要复述材料。"""
+
+【输出格式】
+只输出一个 JSON 对象，不要 markdown，不要对象以外的文字。字段只有这三个：
+- reply：发给客户的正文
+- needs_human：布尔。这一轮是否需要顾问接手
+- needs_human_reason：字符串。needs_human 为 true 时写原因，否则为空字符串"""
 
 
 def composer_enabled() -> bool:
@@ -235,6 +241,71 @@ def _post_chat(payload: dict, timeout_s: float = 20.0) -> str:
         client.close()
 
 
+@dataclass
+class ComposerTurn:
+    """终审的结构化结果。needs_human 为 None 表示这次没给这个字段（例如只回了正文）。"""
+
+    reply: str
+    needs_human: bool | None = None
+    reason: str = ""
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _as_reason(value) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text.lower() in {"null", "none"}:
+        return ""
+    return text[:200]
+
+
+def parse_composer_turn(raw: str) -> ComposerTurn | None:
+    """JSON 取出正文和 needs_human。旧模型只回正文时保留正文，不臆造转交判断。"""
+    text = _clean_composed(raw)
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        reply = data.get("reply")
+        if not isinstance(reply, str) or not reply.strip():
+            return None
+        decided = "needs_human" in data
+        reason = data.get("needs_human_reason")
+        if reason is None:
+            reason = data.get("reason")
+        return ComposerTurn(
+            reply=reply.strip(),
+            needs_human=_as_bool(data.get("needs_human")) if decided else None,
+            reason=_as_reason(reason),
+        )
+    return ComposerTurn(reply=text)
+
+
+def reply_text(result) -> str | None:
+    """compose 的返回值可能是正文，也可能是 ComposerTurn。调用方只要能发出去的字。"""
+    if result is None:
+        return None
+    if isinstance(result, str):
+        return result.strip() or None
+    text = (getattr(result, "reply", None) or "").strip()
+    return text or None
+
+
 def _clean_composed(raw: str) -> str:
     """去模型偶尔包的代码块/引号；保留分段换行。"""
     t = (raw or "").strip()
@@ -247,11 +318,12 @@ def _clean_composed(raw: str) -> str:
 
 
 def compose(payload: dict, model: str | None = None,
-            http_post=None, max_tokens: int = 600) -> str | None:
-    """终审合成：payload → 最终回复文本；失败/空返回 → None（调用方 fallback）。
+            http_post=None, max_tokens: int = 600) -> ComposerTurn | None:
+    """终审合成：payload → 正文 + needs_human；失败/空返回 → None（调用方 fallback）。
 
     model 缺省读 COMPOSER_MODEL（默认 qwen-plus，比理解层低一档）。
     http_post 供单测注入（签名与 _post_chat 一致）。
+    测试若直接换成返回字符串的假函数，调用方用 reply_text 取正文。
     """
     model = model or os.environ.get("COMPOSER_MODEL", "qwen-plus").strip() or "qwen-plus"
     user_payload = json.dumps(truncate_payload(payload), ensure_ascii=False)
@@ -271,8 +343,8 @@ def compose(payload: dict, model: str | None = None,
         logger.exception("终审合成调用失败 model=%s", model)
         return None
     cost = time.monotonic() - t0
-    text = _clean_composed(raw)
+    turn = parse_composer_turn(raw)
     # 计量埋点：输入输出字符数 + 延迟（灰度期观察成本用）
     logger.info("终审合成完成 model=%s 输入%d字 输出%d字 耗时%.2fs",
-                model, len(user_payload), len(text), cost)
-    return text or None
+                model, len(user_payload), len(turn.reply) if turn else 0, cost)
+    return turn

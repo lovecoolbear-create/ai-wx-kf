@@ -227,6 +227,25 @@ def test_build_profile_card_compact():
 
 # ---------- prompt 硬约束章节回归 ----------
 
+def test_parse_composer_turn_reads_needs_human_without_inventing_it():
+    from ai_platform.generate.composer import parse_composer_turn
+
+    turned = parse_composer_turn(
+        '{"reply":"先这样。","needs_human":true,"needs_human_reason":"要顾问看"}')
+    assert turned is not None
+    assert turned.reply == "先这样。"
+    assert turned.needs_human is True
+    assert turned.reason == "要顾问看"
+    plain = parse_composer_turn("先这样。")
+    assert plain is not None
+    assert plain.reply == "先这样。"
+    assert plain.needs_human is None
+    off = parse_composer_turn(
+        '{"reply":"先这样。","needs_human":false,"reason":""}')
+    assert off is not None
+    assert off.needs_human is False
+
+
 def test_composer_system_has_hard_constraint_sections():
     """红队陪练前置检查：安全硬约束与多轮对话必须是显式章节。"""
     from ai_platform.generate.composer import COMPOSER_SYSTEM
@@ -248,3 +267,5 @@ def test_composer_system_has_hard_constraint_sections():
     assert "完善档案后我能说得更准" not in COMPOSER_SYSTEM
     assert "温和可执行" not in COMPOSER_SYSTEM
     assert "已为您转交营养师" not in COMPOSER_SYSTEM
+    assert "needs_human" in COMPOSER_SYSTEM
+    assert "needs_human_reason" in COMPOSER_SYSTEM

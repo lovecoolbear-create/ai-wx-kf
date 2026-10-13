@@ -150,7 +150,8 @@ class ReplyGenerator:
                 composed = self._try_compose(
                     user_text=user_text, history=history, client=client,
                     health=health, reference_draft=gate_result.reply or "",
-                    gate_result=gate_result)
+                    gate_result=gate_result,
+                    understanding_output=understanding_output)
                 if composed:
                     return _dedup_encouragement(composed, history)
             return sm.CHAT_OFFTOPIC_REPLY
@@ -203,7 +204,8 @@ class ReplyGenerator:
                 composed = self._try_compose(
                     user_text=user_text, history=history, client=client,
                     health=health, reference_draft=reference,
-                    gate_result=gate_result)
+                    gate_result=gate_result,
+                    understanding_output=understanding_output)
                 if composed:
                     return _dedup_encouragement(composed, history)
             from shared.constants import redlines as _rl
@@ -215,11 +217,12 @@ class ReplyGenerator:
 
     def _try_compose(self, *, user_text: str, history, client,
                      health: dict | None, reference_draft: str,
-                     gate_result) -> str | None:
+                     gate_result, understanding_output=None) -> str | None:
         """终审合成：成功返回合成文本；失败/空/触输出红线 → None（调用方 fallback）。
 
         灰度期仅 QA/CHAT 且无 reply_lock 的调用方会走到这里；meal_critique
         等专用路径在 generate() 上游已直接返回，不经过本方法。
+        合成结果里若带了 needs_human，写回理解输出，由发送前的代码决定是否落告警。
         """
         from ai_platform.generate import composer as composer_mod
         try:
@@ -237,22 +240,27 @@ class ReplyGenerator:
                     "reasons": list(getattr(gate_result, "reasons", None) or [])[:5],
                 },
             )
-            text = composer_mod.compose(composer_mod.truncate_payload(payload))
+            result = composer_mod.compose(composer_mod.truncate_payload(payload))
         except Exception:
             logger.exception("终审合成异常，fallback 原路径")
             return None
-        if not (text or "").strip():
+        text = composer_mod.reply_text(result)
+        if not text:
             return None
         # 合成文本是模型新文本：再过一遍输出红线，命中则 fallback（不整段 hold，
-        # 原 reference 是闸门放行过的）
+        # 原 reference 是闸门放行过的）。红线命中时也不采纳这次的转交判断。
         hit = SafetyGate._check_output_redlines(text)
         if hit is not None:
             kind, _tmpl = hit
             logger.warning("终审合成触输出红线 kind=%s，fallback 原路径", kind)
             return None
+        decided = getattr(result, "needs_human", None)
+        if understanding_output is not None and decided is not None:
+            understanding_output.needs_human = bool(decided)
+            understanding_output.needs_human_reason = (
+                getattr(result, "reason", "") or "")
         from shared.constants import redlines as _rl
-        return _rl.strip_unwarranted_supplement_disclaimer(
-            text.strip(), user_text)
+        return _rl.strip_unwarranted_supplement_disclaimer(text, user_text)
 
     @staticmethod
     def _rag_enrich(hits: list, base_reply: str) -> str:

@@ -84,6 +84,9 @@ def claims_success(reply: str) -> bool:
 # 补档提醒会写入 alert_log，但没有人接手，不能当成转交已发生。
 _NOT_A_HANDOFF_ALERT = {"PROFILE_INCOMPLETE"}
 
+# 模型在结构化字段里要求顾问接手。同一轮已经有别的转交告警时不再另开一条。
+MODEL_HANDOFF = "MODEL_HANDOFF"
+
 
 def handoff_backed(alerts, *, hold_draft: bool = False) -> bool:
     """转交句成立：有人手上的告警，或顾问暂缓且草稿已经存下。"""

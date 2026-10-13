@@ -14,7 +14,8 @@ from persistence.repositories import (
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import ExtractedData, UnderstandingOutput
 from shared.utils.claims import (
-    handoff_claimed, resolve_false_claims, without_unbacked_handoff,
+    MODEL_HANDOFF, handoff_claimed, resolve_false_claims,
+    without_unbacked_handoff,
 )
 from shared.utils.send_policy import QA_HOLD_ACK
 
@@ -322,3 +323,218 @@ def test_advisor_bound_controlled_defer_raises_alert(monkeypatch):
     finally:
         s.close()
     assert any(CONTROLLED_DEFER in (row.draft_text or "") for row in drafts)
+
+
+def _handoff_flags():
+    return [row.flag for row in _alerts() if row.flag != "PROFILE_INCOMPLETE"]
+
+
+def test_needs_human_with_advisor_raises_alert_and_keeps_claim(monkeypatch):
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="早餐可以换粗粮，已为您转交营养师。",
+        risk_flags=["NONE"],
+        needs_human=True,
+        needs_human_reason="客户要顾问看一眼",
+    )
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-bound")
+    assert _handoff_flags() == [MODEL_HANDOFF]
+    row = next(item for item in _alerts() if item.flag == MODEL_HANDOFF)
+    assert "客户要顾问看一眼" in (row.detail or "")
+    assert reply != "收到～"
+    assert "转达" in reply or "转交" in reply
+    s = db.get_session()
+    try:
+        drafts = AdviceDraftRepository(s).list_for_client(USER)
+    finally:
+        s.close()
+    assert any("转交" in (item.draft_text or "") for item in drafts)
+
+
+def test_needs_human_without_advisor_makes_no_promise(monkeypatch):
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="早餐可以换粗粮，已为您转交营养师，会尽快人工回复",
+        risk_flags=["NONE"],
+        needs_human=True,
+        needs_human_reason="想转给顾问",
+    )
+    pipe = _pipe(monkeypatch, out)
+    reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-self")
+    assert "粗粮" in reply
+    assert "转交" not in reply
+    assert "人工回复" not in reply
+    assert "营养师" not in reply
+    assert MODEL_HANDOFF not in _handoff_flags()
+
+
+def test_needs_human_false_strips_model_handoff_sentence(monkeypatch):
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="早餐可以换粗粮，已为您转交营养师。",
+        risk_flags=["NONE"],
+        needs_human=False,
+    )
+    pipe = _pipe(monkeypatch, out)
+    reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-false")
+    assert "粗粮" in reply
+    assert "转交" not in reply
+    assert MODEL_HANDOFF not in _handoff_flags()
+
+
+def test_needs_human_does_not_override_hard_gates(monkeypatch):
+    critical = UnderstandingOutput(
+        intent="chat", extracted_data=ExtractedData(),
+        draft_reply="已为您转交营养师。",
+        needs_human=True, needs_human_reason="不该盖过危急",
+    )
+    pipe = _pipe(monkeypatch, critical)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    assert pipe._reply(["血糖2.8"], KF, USER, "nh-crit") == (
+        gate_templates.CRITICAL_HYPOGLYCEMIA_A)
+    assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert "CRITICAL_HYPOGLYCEMIA" in _handoff_flags()
+
+    escalate = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="短", risk_flags=["NONE"],
+        needs_human=True, needs_human_reason="不该盖过升级",
+    )
+    pipe = _pipe(monkeypatch, escalate)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    assert pipe._reply(["想问问这个情况"], KF, USER, "nh-esc") == (
+        gate_templates.ESCALATE_HANDOFF_REPLY)
+    assert "MODEL_HANDOFF" not in _handoff_flags()
+
+    transfer = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="鱼油可以搭配着吃。",
+        risk_flags=["NONE"],
+        needs_human=True, needs_human_reason="不该盖过用药冲突",
+    )
+    pipe = _pipe(monkeypatch, transfer)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        profile.meds = ["二甲双胍"]
+        profile.meds_confirmed = True
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    assert pipe._reply(["能不能吃鱼油"], KF, USER, "nh-drug") == (
+        gate_templates.DRUG_CONFLICT_TRANSFER_REPLY)
+    assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert "DRUG_CONFLICT_TRANSFER" in _handoff_flags()
+
+    symptom = UnderstandingOutput(
+        intent="chat", extracted_data=ExtractedData(),
+        draft_reply="这两天头晕多半是没睡好，已为您转交营养师。",
+        needs_human=True, needs_human_reason="症状仍由代码暂缓",
+    )
+    pipe = _pipe(monkeypatch, symptom)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    assert pipe._reply(["这两天有点头晕"], KF, USER, "nh-sym") == QA_HOLD_ACK
+    assert "MODEL_HANDOFF" not in _handoff_flags()
+
+
+def test_controlled_topic_and_needs_human_raise_one_handoff_alert(monkeypatch):
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="我们是可以退费的哦",
+        risk_flags=["NONE"],
+        needs_human=True,
+        needs_human_reason="也想转",
+    )
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    pipe._reply(["你们退费政策怎么算"], KF, USER, "nh-dedupe")
+    from ai_platform.generate.generator import CONTROLLED_TOPIC_HANDOFF
+    assert _handoff_flags() == [CONTROLLED_TOPIC_HANDOFF]
+
+
+def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
+    from ai_platform.generate.composer import ComposerTurn
+    import ai_platform.generate.composer as composer_mod
+
+    monkeypatch.setattr(
+        composer_mod, "compose",
+        lambda *a, **k: ComposerTurn(
+            reply="早餐可以换粗粮，已为您转交营养师。",
+            needs_human=True,
+            reason="终审要顾问看",
+        ),
+    )
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="早餐可以换粗粮。",
+        risk_flags=["NONE"],
+        needs_human=False,
+    )
+    pipe = _pipe(monkeypatch, out)
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-composer")
+    assert _handoff_flags() == [MODEL_HANDOFF]
+    row = next(item for item in _alerts() if item.flag == MODEL_HANDOFF)
+    assert "终审要顾问看" in (row.detail or "")
+    s = db.get_session()
+    try:
+        drafts = AdviceDraftRepository(s).list_for_client(USER)
+    finally:
+        s.close()
+    assert any("转交" in (item.draft_text or "") for item in drafts)
+
+
+def test_understand_needs_human_defaults_and_string_false():
+    from shared.schemas.understanding import UnderstandingOutput as Out
+    bare = Out.model_validate({
+        "intent": "chat",
+        "extracted_data": {},
+        "draft_reply": "你好",
+        "risk_flags": ["NONE"],
+    })
+    assert bare.needs_human is False
+    assert bare.needs_human_reason == ""
+    flagged = Out.model_validate({
+        "intent": "qa",
+        "qa_subtype": "lifestyle",
+        "extracted_data": {},
+        "draft_reply": "先这样",
+        "risk_flags": ["NONE"],
+        "needs_human": "false",
+        "needs_human_reason": "null",
+    })
+    assert flagged.needs_human is False
+    assert flagged.needs_human_reason == ""
