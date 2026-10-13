@@ -124,6 +124,30 @@ def _input_redline_result(kind: str, client: Optional["ClientContext"] = None) -
     return None
 
 
+# 升级草稿里的空承接。好的、请稍等没有医疗内容，不能单独发给客户。
+_EMPTY_ACK = re.compile(
+    r"^(?:好的?|嗯+|啊|哦|噢|"
+    r"请?稍[等候](?:一下|片刻)?|"
+    r"收到～?)$"
+)
+
+
+def _without_empty_acks(text: str) -> str:
+    """删掉「好的」「请稍等一下」这种空承接分句。正经话留下。"""
+    parts = re.split(r"([。！？!?，,；;\n])", text or "")
+    kept: list[str] = []
+    i = 0
+    while i < len(parts):
+        body = parts[i].strip()
+        delim = parts[i + 1] if i + 1 < len(parts) else ""
+        i += 2
+        core = re.sub(r"[哦哈呀啊噢啦～~\s]+$", "", body)
+        if not core or _EMPTY_ACK.match(core):
+            continue
+        kept.append(body + delim)
+    return re.sub(r"[，,；;\s]+$", "", "".join(kept)).strip()
+
+
 class SafetyGate:
     def __init__(self, config: RecordTypeConfig):
         self.config = config
@@ -463,14 +487,30 @@ class SafetyGate:
 
     def _escalate_text_for_client(self, client: Optional[ClientContext],
                                   reply: str) -> str:
-        """没挂顾问的升级一律说「没有指定顾问」，不用模型草稿。
+        """没挂顾问：留下已经过红线的正文，删掉转交句和空承接，再补一句没有顾问。
 
-        危急和急救红线在更早的分支返回，不经过这里。已挂顾问的升级话术不动。
+        正文删光了就只发那一句。已挂顾问的空承接（好的、请稍等）换成升级模板，
+        其余草稿不动。危急和急救红线在更早的分支返回，不经过这里。
         """
         from shared.constants.service_mode import is_advisor_bound
+        text = (reply or "").strip()
         if is_advisor_bound(getattr(client, "service_mode", None)):
-            return reply
-        return templates.NO_ASSIGNED_ADVISOR
+            if not text or text == templates.ESCALATE_HANDOFF_REPLY.strip():
+                return templates.ESCALATE_HANDOFF_REPLY
+            if not _without_empty_acks(text):
+                return templates.ESCALATE_HANDOFF_REPLY
+            return text
+        if not text or text == templates.ESCALATE_HANDOFF_REPLY.strip():
+            return templates.NO_ASSIGNED_ADVISOR
+        from shared.utils.claims import NEUTRAL_ACK, without_unbacked_handoff
+        stripped = without_unbacked_handoff(text, drop_soft_contact=True)
+        remaining = _without_empty_acks(stripped)
+        if (not remaining or remaining == NEUTRAL_ACK
+                or remaining == templates.NO_ASSIGNED_ADVISOR):
+            return templates.NO_ASSIGNED_ADVISOR
+        if not remaining.endswith(("。", "！", "？", "!", "?")):
+            remaining += "。"
+        return remaining + templates.NO_ASSIGNED_ADVISOR
 
     def _escalate_alert(self, output: UnderstandingOutput,
                         normalized: list[NormalizedMetric],

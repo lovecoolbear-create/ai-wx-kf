@@ -593,7 +593,44 @@ def test_self_use_drug_redline_does_not_promise_a_person(monkeypatch):
     assert "专业人员" in bound
 
 
-def test_self_use_escalate_never_sends_the_model_draft(monkeypatch):
+def test_self_use_escalate_keeps_medical_guidance(monkeypatch):
+    from ai_platform.safety_gate.gate import ClientContext, SafetyGate
+    from shared.config.settings import RecordTypeConfig
+    guidance = (
+        ("最近老是头晕", "头晕可能和血糖波动有关，先休息测血糖，如持续请及时就医。",
+         ("血糖波动", "测血糖", "就医")),
+        ("心慌手麻", "心慌手麻先坐下休息，测一下血糖。", ("心慌", "坐下", "血糖")),
+        ("心里不舒服", "心里不舒服可以先观察，持续的话去医院看看。", ("观察", "医院")),
+    )
+    for i, (user, draft, bits) in enumerate(guidance):
+        out = UnderstandingOutput(
+            intent="escalate", extracted_data=ExtractedData(),
+            draft_reply=draft, risk_flags=["NONE"])
+        pipe = _pipe(monkeypatch, out)
+        reply = pipe._reply([user], KF, USER, f"esc-guide-{i}")
+        for bit in bits:
+            assert bit in reply, (user, reply)
+        assert gate_templates.NO_ASSIGNED_ADVISOR in reply, reply
+        assert "联系顾问" not in reply
+        assert "转交" not in reply
+        assert "营养师会" not in reply
+        assert handoff_claimed(reply) is False
+        assert reply != gate_templates.NO_ASSIGNED_ADVISOR
+    # 血糖十几在原文硬闸就会追问，升级草稿这条直接走闸门。
+    gate = SafetyGate(RecordTypeConfig())
+    vague = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="血糖十几这个范围还没法判断，把仪器上的准确数字发过来。",
+        risk_flags=["NONE"])
+    result = gate.run(
+        "血糖十几", vague, ClientContext(client_id="c"))
+    assert "准确数字" in result.reply
+    assert gate_templates.NO_ASSIGNED_ADVISOR in result.reply
+    assert "联系顾问" not in result.reply
+    assert handoff_claimed(result.reply) is False
+
+
+def test_self_use_escalate_empty_ack_is_only_the_no_advisor_sentence(monkeypatch):
     drafts = (
         "好的，我会帮您联系顾问来定制饮食方案。",
         "好的，请稍等一下。",
@@ -605,27 +642,41 @@ def test_self_use_escalate_never_sends_the_model_draft(monkeypatch):
         pipe = _pipe(monkeypatch, out)
         reply = pipe._reply(["想问问这个情况"], KF, USER, f"esc-draft-{i}")
         assert reply == gate_templates.NO_ASSIGNED_ADVISOR, draft
-        assert draft not in reply
         assert "联系顾问" not in reply
         assert "请稍等" not in reply
+        assert "好的" not in reply
         assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
-
-    for i, draft in enumerate(drafts):
-        out = UnderstandingOutput(
-            intent="escalate", extracted_data=ExtractedData(),
-            draft_reply=draft, risk_flags=["NONE"])
-        pipe = _pipe(monkeypatch, out)
-        s = db.get_session()
-        try:
-            ClientRepository(s).bind_advisor(USER, KF, "adv_1")
-        finally:
-            s.close()
-        bound = pipe._reply(["想问问这个情况"], KF, USER, f"esc-draft-bound-{i}")
-        assert draft in bound or bound == draft, draft
-        assert bound != gate_templates.NO_ASSIGNED_ADVISOR
     assert handoff_claimed("好的，我会帮您联系顾问来定制饮食方案。") is True
     assert handoff_claimed("我会帮您联系顾问") is True
     assert handoff_claimed("帮你联系营养师") is True
+
+
+def test_bound_escalate_empty_ack_uses_handoff_template(monkeypatch):
+    ack = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="好的，请稍等一下。", risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, ack)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    assert pipe._reply(["想问问这个情况"], KF, USER, "esc-bound-ack") == (
+        gate_templates.ESCALATE_HANDOFF_REPLY)
+
+    phrase = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="好的，我会帮您联系顾问来定制饮食方案。",
+        risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, phrase)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    bound = pipe._reply(["想问问这个情况"], KF, USER, "esc-bound-offer")
+    assert "联系顾问" in bound
+    assert bound != gate_templates.NO_ASSIGNED_ADVISOR
 
 
 def test_self_use_escalate_phrase_does_not_promise_a_human(monkeypatch):
