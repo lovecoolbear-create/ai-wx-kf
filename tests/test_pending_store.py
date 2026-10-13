@@ -95,3 +95,101 @@ def test_load_cls_whitelist():
     import pytest
     with pytest.raises(ValueError, match="白名单"):
         _load_cls("os:system")
+
+
+# ---- 每日清理过期行（purge_all_expired / run_daily_purge / install_daily_purge）----
+
+def _age(namespace, key, seconds_ago):
+    from persistence.models import PendingState
+    s = db.get_session()
+    try:
+        row = s.get(PendingState, (namespace, key[0], key[1]))
+        row.expires_at = pending_store._now() - timedelta(seconds=seconds_ago)
+        s.commit()
+    finally:
+        s.close()
+
+
+def _count_rows():
+    from sqlalchemy import func, select
+    from persistence.models import PendingState
+    s = db.get_session()
+    try:
+        return s.scalar(select(func.count()).select_from(PendingState))
+    finally:
+        s.close()
+
+
+def test_purge_all_expired_across_namespaces_keeps_live(fresh_db):
+    a, b = PendingStore("overwrite"), PendingStore("confirm")
+    a[KEY] = {"x": 1}
+    b[KEY] = {"x": 2}
+    a[("kf_p", "live")] = {"x": 3}
+    _age("overwrite", KEY, 10)
+    _age("confirm", KEY, 10)
+    assert _count_rows() == 3
+    assert pending_store.purge_all_expired() == 2
+    assert _count_rows() == 1 and a[("kf_p", "live")]["x"] == 3
+    assert pending_store.purge_all_expired() == 0   # 幂等：第二个 worker 删到 0 行
+
+
+def test_purge_expired_method_scoped_to_namespace(fresh_db):
+    a, b = PendingStore("overwrite"), PendingStore("confirm")
+    a[KEY] = {"x": 1}
+    b[KEY] = {"x": 2}
+    _age("overwrite", KEY, 10)
+    _age("confirm", KEY, 10)
+    assert a.purge_expired() == 1
+    assert _count_rows() == 1
+
+
+def test_run_daily_purge_loops_and_survives_errors(fresh_db, monkeypatch):
+    import asyncio
+
+    calls = []
+
+    def fake():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("db down")
+        return 0
+
+    monkeypatch.setattr(pending_store, "purge_all_expired", fake)
+
+    async def go():
+        t = asyncio.create_task(pending_store.run_daily_purge(interval=0.01, first_delay=0))
+        while len(calls) < 3:
+            await asyncio.sleep(0.005)
+        t.cancel()
+
+    asyncio.run(go())
+    assert len(calls) >= 3   # 第一次异常后循环仍继续
+
+
+def test_install_daily_purge_starts_and_stops_with_app(fresh_db, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    PendingStore("overwrite")[KEY] = {"x": 1}
+    _age("overwrite", KEY, 10)
+    import inspect
+    # 用 0 延迟的版本验证接线（生产默认启动 5 分钟后首次清理）
+    orig = pending_store.run_daily_purge
+    monkeypatch.setattr(pending_store, "run_daily_purge",
+                        lambda: orig(interval=3600, first_delay=0))
+    assert inspect.iscoroutinefunction(orig)
+    app = FastAPI()
+    pending_store.install_daily_purge(app)
+    import time
+    with TestClient(app):
+        for _ in range(100):
+            if _count_rows() == 0:
+                break
+            time.sleep(0.02)
+    assert _count_rows() == 0
+
+
+def test_gateway_main_wires_daily_purge():
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1] / "gateway/webhook/main.py").read_text()
+    assert "install_daily_purge(app)" in src
