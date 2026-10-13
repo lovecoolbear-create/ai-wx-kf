@@ -76,21 +76,45 @@ def _q(model, *where):
         s.close()
 
 
+_ADDED = {
+    "WBC", "RBC", "HGB", "HCT", "PLT", "NEUT_PCT", "LYMPH_PCT",
+    "BUN", "CREA", "UA", "EGFR", "HBA1C",
+    "URO", "PRO", "U_GLU", "BLD", "U_WBC",
+    "TSH", "FT3", "FT4",
+    "SBP", "DBP", "WEIGHT", "BMI", "WAIST",
+    "AFP", "CEA", "CA125", "PSA",
+}
+
+
 def test_template_structure_no_values():
     assert T.TEMPLATE_VERSION == "lab_v1"
-    assert len(T.INDICATORS) == 24
+    assert len(T.INDICATORS) == 53
     codes = [i.code for i in T.INDICATORS]
     assert len(codes) == len(set(codes))
     secs = {s.code for s in T.SECTIONS}
     assert all(i.section in secs for i in T.INDICATORS)
     assert not hasattr(T.INDICATORS[0], "value")
+    assert _ADDED <= set(codes)
+    for code in _ADDED:
+        ind = T.get_indicator(code)
+        assert ind.name and ind.synonyms and ind.ref_range
+        assert T.match_indicator(ind.name) == code
+        assert T.match_indicator(ind.code) == code
+        for syn in ind.synonyms:
+            assert T.match_indicator(syn) == code, syn
+    # 定性尿常规可以没有单位；其余补上的项要有单位
+    for code in _ADDED - {"URO", "PRO", "U_GLU", "BLD", "U_WBC"}:
+        assert T.get_indicator(code).unit, code
 
 
 @pytest.mark.parametrize("raw,code", [
     ("糖类抗原CA19-9(*)", "CA19_9"), ("CA199", "CA19_9"), ("总胆红素(*)", "TBIL"),
     ("谷丙转氨酶", "ALT"), ("ALT", "ALT"), ("AST/ALT", "AST_ALT"), ("葡萄糖(*)", "GLU"),
     ("空腹血糖", "GLU"), ("HDL-C", "HDL_C"), ("低密度脂蛋白胆固醇", "LDL_C"),
-    ("尿酸", "other"), ("餐后2小时血糖", "other"),
+    ("尿酸", "UA"), ("尿素氮", "BUN"), ("UREA", "BUN"), ("eGFR", "EGFR"),
+    ("白细胞", "WBC"), ("尿白细胞", "U_WBC"), ("NEUT%", "NEUT_PCT"),
+    ("尿糖", "U_GLU"), ("HbA1c", "HBA1C"), ("收缩压", "SBP"), ("腰围", "WAIST"),
+    ("甲胎蛋白", "AFP"), ("CA-125", "CA125"), ("餐后2小时血糖", "other"),
 ])
 def test_match_indicator(raw, code):
     assert T.match_indicator(raw, "blood_glucose" if "血糖" in raw else "") == code
@@ -183,3 +207,37 @@ def test_workbench_ai_card_accepts_dated_prefix():
     from workbench import routes as wr
     src = inspect.getsource(wr)
     assert 'startswith(("[体检报告]", "[体检报告:"))' in src
+
+
+def test_dated_lab_prefix_is_not_a_weight_checkin():
+    """[体检报告:日期] 与 [体检报告] 一样，不能当成日常体重打卡。"""
+    from shared.utils.report_text import (
+        _is_plain_weight_checkin, looks_like_body_comp_compare, looks_like_health_report,
+    )
+    dated = "[体检报告:2026-03-01] 今天体重70"
+    undated = "[体检报告] 今天体重70"
+    assert "[体检报告]" not in dated
+    assert looks_like_health_report(dated)
+    assert _is_plain_weight_checkin(dated) is False
+    assert _is_plain_weight_checkin(undated) is False
+    assert _is_plain_weight_checkin("今天体重70") is True
+    assert looks_like_body_comp_compare(dated) == looks_like_body_comp_compare(undated)
+
+
+def test_flag_copied_not_inferred_on_save(client):
+    """数值超出模板参考区间也不补 H/L；报告印了 H 就保留 H。"""
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        ReportRepository(s).add_report(profile.id, exam_date="2026-01-01", metrics=[
+            {"name": "白细胞", "type": "other", "value": 20, "unit": "10^9/L",
+             "ref_range": "3.5-9.5", "flag": ""},
+            {"name": "血红蛋白", "type": "other", "value": 140, "unit": "g/L",
+             "ref_range": "男130-175/女115-150", "flag": "H"},
+        ])
+        inds = ReportRepository(s).list_reports(profile.id)[0].indicators
+    finally:
+        s.close()
+    by_code = {i.code: i.abnormal_flag for i in inds}
+    assert by_code["WBC"] == ""
+    assert by_code["HGB"] == "H"

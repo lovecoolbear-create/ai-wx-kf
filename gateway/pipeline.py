@@ -365,8 +365,12 @@ class KfPipeline:
                 from ai_platform.understand.report_ocr import (
                     ReportExtraction, merge_report_payload, metrics_fingerprint,
                 )
-                from shared.utils.report_identity import identity_mismatch
+                from persistence.report_repository import ReportRepository
+                from shared.utils.report_identity import (
+                    merge_relative_people, resolve_report_subject,
+                )
                 key = (open_kfid, external_userid)
+                prefill_who = None
                 session = get_session()
                 try:
                     profile = ClientRepository(session).get_or_create(
@@ -405,9 +409,15 @@ class KfPipeline:
                             len(payload.get("metrics") or []))
                         return
 
-                    mismatch = identity_mismatch(profile, extraction)
-                    # 身份不符：绝不写入本人草稿（防止年龄性别被覆盖）
-                    if mismatch is not None:
+                    # 先归人：本人 / 已有亲属 / 新建亲属 / 问一句。不静默猜。
+                    rrepo = ReportRepository(session)
+                    rel_people = merge_relative_people(
+                        rrepo.list_relatives(profile.id),
+                        ClientRepository(session).list_relatives(external_userid),
+                    )
+                    decision = resolve_report_subject(profile, rel_people, extraction)
+                    if decision.action == "ask":
+                        mismatch = decision.mismatch
                         payload["comments"] = ""
                         payload["metrics_fp"] = metrics_fingerprint(
                             payload.get("metrics") or [])
@@ -416,6 +426,7 @@ class KfPipeline:
                             "mismatch": {
                                 "profile_age": mismatch.profile_age,
                                 "profile_gender": mismatch.profile_gender,
+                                "profile_name": mismatch.profile_name,
                                 "report_age": mismatch.report_age,
                                 "report_gender": mismatch.report_gender,
                                 "report_name": mismatch.report_name,
@@ -424,7 +435,6 @@ class KfPipeline:
                             "open_kfid": open_kfid,
                             "asked_at": time.time(),
                         }
-                        # 本人预填去重窗口作废（已改走身份分流）
                         self._recent_lab_report_ack.pop(key, None)
                         reply = sm.REPORT_IDENTITY_ASK.format(
                             report_who=mismatch.report_who(),
@@ -435,18 +445,108 @@ class KfPipeline:
                             f"[体检报告-身份不符] {extraction.summary}", "image")
                         self._send(open_kfid, external_userid, reply)
                         logger.info(
-                            "报告身份不符已挂起 -> %s reasons=%s",
-                            external_userid[:8], mismatch.reasons)
+                            "报告身份无法唯一确认已挂起 -> %s kind=%s reasons=%s",
+                            external_userid[:8], decision.ask_kind, mismatch.reasons)
                         return
-                    if existing is not None and (existing.payload or {}).get("metrics"):
-                        # 同客户连发多张报告：合并指标，避免后一张覆盖前一张后
-                        # 异步评估写回错位（代谢文案 + 影像尺寸核对表）
-                        payload = merge_report_payload(existing.payload, payload)
+
+                    client_id = profile.id
+                    subject_type = "self"
+                    relative_id = None
+                    if decision.action in ("relative", "new_relative"):
+                        subject_type = "relative"
+                        relative_id = decision.relative_id
+                        if relative_id is None:
+                            entry = ClientRepository(session).upsert_relative_archive(
+                                external_userid,
+                                age=payload.get("age"),
+                                gender=payload.get("gender"),
+                                name=payload.get("patient_name"),
+                                exam_date=payload.get("exam_date"),
+                                summary=payload.get("summary") or "",
+                                findings=payload.get("findings") or [],
+                                metrics=payload.get("metrics") or [],
+                            )
+                            if entry is None:
+                                # 名额在归人之后被占满：改走询问，不猜到本人
+                                from shared.utils.report_identity import IdentityMismatch
+                                mismatch = IdentityMismatch(
+                                    profile_age=getattr(profile, "age", None),
+                                    profile_gender=getattr(profile, "gender", None),
+                                    report_age=payload.get("age"),
+                                    report_gender=payload.get("gender"),
+                                    report_name=payload.get("patient_name"),
+                                    profile_name=getattr(profile, "nickname", None),
+                                    reasons=["亲属档已满 2 位"],
+                                )
+                                payload["comments"] = ""
+                                payload["metrics_fp"] = metrics_fingerprint(
+                                    payload.get("metrics") or [])
+                                self._pending_report_identity[key] = {
+                                    "payload": payload,
+                                    "mismatch": {
+                                        "profile_age": mismatch.profile_age,
+                                        "profile_gender": mismatch.profile_gender,
+                                        "profile_name": mismatch.profile_name,
+                                        "report_age": mismatch.report_age,
+                                        "report_gender": mismatch.report_gender,
+                                        "report_name": mismatch.report_name,
+                                        "reasons": mismatch.reasons,
+                                    },
+                                    "open_kfid": open_kfid,
+                                    "asked_at": time.time(),
+                                }
+                                reply = sm.REPORT_IDENTITY_ASK.format(
+                                    report_who=mismatch.report_who(),
+                                    profile_who=mismatch.profile_who(),
+                                )
+                                self._send(open_kfid, external_userid, reply)
+                                return
+                            relative_id = rrepo.sync_relative(client_id, entry).id
+                        who_bits = [x for x in [
+                            str(payload.get("patient_name") or "").strip(),
+                            (f'{payload.get("age")}岁'
+                             if payload.get("age") is not None else ""),
+                            str(payload.get("gender") or "").strip(),
+                        ] if x]
+                        prefill_who = "、".join(who_bits) or "报告就诊人"
+
+                    prior = dict(existing.payload or {}) if existing is not None else {}
+                    old_date = str(prior.get("exam_date") or "").strip()
+                    new_date = str(payload.get("exam_date") or "").strip()
+                    same_subject = (
+                        (prior.get("subject_type") or "self") == subject_type
+                        and (prior.get("subject_relative_id") or None) == relative_id
+                    )
+                    separate_exam = bool(
+                        prior.get("metrics") and same_subject
+                        and old_date and new_date and old_date != new_date
+                    )
+                    if prior.get("metrics") and same_subject and not separate_exam:
+                        # 同一人、同一天（或还没有日期）：续页合并，不新开一行
+                        payload = merge_report_payload(prior, payload)
                     else:
                         payload["comments"] = ""
                         payload["metrics_fp"] = metrics_fingerprint(
                             payload.get("metrics") or [])
-                    # 清除可能残留的身份挂起
+                    payload["subject_type"] = subject_type
+                    payload["subject_relative_id"] = relative_id
+                    if subject_type == "relative":
+                        payload["archive_target"] = "relative"
+                        payload["archive_owner"] = external_userid
+                    filed = rrepo.append_for_subject(
+                        client_id,
+                        subject_type=subject_type,
+                        relative_id=relative_id,
+                        doc_kind=payload.get("doc_kind") or "lab_report",
+                        exam_date=payload.get("exam_date"),
+                        summary=payload.get("summary") or "",
+                        conclusions=payload.get("findings") or [],
+                        metrics=payload.get("metrics") or [],
+                        ai_comment=(payload.get("comments") or None),
+                        history_report_id=prior.get("history_report_id"),
+                        same_exam=bool(prior.get("metrics") and same_subject and not separate_exam),
+                    )
+                    payload["history_report_id"] = filed.id
                     self._pending_report_identity.pop(key, None)
                     repo.save_draft(external_userid, open_kfid, payload)
                     expected_fp = payload.get("metrics_fp") or ""
@@ -466,10 +566,15 @@ class KfPipeline:
                 )
                 if not skip_prompt:
                     self._recent_lab_report_ack[key] = now
-                    reply = sm.REPORT_PREFILL_PROMPT.format(
-                        summary=payload.get("summary") or extraction.summary
-                        or "已识别主要指标",
-                        url=profile_url(external_userid))
+                    if prefill_who:
+                        reply = sm.REPORT_RELATIVE_PREFILL.format(
+                            report_who=prefill_who,
+                            url=profile_url(external_userid))
+                    else:
+                        reply = sm.REPORT_PREFILL_PROMPT.format(
+                            summary=payload.get("summary") or extraction.summary
+                            or "已识别主要指标",
+                            url=profile_url(external_userid))
                     self._send(open_kfid, external_userid, reply)
                     logger.info(
                         "体检报告预填草稿已生成 -> %s metrics=%d fp=%s",
@@ -2486,6 +2591,7 @@ class KfPipeline:
             report_age=mm.get("report_age"),
             report_gender=mm.get("report_gender"),
             report_name=mm.get("report_name"),
+            profile_name=mm.get("profile_name"),
             reasons=mm.get("reasons") or [],
         )
         summary = payload.get("summary") or "已识别报告内容"
@@ -2524,8 +2630,35 @@ class KfPipeline:
                         gender=payload.get("gender"),
                         name=payload.get("patient_name")):
                     return sm.REPORT_RELATIVE_FULL
+                from persistence.report_repository import ReportRepository
+                entry = crepo.upsert_relative_archive(
+                    external_userid,
+                    age=payload.get("age"), gender=payload.get("gender"),
+                    name=payload.get("patient_name"),
+                    exam_date=payload.get("exam_date"),
+                    summary=payload.get("summary") or "",
+                    findings=payload.get("findings") or [],
+                    metrics=payload.get("metrics") or [],
+                    comments=payload.get("comments") or "",
+                )
+                if entry is None:
+                    return sm.REPORT_RELATIVE_FULL
+                rrepo = ReportRepository(session)
+                rel = rrepo.sync_relative(profile.id, entry)
+                filed = rrepo.add_report(
+                    profile.id, subject_type="relative", relative_id=rel.id,
+                    doc_kind=payload.get("doc_kind") or "lab_report",
+                    exam_date=payload.get("exam_date"),
+                    summary=payload.get("summary") or "",
+                    conclusions=payload.get("findings") or [],
+                    metrics=payload.get("metrics") or [],
+                    ai_comment=(payload.get("comments") or None),
+                )
                 payload["archive_target"] = "relative"
                 payload["archive_owner"] = external_userid
+                payload["subject_type"] = "relative"
+                payload["subject_relative_id"] = rel.id
+                payload["history_report_id"] = filed.id
                 payload["comments"] = payload.get("comments") or ""
                 payload["metrics_fp"] = payload.get("metrics_fp") or metrics_fingerprint(
                     payload.get("metrics") or [])
@@ -2555,8 +2688,20 @@ class KfPipeline:
                     external_userid, open_kfid,
                     age=payload.get("age"), gender=payload.get("gender"),
                     nickname=nick)
+                from persistence.report_repository import ReportRepository
+                filed = ReportRepository(session).add_report(
+                    dep.id, subject_type="self",
+                    doc_kind=payload.get("doc_kind") or "lab_report",
+                    exam_date=payload.get("exam_date"),
+                    summary=payload.get("summary") or "",
+                    conclusions=payload.get("findings") or [],
+                    metrics=payload.get("metrics") or [],
+                    ai_comment=(payload.get("comments") or None),
+                )
                 payload["archive_target"] = "new_client"
                 payload["archive_owner"] = external_userid
+                payload["subject_type"] = "self"
+                payload["history_report_id"] = filed.id
                 payload["comments"] = payload.get("comments") or ""
                 payload["metrics_fp"] = payload.get("metrics_fp") or metrics_fingerprint(
                     payload.get("metrics") or [])

@@ -474,9 +474,10 @@ class RelativeProfile(Base):
 
 
 class HealthReport(Base):
-    """一份体检报告（每次 H5 确认保存都新增一行，本人与亲属都不覆盖）。
+    """一份体检报告（上传归人后追加一行；同一体检日期的续页改这一行，不覆盖其他日期）。
 
     subject_type: self | relative（relative 时 relative_id 指向 relative_profile）。
+    本人报告 client_id 即就诊人；亲属报告 client_id 是建档客户，relative_id 是就诊人。
     AI 边界：summary/conclusions 只是报告原文整理；ai_comment 为参考建议，
     ai_comment_status pending→confirmed/rejected 由顾问复核；advisor_status 标记
     顾问是否已浏览确认本份报告入档。系统不写任何诊断结论。

@@ -399,21 +399,31 @@ def _append_history_report(session, client_id, payload, metrics, comment, *,
     try:
         repo = ReportRepository(session)
         rel_id = None
+        subject = "self"
         if relative_entry is not None:
             rel_id = repo.sync_relative(client_id, relative_entry).id
-        repo.add_report(
-            client_id,
-            subject_type="relative" if relative_entry is not None else "self",
+            subject = "relative"
+        elif payload.get("subject_type") == "relative" and payload.get("subject_relative_id"):
+            rel_id = int(payload.get("subject_relative_id"))
+            subject = "relative"
+        hid = payload.get("history_report_id")
+        common = dict(
+            subject_type=subject,
             relative_id=rel_id,
-            doc_kind=payload.get("doc_kind") or "lab_report",
             exam_date=payload.get("exam_date"),
             summary=payload.get("summary") or "",
             conclusions=payload.get("findings") or [],
             metrics=metrics,
             source_record_id=source_record_id,
-            source_draft_id=draft_id,
             ai_comment=comment,
         )
+        if hid:
+            updated = repo.rewrite_report(int(hid), **common)
+            if updated is not None:
+                return
+        repo.add_report(
+            client_id, source_draft_id=draft_id,
+            doc_kind=payload.get("doc_kind") or "lab_report", **common)
     except Exception:  # noqa: BLE001
         session.rollback()
         import logging
