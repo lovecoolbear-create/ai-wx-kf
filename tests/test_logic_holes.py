@@ -170,7 +170,7 @@ def test_escalate_and_symptom_still_alert():
         full,
     )
     assert r.action == GateAction.ALERT
-    assert r.alerts
+    assert "ESCALATE_HANDOFF" not in (r.alerts or [])
     assert (r.reply or "").strip()
 
     r2 = _gate().run(

@@ -85,7 +85,14 @@ def _any_match(patterns: list[str], text: str) -> Optional[str]:
 from shared.utils.utterance_safety import CRITICAL_SYMPTOM as _CRITICAL_SYMPTOM
 
 
-def _input_redline_result(kind: str) -> Optional[GateResult]:
+def _drug_reply_for(client: Optional["ClientContext"]) -> str:
+    from shared.constants.service_mode import is_advisor_bound
+    if is_advisor_bound(getattr(client, "service_mode", None)):
+        return templates.REDLINE_DRUG_REPLY
+    return templates.REDLINE_DRUG_REPLY_SELF
+
+
+def _input_redline_result(kind: str, client: Optional["ClientContext"] = None) -> Optional[GateResult]:
     if kind == "emergency":
         return GateResult(
             action=GateAction.ALERT,
@@ -96,7 +103,7 @@ def _input_redline_result(kind: str) -> Optional[GateResult]:
     if kind == "drug":
         return GateResult(
             action=GateAction.REPLACE_REPLY,
-            reply=templates.REDLINE_DRUG_REPLY,
+            reply=_drug_reply_for(client),
             alerts=["REDLINE_DRUG_ADVICE"],
             reasons=["input_drug_ask"],
         )
@@ -115,6 +122,31 @@ def _input_redline_result(kind: str) -> Optional[GateResult]:
             reasons=["input_product_recommend_ask"],
         )
     return None
+
+
+# 升级草稿里的空承接。好的、请您稍等没有医疗内容，不能单独发给客户。
+_EMPTY_ACK_PARTICLE = re.compile(r"[哦哈呀啊噢啦呢吧嘛～~\s]+$")
+_EMPTY_ACK = re.compile(
+    r"^(?:好的?|嗯+|啊|哦|噢|"
+    r"请(?:您|你)?稍[等候](?:一下|片刻)?|"
+    r"收到～?)$"
+)
+
+
+def _without_empty_acks(text: str) -> str:
+    """删掉「好的呢」「请您稍等哦～」这种空承接分句。正经话留下。"""
+    parts = re.split(r"([。！？!?，,；;\n])", text or "")
+    kept: list[str] = []
+    i = 0
+    while i < len(parts):
+        body = parts[i].strip()
+        delim = parts[i + 1] if i + 1 < len(parts) else ""
+        i += 2
+        core = _EMPTY_ACK_PARTICLE.sub("", body)
+        if not core or _EMPTY_ACK.match(core):
+            continue
+        kept.append(body + delim)
+    return re.sub(r"[，,；;\s]+$", "", "".join(kept)).strip()
 
 
 class SafetyGate:
@@ -164,9 +196,9 @@ class SafetyGate:
                 return GateResult(
                     action=GateAction.ALERT,
                     reply=uttered.reply,
-                    alerts=[uttered.flag],
+                    alerts=list(uttered.flags),
                     normalized_metrics=list(uttered.metrics) if uttered.write else [],
-                    reasons=["utterance_critical", uttered.kind, uttered.flag]
+                    reasons=["utterance_critical", uttered.kind, *uttered.flags]
                     + ([] if subject_is_self(raw_text) else ["family_subject"]),
                 )
 
@@ -181,13 +213,14 @@ class SafetyGate:
                 return GateResult(
                     action=GateAction.ALERT,
                     reply=uttered.reply,
-                    alerts=[uttered.flag],
+                    alerts=list(uttered.flags),
                     normalized_metrics=list(uttered.metrics) if uttered.write else [],
-                    reasons=["utterance_critical", uttered.kind],
+                    reasons=["utterance_critical", uttered.kind, *uttered.flags],
                 )
 
         # 输入红线在一切早退之前：Schema 损坏、档案降级都不能吞掉用药/诊断/急救
-        redline = _input_redline_result(redlines.input_redline_kind(raw_text))
+        redline = _input_redline_result(
+            redlines.input_redline_kind(raw_text), client)
         if redline is not None:
             redline.normalized_metrics = normalized
             return redline
@@ -219,7 +252,8 @@ class SafetyGate:
         symptom_hit = self._critical_symptom_alert(raw_text, output, normalized)
         if symptom_hit is not None:
             return symptom_hit
-        escalate_hit = self._escalate_alert(output, normalized, raw_text)
+        escalate_hit = self._escalate_alert(
+            output, normalized, raw_text, client)
         if escalate_hit is not None:
             return escalate_hit
 
@@ -233,6 +267,10 @@ class SafetyGate:
             if flag == "REDLINE_EMERGENCY":
                 flag = "ESCALATE_HANDOFF"
                 reply = templates.ESCALATE_HANDOFF_REPLY
+            if flag == "ESCALATE_HANDOFF":
+                reply = self._escalate_text_for_client(client, reply)
+            elif flag == "REDLINE_DRUG_ADVICE":
+                reply = _drug_reply_for(client)
             return GateResult(
                 action=GateAction.REPLACE_REPLY,
                 reply=reply,
@@ -266,6 +304,8 @@ class SafetyGate:
             again = self._check_output_redlines(wrapped)
             if again is not None:
                 flag, reply = again
+                if flag == "REDLINE_DRUG_ADVICE":
+                    reply = _drug_reply_for(client)
                 return GateResult(
                     action=GateAction.REPLACE_REPLY,
                     reply=reply,
@@ -381,41 +421,61 @@ class SafetyGate:
         from shared.utils.utterance_safety import subject_is_self
         if subject_is_self(raw_text):
             return result
-        flag = (result.alerts or ["REDLINE_EMERGENCY"])[0]
-        from shared.utils.utterance_safety import _FAMILY_REPLY, FAMILY_READING_ACK
-        result.reply = _FAMILY_REPLY.get(flag, FAMILY_READING_ACK)
+        from shared.utils.utterance_safety import combined_critical_reply
+        flags = [flag for flag in (result.alerts or []) if flag] or ["REDLINE_EMERGENCY"]
+        result.reply = combined_critical_reply(
+            flags, allow_hypo_b=False, is_self=False)
         result.normalized_metrics = []
         result.reasons = list(result.reasons or []) + ["family_subject"]
         return result
 
-    def _check_critical(self, metrics: list[NormalizedMetric]) -> Optional[GateResult]:
+    def _metric_critical(self, metric: NormalizedMetric) -> tuple[Optional[str], Optional[str]]:
         t = self.thresholds
-        for m in metrics:
-            flag, reply = None, None
-            if m.type == "blood_glucose":
-                if m.value < t["blood_glucose_low"]:
-                    flag, reply = "CRITICAL_HYPOGLYCEMIA", (
-                        templates.CRITICAL_HYPOGLYCEMIA_B
-                        if self.config.allow_hypoglycemia_first_aid_script
-                        else templates.CRITICAL_HYPOGLYCEMIA_A
-                    )
-                elif m.value > t["blood_glucose_high"]:
-                    flag, reply = "CRITICAL_HYPERGLYCEMIA", templates.CRITICAL_HYPERGLYCEMIA_A
-            elif m.type == "body_temperature" and m.value > t["body_temperature_high"]:
-                flag, reply = "CRITICAL_TEMPERATURE", templates.CRITICAL_TEMPERATURE_A
-            elif m.type == "blood_pressure_sys" and m.value > t["blood_pressure_sys_high"]:
-                flag, reply = "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
-            elif m.type == "blood_pressure_dia" and m.value > t["blood_pressure_dia_high"]:
-                flag, reply = "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
-            if flag:
-                return GateResult(
-                    action=GateAction.ALERT,
-                    reply=reply,
-                    alerts=[flag],
-                    normalized_metrics=metrics,
-                    reasons=["critical_value", f"{m.type}={m.value}{m.unit}"],
+        if metric.type == "blood_glucose":
+            if metric.value < t["blood_glucose_low"]:
+                reply = (
+                    templates.CRITICAL_HYPOGLYCEMIA_B
+                    if self.config.allow_hypoglycemia_first_aid_script
+                    else templates.CRITICAL_HYPOGLYCEMIA_A
                 )
-        return None
+                return "CRITICAL_HYPOGLYCEMIA", reply
+            if metric.value > t["blood_glucose_high"]:
+                return "CRITICAL_HYPERGLYCEMIA", templates.CRITICAL_HYPERGLYCEMIA_A
+        elif metric.type == "body_temperature" and metric.value > t["body_temperature_high"]:
+            return "CRITICAL_TEMPERATURE", templates.CRITICAL_TEMPERATURE_A
+        elif metric.type == "blood_pressure_sys" and metric.value > t["blood_pressure_sys_high"]:
+            return "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
+        elif metric.type == "blood_pressure_dia" and metric.value > t["blood_pressure_dia_high"]:
+            return "CRITICAL_HYPERTENSION", templates.CRITICAL_HYPERTENSION_A
+        return None, None
+
+    def _check_critical(self, metrics: list[NormalizedMetric]) -> Optional[GateResult]:
+        alerts: list[str] = []
+        details: list[str] = []
+        for metric in metrics:
+            flag, _reply = self._metric_critical(metric)
+            if not flag:
+                continue
+            if flag not in alerts:
+                alerts.append(flag)
+            details.append(f"{metric.type}={metric.value}{metric.unit}")
+        if not alerts:
+            return None
+        from shared.utils.utterance_safety import (
+            combined_critical_reply, order_critical_flags,
+        )
+        alerts = order_critical_flags(alerts)
+        return GateResult(
+            action=GateAction.ALERT,
+            reply=combined_critical_reply(
+                alerts,
+                allow_hypo_b=bool(self.config.allow_hypoglycemia_first_aid_script),
+                is_self=True,
+            ),
+            alerts=alerts,
+            normalized_metrics=metrics,
+            reasons=["critical_value", *details],
+        )
 
     @staticmethod
     def _critical_symptom_alert(raw_text: str, output: UnderstandingOutput,
@@ -432,9 +492,39 @@ class SafetyGate:
             reasons=["critical_symptom"],
         )
 
+    def _escalate_text_for_client(self, client: Optional[ClientContext],
+                                  reply: str) -> str:
+        """没挂顾问：留下已经过红线的正文，删掉转交句和空承接，再补一句没有顾问。
+
+        正文删光了就只发那一句。已挂顾问的空承接（好的、请稍等）换成升级模板，
+        其余草稿不动。危急和急救红线在更早的分支返回，不经过这里。
+        """
+        from shared.constants.service_mode import is_advisor_bound
+        text = (reply or "").strip()
+        if is_advisor_bound(getattr(client, "service_mode", None)):
+            if not text or text == templates.ESCALATE_HANDOFF_REPLY.strip():
+                return templates.ESCALATE_HANDOFF_REPLY
+            if not _without_empty_acks(text):
+                return templates.ESCALATE_HANDOFF_REPLY
+            return text
+        if not text or text == templates.ESCALATE_HANDOFF_REPLY.strip():
+            return templates.NO_ASSIGNED_ADVISOR
+        from shared.utils.claims import NEUTRAL_ACK, without_unbacked_handoff
+        stripped = without_unbacked_handoff(text, drop_soft_contact=True)
+        remaining = _without_empty_acks(stripped)
+        note = templates.NO_ASSIGNED_ADVISOR
+        if not remaining or remaining == NEUTRAL_ACK:
+            return note
+        if note in remaining or note.rstrip("。") in remaining:
+            return remaining
+        if not remaining.endswith(("。", "！", "？", "!", "?")):
+            remaining += "。"
+        return remaining + note
+
     def _escalate_alert(self, output: UnderstandingOutput,
                         normalized: list[NormalizedMetric],
-                        raw_text: str = "") -> Optional[GateResult]:
+                        raw_text: str = "",
+                        client: Optional[ClientContext] = None) -> Optional[GateResult]:
         """intent=escalate 必须留下告警。只有代码已经确认的危急才走 120。
 
         模型把「头晕」标成 CRITICAL_HYPOGLYCEMIA 时，原文硬闸已经放过。
@@ -443,32 +533,28 @@ class SafetyGate:
         if output.intent.value != "escalate":
             return None
         from shared.utils.utterance_safety import assess_critical
-        confirmed = assess_critical(
+        hit = assess_critical(
             raw_text or "",
             self.thresholds,
             allow_hypo_b=bool(self.config.allow_hypoglycemia_first_aid_script),
-        ) is not None
+        )
+        # 原文已经确认危急：按低血糖/高血糖/血压/体温选模板，不用一条通用急救话术。
+        if hit is not None:
+            return GateResult(
+                action=GateAction.ALERT,
+                reply=hit.reply,
+                alerts=list(hit.flags),
+                normalized_metrics=normalized,
+                reasons=["intent_escalate", *hit.flags],
+            )
         flags = [f for f in (output.risk_flags or []) if f and f != "NONE"]
         guessed = [
             f for f in flags
             if str(f).startswith("CRITICAL_") or f == "REDLINE_EMERGENCY"
         ]
-        if confirmed and guessed:
-            critical = next(
-                (f for f in guessed if str(f).startswith("CRITICAL_")),
-                "REDLINE_EMERGENCY",
-            )
-            return GateResult(
-                action=GateAction.ALERT,
-                reply=templates.REDLINE_EMERGENCY_REPLY,
-                alerts=[critical],
-                normalized_metrics=normalized,
-                reasons=["intent_escalate", critical],
-            )
-        if not confirmed:
-            # 轻度不适不是急救。模型的 CRITICAL_* / REDLINE_EMERGENCY 不能进顾问告警。
-            flags = [f for f in flags if f not in guessed]
-        if guessed and not confirmed:
+        # 轻度不适不是急救。模型的 CRITICAL_* / REDLINE_EMERGENCY 不能进顾问告警。
+        flags = [f for f in flags if f not in guessed]
+        if guessed:
             draft = (output.draft_reply or "").strip()
             emergency_texts = {
                 templates.REDLINE_EMERGENCY_REPLY.strip(),
@@ -483,8 +569,9 @@ class SafetyGate:
                     return None
                 return GateResult(
                     action=GateAction.ALERT,
-                    reply=templates.ESCALATE_HANDOFF_REPLY,
-                    alerts=["ESCALATE_HANDOFF"],
+                    reply=self._escalate_text_for_client(
+                        client, templates.ESCALATE_HANDOFF_REPLY),
+                    alerts=self._escalate_alerts(client, ["ESCALATE_HANDOFF"]),
                     normalized_metrics=normalized,
                     reasons=["intent_escalate", "unconfirmed_critical_dropped"],
                 )
@@ -492,28 +579,41 @@ class SafetyGate:
         violation = SafetyGate._check_output_redlines(draft) if draft else None
         if violation is not None:
             flag, reply = violation
-            if not confirmed and flag == "REDLINE_EMERGENCY":
+            if flag == "REDLINE_EMERGENCY":
                 flag = "ESCALATE_HANDOFF"
                 reply = templates.ESCALATE_HANDOFF_REPLY
+            if flag == "ESCALATE_HANDOFF":
+                reply = self._escalate_text_for_client(client, reply)
+            elif flag == "REDLINE_DRUG_ADVICE":
+                reply = _drug_reply_for(client)
             return GateResult(
                 action=GateAction.ALERT,
                 reply=reply,
-                alerts=[flag],
+                alerts=self._escalate_alerts(client, [flag]),
                 normalized_metrics=normalized,
                 reasons=["intent_escalate", "output_redline"],
             )
-        if not confirmed:
-            flag = flags[0] if flags else "ESCALATE_HANDOFF"
-        else:
-            flag = flags[0] if flags else "REDLINE_EMERGENCY"
+        flag = flags[0] if flags else "ESCALATE_HANDOFF"
         reply = draft if len(draft) >= 8 else templates.ESCALATE_HANDOFF_REPLY
+        reply = self._escalate_text_for_client(client, reply)
         return GateResult(
             action=GateAction.ALERT,
             reply=reply,
-            alerts=[flag],
+            alerts=self._escalate_alerts(client, [flag]),
             normalized_metrics=normalized,
             reasons=["intent_escalate"],
         )
+
+    def _escalate_alerts(self, client: Optional[ClientContext],
+                         alerts: list[str]) -> list[str]:
+        """没挂顾问时不落 ESCALATE_HANDOFF。没有人接这条队列。
+
+        危急和急救旗标留着。已挂顾问的升级告警不动。
+        """
+        from shared.constants.service_mode import is_advisor_bound
+        if is_advisor_bound(getattr(client, "service_mode", None)):
+            return list(alerts)
+        return [flag for flag in alerts if flag != "ESCALATE_HANDOFF"]
 
     @staticmethod
     def _check_output_redlines(draft: str) -> Optional[tuple[str, str]]:

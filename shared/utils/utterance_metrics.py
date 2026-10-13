@@ -342,9 +342,10 @@ _RANGE_SPECS = (
 _RANGE_COUNT = re.compile(r"^(?:次|点钟|个(?!点))")
 
 
-def critical_approximate_flag(text: str) -> str | None:
-    """整段大约数都在危急线以外。跨线或没到线的返回 None，次数也不算。"""
+def critical_approximate_flags(text: str) -> list[str]:
+    """同一句里每种越过危急线的大约数都留下。跨线或没到线的跳过，次数也不算。"""
     blob = text or ""
+    found: list[str] = []
     for pattern, kind in _RANGE_SPECS:
         for match in pattern.finditer(blob):
             if _RANGE_COUNT.match(blob[match.end():match.end() + 3]):
@@ -353,23 +354,36 @@ def critical_approximate_flag(text: str) -> str | None:
             if bounds is None:
                 continue
             flag = _interval_entirely_critical(kind, bounds[0], bounds[1])
-            if flag:
-                return flag
-    return None
+            if flag and flag not in found:
+                found.append(flag)
+    return found
+
+
+def critical_approximate_flag(text: str) -> str | None:
+    """整段大约数都在危急线以外。跨线或没到线的返回 None，次数也不算。"""
+    flags = critical_approximate_flags(text)
+    return flags[0] if flags else None
 
 
 _METER_LO = re.compile(r"血糖仪.{0,6}(?:显示|示数|是|为)?\s*LO\b", re.IGNORECASE)
 _METER_HI = re.compile(r"血糖仪.{0,6}(?:显示|示数|是|为)?\s*HI\b", re.IGNORECASE)
 
 
+def meter_critical_flags(text: str) -> list[str]:
+    """血糖仪显示 LO / HI。同一句两种都出现时各留一个旗标。"""
+    blob = text or ""
+    found: list[str] = []
+    if _METER_LO.search(blob):
+        found.append("CRITICAL_HYPOGLYCEMIA")
+    if _METER_HI.search(blob):
+        found.append("CRITICAL_HYPERGLYCEMIA")
+    return found
+
+
 def meter_critical_flag(text: str) -> str | None:
     """血糖仪显示 LO / HI。没有可写入的数字，但整段都在危急线外。"""
-    blob = text or ""
-    if _METER_LO.search(blob):
-        return "CRITICAL_HYPOGLYCEMIA"
-    if _METER_HI.search(blob):
-        return "CRITICAL_HYPERGLYCEMIA"
-    return None
+    flags = meter_critical_flags(text)
+    return flags[0] if flags else None
 
 
 def has_vague_reading(text: str) -> bool:

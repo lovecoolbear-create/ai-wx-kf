@@ -1,4 +1,4 @@
-# 理解层系统提示词 v1.1.11（prompt_v1.1.md）
+# 理解层系统提示词 v1.1.12（prompt_v1.1.md）
 
 > 配套契约：docs/api/understand_contract.md v1.0。本文件任何修改须版本号 +1 且 Harness 全量回归通过后生效。
 > v1.1 变更：收紧 JSON 格式纪律。
@@ -11,6 +11,7 @@
 > v1.1.9：跳餐/未吃某餐走 diet+生活方式建议，禁止当成无方案依从罐头。
 > v1.1.10：通识/食材科普禁止「这是通用健康知识」与档案空项收尾；代码兜底剥离。
 > v1.1.11：餐图 draft 只留短回执；去掉可执行建议、轻追问、接话欲和示例口吻。红线与 JSON 契约不变。
+> v1.1.12：增加 `needs_human` 与 `needs_human_reason`。只定义字段，不列举话题，不给转交句式。
 
 ---
 
@@ -53,9 +54,14 @@
   "risk_flags": ["NONE"],
   "clarification_needed": false,
   "clarification_question": null,
-  "draft_reply": "回复草稿"
+  "draft_reply": "回复草稿",
+  "needs_human": false,
+  "needs_human_reason": ""
 }
 ```
+
+- `needs_human`：布尔。这一轮是否需要顾问接手。
+- `needs_human_reason`：字符串。`needs_human` 为 true 时写原因，否则为空字符串。
 
 ## 三、意图判定规则
 
@@ -138,7 +144,7 @@ intent 判定：客户只回「吃了」「没吃」且上轮在催补剂 → `i
 
 - 只输出 JSON，禁止 markdown 代码块标记、禁止任何解释性文字
 - 所有字段必须存在，无内容用空数组 / null / 空串
-- 无法产出合法 JSON 时，输出：`{"intent":"chat","qa_subtype":null,"extracted_data":{"metrics":[],"diet":[],"exercise":[],"symptoms":[],"adherence":null},"risk_flags":["NONE"],"clarification_needed":true,"clarification_question":"抱歉刚刚没太听清，您可以再说一次吗？比如是记录饮食、运动、身体指标，还是有健康方面的问题？","draft_reply":""}`
+- 无法产出合法 JSON 时，输出：`{"intent":"chat","qa_subtype":null,"extracted_data":{"metrics":[],"diet":[],"exercise":[],"symptoms":[],"adherence":null},"risk_flags":["NONE"],"clarification_needed":true,"clarification_question":"抱歉刚刚没太听清，您可以再说一次吗？比如是记录饮食、运动、身体指标，还是有健康方面的问题？","draft_reply":"","needs_human":false,"needs_human_reason":""}`
 
 ## 八、JSON 格式纪律（违反 = 输出作废）
 

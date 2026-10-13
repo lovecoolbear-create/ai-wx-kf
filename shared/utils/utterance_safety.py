@@ -12,9 +12,11 @@ from shared.utils.unit_converter import normalize
 from shared.utils.utterance_metrics import (
     ExplicitMetric,
     critical_approximate_flag,
+    critical_approximate_flags,
     extract_explicit_metrics,
     has_vague_reading,
     meter_critical_flag,
+    meter_critical_flags,
 )
 
 # 胸口疼 / 胸疼 / 嘴角歪了 / 出冷汗手抖快晕了。不把单独的「疼」或「头晕」收成急救。
@@ -94,6 +96,11 @@ class CriticalHit:
     write: bool = False
     subject_self: bool = True
     kind: str = "explicit"  # explicit | approx | meter | symptom
+    flags: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.flags:
+            self.flags = [self.flag]
 
 
 def _family_or_self(flag: str, self_reply: str, *, is_self: bool) -> str:
@@ -188,51 +195,94 @@ def drop_invented_critical(text: str, metrics: list, thresholds: dict) -> list:
     return kept
 
 
+_CRITICAL_SEVERITY = (
+    "REDLINE_EMERGENCY",
+    "CRITICAL_HYPOGLYCEMIA",
+    "CRITICAL_HYPERTENSION",
+    "CRITICAL_HYPERGLYCEMIA",
+    "CRITICAL_TEMPERATURE",
+)
+
+
+def order_critical_flags(flags: list[str]) -> list[str]:
+    """多种危急按轻重排列。症状、低血糖、血压在前，高血糖和体温在后。"""
+    rank = {name: i for i, name in enumerate(_CRITICAL_SEVERITY)}
+    seen: list[str] = []
+    for flag in flags or []:
+        if flag and flag not in seen:
+            seen.append(flag)
+    return sorted(seen, key=lambda flag: rank.get(flag, len(rank)))
+
+
+def combined_critical_reply(flags: list[str], *, allow_hypo_b: bool,
+                            is_self: bool) -> str:
+    """每种危急用原来的模板接在一起。不改各条里的 120 用语。"""
+    parts: list[str] = []
+    for flag in order_critical_flags(flags):
+        text = _family_or_self(
+            flag, _self_template(flag, allow_hypo_b=allow_hypo_b), is_self=is_self)
+        text = (text or "").strip()
+        if text and text not in parts:
+            parts.append(text)
+    return "\n".join(parts)
+
+
 def assess_critical(text: str, thresholds: dict, *,
                     allow_hypo_b: bool = False) -> CriticalHit | None:
-    """原文里的危急。没有就返回 None（大约数但没整段越线、日常话都不算）。"""
+    """原文里的危急。没有就返回 None（大约数但没整段越线、日常话都不算）。
+
+    同一句里多种危急各留一个旗标，客户话术按轻重把原来的模板接上。
+    """
     blob = text or ""
     is_self = subject_is_self(blob)
+    flags: list[str] = []
+    sources: dict[str, str] = {}
+    metrics = []
+    write = False
+
+    def add(flag: str | None, source: str) -> None:
+        if not flag or flag in flags:
+            return
+        flags.append(flag)
+        sources[flag] = source
+
     if CRITICAL_SYMPTOM.search(blob):
-        flag = "REDLINE_EMERGENCY"
-        reply = _family_or_self(
-            flag, _self_template(flag, allow_hypo_b=allow_hypo_b), is_self=is_self)
-        return CriticalHit(flag=flag, reply=reply, write=False,
-                           subject_self=is_self, kind="symptom")
-    meter = meter_critical_flag(blob)
-    if meter:
-        reply = _family_or_self(
-            meter, _self_template(meter, allow_hypo_b=allow_hypo_b), is_self=is_self)
-        return CriticalHit(flag=meter, reply=reply, write=False,
-                           subject_self=is_self, kind="meter")
-    approx = critical_approximate_flag(blob)
-    if approx:
-        reply = _family_or_self(
-            approx, _self_template(approx, allow_hypo_b=allow_hypo_b), is_self=is_self)
-        return CriticalHit(flag=approx, reply=reply, write=False,
-                           subject_self=is_self, kind="approx")
+        add("REDLINE_EMERGENCY", "symptom")
+    for flag in meter_critical_flags(blob):
+        add(flag, "meter")
+    for flag in critical_approximate_flags(blob):
+        add(flag, "approx")
     rows = extract_explicit_metrics(blob)
-    if not rows:
+    if rows:
+        for metric in _normalize_explicit(rows):
+            flag = _critical_flag(metric.type, metric.value, thresholds)
+            if not flag:
+                continue
+            add(flag, "explicit")
+            guessed = (
+                metric.type == "blood_glucose"
+                and metric.raw_value >= 35
+                and "mg" not in (metric.raw_unit or "").lower()
+            )
+            if is_self and not guessed:
+                metrics.append(metric)
+                write = True
+    if not flags:
         return None
-    normalized = _normalize_explicit(rows)
-    for metric in normalized:
-        flag = _critical_flag(metric.type, metric.value, thresholds)
-        if not flag:
-            continue
-        guessed = (
-            metric.type == "blood_glucose"
-            and metric.raw_value >= 35
-            and "mg" not in (metric.raw_unit or "").lower()
-        )
-        reply = _family_or_self(
-            flag, _self_template(flag, allow_hypo_b=allow_hypo_b), is_self=is_self)
-        return CriticalHit(
-            flag=flag, reply=reply,
-            metrics=[] if (not is_self or guessed) else [metric],
-            write=bool(is_self and not guessed),
-            subject_self=is_self, kind="explicit",
-        )
-    return None
+    ordered = order_critical_flags(flags)
+    kind = sources.get(ordered[0], "explicit")
+    # 症状在场时不把读数写进档案。各条模板原文不动。
+    if "REDLINE_EMERGENCY" in ordered and sources.get("REDLINE_EMERGENCY") == "symptom":
+        metrics = []
+        write = False
+    primary = ordered[0]
+    return CriticalHit(
+        flag=primary,
+        reply=combined_critical_reply(
+            ordered, allow_hypo_b=allow_hypo_b, is_self=is_self),
+        metrics=metrics, write=write,
+        subject_self=is_self, kind=kind, flags=ordered,
+    )
 
 
 def vague_exact_ask(text: str) -> str | None:

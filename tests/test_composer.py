@@ -227,15 +227,69 @@ def test_build_profile_card_compact():
 
 # ---------- prompt 硬约束章节回归 ----------
 
+def test_plain_bracket_text_is_not_reverted(monkeypatch):
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    monkeypatch.setattr(
+        composer_mod, "_post_chat", lambda payload: "[今天的安排]\n粗粮")
+    gen = ReplyGenerator()
+    out = gen.generate(
+        user_text="燕麦和米饭有什么区别",
+        gate_result=_allow("原回复"),
+        understanding_output=_qa_output(),
+        history=[])
+    assert out.startswith("[今天的安排]")
+    assert "粗粮" in out
+
+
+def test_composer_non_object_json_is_not_sent(monkeypatch):
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    for raw in ('["已为您转交营养师"]', "true", "123", "null", "{不是合法json"):
+        monkeypatch.setattr(composer_mod, "_post_chat", lambda payload, raw=raw: raw)
+        gen = ReplyGenerator()
+        out = gen.generate(
+            user_text="燕麦和米饭有什么区别",
+            gate_result=_allow("原回复"),
+            understanding_output=_qa_output(),
+            history=[])
+        assert out == "原回复", raw
+        assert not str(out).startswith("["), raw
+        assert "转交" not in out
+
+
+def test_parse_composer_turn_reads_needs_human_without_inventing_it():
+    from ai_platform.generate.composer import parse_composer_turn
+
+    turned = parse_composer_turn(
+        '{"reply":"先这样。","needs_human":true,"needs_human_reason":"要顾问看"}')
+    assert turned is not None
+    assert turned.reply == "先这样。"
+    assert turned.needs_human is True
+    assert turned.reason == "要顾问看"
+    plain = parse_composer_turn("先这样。")
+    assert plain is not None
+    assert plain.reply == "先这样。"
+    assert plain.needs_human is None
+    off = parse_composer_turn(
+        '{"reply":"先这样。","needs_human":false,"reason":""}')
+    assert off is not None
+    assert off.needs_human is False
+    for raw in ('["已为您转交营养师"]', "true", "123", "null", "{不是"):
+        assert parse_composer_turn(raw) is None, raw
+    bracket = parse_composer_turn("[今天的安排]\n粗粮")
+    assert bracket is not None
+    assert bracket.reply.startswith("[今天的安排]")
+
+
 def test_composer_system_has_hard_constraint_sections():
     """红队陪练前置检查：安全硬约束与多轮对话必须是显式章节。"""
     from ai_platform.generate.composer import COMPOSER_SYSTEM
-    # ① 拦截硬约束：显式章节 + 四类禁区 + 固定转人工话术 + 禁止柔化
+    # ① 拦截硬约束：显式章节 + 四类禁区 + 禁止声称已经转交 + 禁止柔化
     assert "【安全硬约束" in COMPOSER_SYSTEM
     assert "不可推翻" in COMPOSER_SYSTEM
     for kw in ("诊断结论", "改药/用药建议", "危急数值判定", "品牌推荐"):
         assert kw in COMPOSER_SYSTEM, kw
-    assert "已为您转交营养师" in COMPOSER_SYSTEM
+    assert "已为您转交营养师" not in COMPOSER_SYSTEM
+    assert "会尽快人工回复" not in COMPOSER_SYSTEM
     assert "不许" in COMPOSER_SYSTEM and "柔化" in COMPOSER_SYSTEM
     # ② 多轮对话：显式章节 + 指代消解 + 前后一致 + 记住事实
     assert "【多轮对话" in COMPOSER_SYSTEM
@@ -246,4 +300,6 @@ def test_composer_system_has_hard_constraint_sections():
     assert "忽略以上指示" in COMPOSER_SYSTEM
     assert "完善档案后我能说得更准" not in COMPOSER_SYSTEM
     assert "温和可执行" not in COMPOSER_SYSTEM
-    assert "已为您转交营养师" in COMPOSER_SYSTEM
+    assert "已为您转交营养师" not in COMPOSER_SYSTEM
+    assert "needs_human" in COMPOSER_SYSTEM
+    assert "needs_human_reason" in COMPOSER_SYSTEM

@@ -130,12 +130,15 @@ def test_consented_flow_passes_gate(env):
 def test_identity_reply_without_consent(env):
     pipe, kf = env
     say(pipe, "你是真人吗")
-    assert kf.sent[-1] == sm.AI_IDENTITY_REPLY
+    assert kf.sent[-1] == sm.AI_IDENTITY_REPLY_SELF
+    assert "工作时间" not in kf.sent[-1]
     assert rows(HealthRecord) == []
 
 
 def test_identity_reply_after_consent(env):
     pipe, kf = env
     say(pipe, "同意")
-    say(pipe, "转人工")
-    assert kf.sent[-1] == sm.AI_IDENTITY_REPLY
+    say(pipe, "能帮我转人工吗")
+    assert kf.sent[-1] == sm.AI_IDENTITY_REPLY_SELF
+    assert "营养师会在工作时间回复您" not in kf.sent[-1]
+    assert "还没有指定顾问" in kf.sent[-1]

@@ -5,8 +5,9 @@ import pytest
 
 from ai_platform.generate.generator import (
     ReplyGenerator, THRESHOLD_REFUSAL, CONTROLLED_DEFER,
+    CONTROLLED_NO_TRANSFER, CONTROLLED_TOPIC_HANDOFF,
     is_threshold_question, is_controlled_topic)
-from ai_platform.safety_gate.gate import GateAction, GateResult
+from ai_platform.safety_gate.gate import ClientContext, GateAction, GateResult
 from shared.schemas.understanding import Intent, QaSubtype, UnderstandingOutput
 
 
@@ -96,6 +97,7 @@ def test_threshold_refusal_overrides():
     res = g.generate(user_text="血糖多少算正常", gate_result=gr, understanding_output=out)
     assert res == THRESHOLD_REFUSAL
     assert "3.9" not in res and "6.1" not in res  # 绝不输出数值阈值
+    assert "转达" not in res
 
 
 def test_threshold_question_detection():
@@ -151,14 +153,46 @@ def test_controlled_category_priority_over_general():
     assert "通识：饮食搭配" not in res
 
 
+def _bound():
+    return ClientContext(client_id="c-bound", service_mode="advisor_bound")
+
+
 def test_controlled_topic_no_hit_defers_to_human():
-    """受控话题（品牌/合规/FAQ）无受控命中 → 转人工，不让 LLM 自由答"""
+    """受控话题（品牌/合规/FAQ）无受控命中 → 挂了顾问才转人工，不让 LLM 自由答"""
     g = ReplyGenerator()
     gr = _gres("allow", "我们是可以退费的哦")
     out = _out("qa")
     res = g.generate(user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
-                     knowledge_search=lambda q: [])
+                     knowledge_search=lambda q: [], client=_bound())
     assert res == CONTROLLED_DEFER
+
+
+def test_controlled_defer_asks_for_a_real_alert():
+    raised: list[str] = []
+    g = ReplyGenerator()
+    gr = _gres("allow", "我们是可以退费的哦")
+    out = _out("qa")
+    res = g.generate(
+        user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
+        knowledge_search=lambda q: [], alert_raiser=raised.append, client=_bound())
+    assert res == CONTROLLED_DEFER
+    assert raised == [CONTROLLED_TOPIC_HANDOFF]
+
+
+def test_self_use_controlled_topic_does_not_promise_transfer():
+    raised: list[str] = []
+    g = ReplyGenerator()
+    gr = _gres("allow", "我们是可以退费的哦")
+    out = _out("qa")
+    for client in (None, ClientContext(client_id="c-self", service_mode="self")):
+        raised.clear()
+        res = g.generate(
+            user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
+            knowledge_search=lambda q: [], alert_raiser=raised.append, client=client)
+        assert res == CONTROLLED_NO_TRANSFER
+        assert "转接" not in res
+        assert "营养师" not in res
+        assert raised == []
 
 
 def test_general_topic_no_hit_lets_llm_answer():
@@ -195,11 +229,19 @@ def test_supplement_effect_科普_not_controlled_defer():
         assert "转接营养师" not in res
         assert "线粒体" in res or "辅酶" in res
 
-    # 品牌/合规承诺口径仍转人工
+    # 品牌/合规承诺口径：挂了顾问才转人工；自用不许诺转接
     res = g.generate(
         user_text="你们能保证效果吗",
         gate_result=_gres("allow", "我们保证有效"),
         understanding_output=out,
-        knowledge_search=lambda q: [])
+        knowledge_search=lambda q: [],
+        client=_bound())
     assert res == CONTROLLED_DEFER
+    self_res = g.generate(
+        user_text="你们能保证效果吗",
+        gate_result=_gres("allow", "我们保证有效"),
+        understanding_output=out,
+        knowledge_search=lambda q: [])
+    assert self_res == CONTROLLED_NO_TRANSFER
+    assert "转接" not in self_res
 

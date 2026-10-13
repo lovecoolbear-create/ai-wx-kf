@@ -68,6 +68,22 @@ AI_IDENTITY_REPLY = (
     "如需人工协助，请直接留言说明，营养师会在工作时间回复您。"
 )
 
+# 没挂顾问：身份照实说，不承诺营养师会回复。
+AI_IDENTITY_REPLY_SELF = (
+    "我是 AI 健康助理，是人工智能程序，不是真人。\n"
+    "我的回复由大模型生成并经过安全规则校验。"
+    "我的建议不构成医疗诊断，也不能替代医生。\n"
+    "您这边还没有指定顾问，我不能转给真人。"
+)
+
+
+def identity_reply(service_mode: str | None = None) -> str:
+    """已挂顾问才说营养师会回复。自用只说明没有指定顾问。"""
+    from shared.constants.service_mode import is_advisor_bound
+    if is_advisor_bound(service_mode):
+        return AI_IDENTITY_REPLY
+    return AI_IDENTITY_REPLY_SELF
+
 # 闲聊 / 跑题：不陪聊（非按 token 计费的陪伴机器人）
 CHAT_GREETING_REPLY = (
     "你好呀，我是小助～把饮食、运动、血糖血压发给我，我帮你记进健康本；"

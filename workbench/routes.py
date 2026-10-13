@@ -64,6 +64,8 @@ _FLAG_LABEL = {
     "CRITICAL_TEMPERATURE": "高热危急",
     "REDLINE_EMERGENCY": "急救求助",
     "ESCALATE_HANDOFF": "转顾问",
+    "MODEL_HANDOFF": "模型请求顾问接手",
+    "CONTROLLED_TOPIC_HANDOFF": "口径待顾问确认",
     "REDLINE_DRUG_ADVICE": "用药红线",
     "REDLINE_DIAGNOSIS": "诊断红线",
     "DRUG_CONFLICT_TRANSFER": "用药冲突转人工",
