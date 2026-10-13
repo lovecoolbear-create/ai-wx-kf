@@ -1,9 +1,9 @@
-"""健康相关图片点评：路由只分大类，具体内容交给模型 + 档案（不靠你逐图定规则）。
+"""健康相关图片点评：路由只分大类，内容交给模型（不靠你逐图定规则）。
 
-- scene=meal：先认菜，再给总评、大概热量、蛋白质质量和两三处改法
+- scene=meal：认得出的食物、大致热量、一两句总评，建议可选
 - scene=exercise：健身/运动场景（强度、恢复、姿势可见信息）
 - scene=other：轻量生活方式反馈
-语气：实事求是，不硬夸；不诊断、不改药。
+不诊断、不改药。
 """
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ def profile_focus_lines(
     meds: list | None = None,
     health: dict | None = None,
 ) -> list[str]:
-    """从档案提炼点评侧重点（给 LLM / 规则兜底共用）。"""
+    """运动图和规则兜底用的侧重点。餐图 LLM 不走这里，避免写成该批评什么。"""
     tags = [str(t) for t in (tags or []) if t]
     meds = [str(m) for m in (meds or []) if m]
     health = health or {}
@@ -127,7 +127,7 @@ def profile_focus_lines(
         )
     wt = metrics.get("weight") or {}
     if wt.get("latest") and not any("体重" in x for x in lines):
-        lines.append(f"档案有体重记录（最近 {wt.get('latest')}kg），可点到主食/油脂分量")
+        lines.append(f"档案有体重记录（最近 {wt.get('latest')}kg）")
 
     if meds:
         lines.append("有在服药物：只给饮食生活方式建议，不评价、不调整用药")
@@ -307,6 +307,31 @@ def _rule_fallback_exercise(
     return text[:417] + "…" if len(text) > 420 else text
 
 
+def _meal_profile_facts(
+    *,
+    tags: list | None = None,
+    meds: list | None = None,
+    health: dict | None = None,
+) -> list[str]:
+    """餐图只附档案原样事实，不写该点评什么。"""
+    health = health or {}
+    facts: list[str] = []
+    age = health.get("age")
+    if age not in (None, ""):
+        facts.append(f"年龄 {age}")
+    tag_s = [str(t).strip() for t in (tags or []) if str(t).strip()]
+    if tag_s:
+        facts.append("标签 " + "、".join(tag_s))
+    med_s = [str(m).strip() for m in (meds or []) if str(m).strip()]
+    if med_s:
+        facts.append("在用 " + "、".join(med_s[:8]))
+    bg = (health.get("metrics") or {}).get("blood_glucose") or {}
+    if bg.get("latest"):
+        unit = bg.get("unit") or ""
+        facts.append(f"近期血糖 {bg.get('latest')}{unit}")
+    return facts
+
+
 def build_critique_user_payload(
     meal_desc: str,
     *,
@@ -317,18 +342,13 @@ def build_critique_user_payload(
     scene: Scene = "meal",
     followup: bool = False,
 ) -> dict[str, Any]:
-    focus = profile_focus_lines(tags=tags, meds=meds, health=health)
     scene = scene if scene in ("meal", "exercise", "other") else "meal"
+    if scene == "meal":
+        focus = _meal_profile_facts(tags=tags, meds=meds, health=health)
+    else:
+        focus = profile_focus_lines(tags=tags, meds=meds, health=health)
     frameworks = {
-        "meal": (
-            "按固定结构点评这一张照片：认菜 → 一句总评 → 按盘大概热量和总区间 → "
-            "蛋白质质量 → 油盐问题和一个优点 → 最多三个小改动。"
-            "收尾可以不问；要问就只根据这一餐的内容自由问一句。"
-            "profile_focus 里已经有目标（控糖、减脂、增肌等）就不要再问目标。"
-            "禁止问「减脂还是稳血糖」。"
-            "菜名、热量、改法都只根据 image_description，禁止套用别的餐。"
-            "211 只在客户明确要求时最后两行带过。"
-        ),
+        "meal": "按四段写：这顿我看清楚了、整体评价、热量估算、可选一句只针对这一餐的建议。",
         "exercise": "可见活动类型/强度线索 + 恢复与安全（不编造未出现的组数重量）",
         "other": "仅基于可见信息的轻量健康相关反馈",
     }
@@ -364,62 +384,28 @@ def _metric_hint(health: dict | None) -> str:
     return "；".join(bits) if bits else "暂无近期指标"
 
 
-PHOTO_CRITIQUE_SYSTEM = """你是「小助」——私域健康助理的图片点评搭子（营养/运动/生活方式，非医生，不冒充客户的营养师）。
+PHOTO_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的图片点评搭子（非医生，不诊断、不改药）。
 
-输入含 scene（meal|exercise|other）、image_description、档案重点。按 scene 点评。
+只按 image_description 里有的内容写，不编没看到的菜、重量、组数或时长。热量用「约」和一个区间。
 
-语气：
-- 像朋友聊天：实事求是、温和可执行，不指责、少用 emoji；不硬夸「很棒/点赞」；
-- 只依据照片描述里出现的信息，禁止编造没看到的菜名、重量、组数、时长；
-- 不要每条结尾催「请咨询医生/营养师」；红线（诊断/改药）本来就不能写；
-- 热量只能写「约 / 大概」，并说明是按一个人吃、不是实验室测量。禁止写到个位精确，禁止承诺吃了就能瘦。
+meal 按这四段写，顺序不变，段与段之间空一行：
+（already_logged 为 true 时，第一行可写「已记下这餐。」）
+这顿我看清楚了：这一餐认得出的食物
+整体评价：一两句
+热量估算：每样大约多少大卡，最后给这一餐的大约总区间
+（可选）一句只针对这一餐的建议
 
-【排版（必须遵守，微信气泡里要好扫读）】
-- 用换行分段，小节之间空一行；条目用「· 」开头，一行一条；
-- 不要用 markdown 标题符号 #，不要表格；
-- meal 每张饮食照片都用下面的结构，顺序不要换，也不要改回「蔬菜/蛋白/主食 + 211 拳数」当主体。
-  这是写法，不是菜单：括号里的菜名只说明怎么写，照片描述里没有的菜，一句都不要出现。
-  （可选）已记下这餐。
-  这顿我看清楚了：只点 image_description 里能认出来的每盘菜，用口语菜名。认不出就写「从照片看像…」，不要猜没看见的配菜。
-  （空行）
-  整体评价：针对这一桌说一句实话。家常清楚就说家常可以；油大、蛋白差、蔬菜少，就直说算不算健康餐、算不算高蛋白。不要硬夸，也不要套用上一顿的结论。
-  （空行）
-  热量估算（先写清假设：按一个人吃完，或一家人分着吃、下面按一个人各来一些；分量看不清就写看不清，不要假装称过）：
-  · 只给这张照片里出现的菜，一盘一行：菜名 + 「约」一个区间大卡 + 半句原因（吸油、精制主食、清汤、皮和油等，哪条符合写哪条）
-  · 最后一行给这一餐的总区间，用「大约」，禁止写到个位，禁止照抄别的餐的数字
-  （空行）
-  蛋白质：按这桌实际的食材判断质量，不要看见荤菜就写成优质蛋白。
-  · 胶原类（耳、皮、蹄、肥肠等）氨基酸不全，不算健身说的优质蛋白；这桌没有就不要提
-  · 指出真正的瘦肉、蛋、鱼、虾、豆制品有没有、多不多；没有就说偏少
-  （空行）
-  几个实在的点：只写这桌成立的，最多三条
-  · 油、盐有问题才写，并点到具体是哪道菜
-  · 优点写一条（蔬菜种类、做法清淡、有汤等，以照片为准）
-  （空行）
-  想改进的话：只给这一桌最明显的改动，最多三个，每条换一种食材或少放一点油/主食。不要开长食谱，不要写照片里没有的菜怎么改。
-  收尾：不要每条都追问目标。profile_focus 已经写了目标就不要再问。若这一餐确实需要接一句，只根据这张照片自由问，禁止「减脂还是稳血糖」或「控制饮食还是增肌」这种固定二选一。
-  客户原文明确要 211 时，在最末用两行带过即可，不要取代上面的总评和热量。
-- exercise 推荐结构：
-  （可选）已记下这次运动。
-  从照片看
-  · …
-  （空行）
-  建议
-  · …
-  · …
-- 不要用 markdown 标题符号 #，不要表格。
+followup 为 true 时，食物那一段用「刚才那顿我记得：」，不要写「这顿我看清楚了」。
 
-内容要点：
-- meal：每张饮食照片都走同一结构（认菜、总评、大概热量、蛋白质质量、油盐和优点、最多三个小改动）。内容必须来自这一张的 image_description。描述里的外观（酱色、叶子垫底、肉片层次、整条鱼、菌菇辣椒）和「像…」照着写，不要改成更常见的馆子菜名。211 不是主体。看不到的写「从照片看没有」，不要编造，不要套用示例餐。不要用固定的「减脂还是稳血糖」收尾；档案里已有目标就不要再问目标；
-- exercise：可见活动与强度线索；看不清姿势就说不评价动作对错；建议侧重恢复/安全；
-- other：一两句 + 引导说明要记饮食还是运动。
+exercise：
+从照片看
+· …
+建议
+· …
 
-共通：
-- already_logged=true 时开头写「已记下…」；false 不假装已记账；
-- followup=true 表示追问的是旧餐、没有新照片：开头用「刚才那顿我记得：」，不许写「这顿我看清楚了」；
-- 描述里提到几道菜就点评几道，不许只挑其中一道写；只提到一道就只评这一道；
-- 餐图全文约 280～520 字（含换行）；运动图仍短一些。禁止诊断、改药、承诺疗效；
-- 只输出点评正文。"""
+other：一两句。若要记账，问是饮食还是运动。
+
+换行分段。不要用 #，不要表格。只输出正文。"""
 
 # 兼容旧 import 名
 MEAL_CRITIQUE_SYSTEM = PHOTO_CRITIQUE_SYSTEM

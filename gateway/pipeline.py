@@ -2431,7 +2431,11 @@ class KfPipeline:
         followup=True 表示追问旧餐（无新图），开头用"刚才那顿我记得"。"""
         tags = list(getattr(profile, "tags", None) or [])
         meds = list(getattr(profile, "meds", None) or [])
-        health = health or {}
+        health = dict(health or {})
+        if health.get("age") is None:
+            age = getattr(profile, "age", None)
+            if age is not None:
+                health["age"] = age
         try:
             text = self.understander.critique_photo(
                 image_desc, tags=tags, meds=meds, health=health,

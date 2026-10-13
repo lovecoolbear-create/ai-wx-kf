@@ -38,7 +38,7 @@ def test_meal_vl_prompt_prefers_appearance_over_stock_names():
     assert "不要按固定" in meal or "不要按固定菜系" in meal
     assert "60" in short
     assert "饭菜：" in short
-    for heading in ("这顿我看清楚了", "整体评价", "热量估算", "蛋白质", "几个实在的点"):
+    for heading in ("这顿我看清楚了", "整体评价", "热量估算"):
         assert heading in PHOTO_CRITIQUE_SYSTEM
 
 
