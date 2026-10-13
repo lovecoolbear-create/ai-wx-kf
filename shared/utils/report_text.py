@@ -18,12 +18,39 @@ _BODY_COMP_STRONG = (
 )
 _WEAK = ("BMI", "bmi", "基础代谢", "体水分", "体脂", "腰臀比")
 _COMPARE_ASK = re.compile(r"(梳理|对比|比较|对照|帮我看)")
-# 化验/体检报告的整体解读请求（不应走体成分数字对比）
+# 姓名槽：1–8 个汉字，可跟「的」。排除体成分/指示词，避免「分析下体成分报告」误判。
+_LAB_NAME_BLOCK = (
+    "体成分", "体重", "体脂", "体测", "内脏", "骨骼",
+    "对比", "比较", "梳理", "对照",
+    "体检", "检验", "化验", "报告", "这份", "这个", "本份",
+    # 「分析下/一下」里的语气词，不能当成姓名
+    "一下", "下",
+)
+_LAB_NAME = (
+    "(?!" + "|".join(_LAB_NAME_BLOCK) + r")[\u4e00-\u9fff]{1,8}?"
+)
+# 化验/体检报告的整体解读请求（不应走体成分数字对比）。
+# 分析/解读 与 报告 之间允许插入姓名（及可选「的」、这份/这个）。
 _LAB_OVERALL_ASK = re.compile(
-    r"(整体|全面|综合)?分析\s*(下|一下)?\s*(这份|这个|本份)?\s*"
+    r"(整体|全面|综合)?分析\s*(下|一下)?\s*"
+    r"(?:(?:这份|这个|本份)\s*)?"
+    r"(?:" + _LAB_NAME + r"的?\s*)?"
+    r"(?:(?:这份|这个|本份)\s*)?"
     r"(体检|检验|化验)?报告"
     r"|(体检|检验|化验)报告.{0,8}(整体|全面|综合)?(分析|解读)"
-    r"|解读\s*(下|一下)?\s*(这份|这个)?\s*(体检|检验|化验)?报告"
+    r"|解读\s*(下|一下)?\s*"
+    r"(?:(?:这份|这个)\s*)?"
+    r"(?:" + _LAB_NAME + r"的?\s*)?"
+    r"(?:(?:这份|这个)\s*)?"
+    r"(体检|检验|化验)?报告"
+)
+_LAB_OVERALL_SUBJECT = re.compile(
+    r"(?:整体|全面|综合)?分析\s*(?:下|一下)?\s*"
+    r"(?:(?:这份|这个|本份)\s*)?"
+    r"(" + _LAB_NAME + r")"
+    r"的?\s*"
+    r"(?:(?:这份|这个|本份)\s*)?"
+    r"(?:体检|检验|化验)?报告"
 )
 
 _BLOCK = re.compile(r"(?=\[(?:图片|报告|体检报告)\])")
@@ -64,9 +91,30 @@ def looks_like_health_report(text: str) -> bool:
 def is_lab_report_overall_ask(text: str) -> bool:
     """用户要整体解读化验/体检报告（不是体成分读数对比）。"""
     t = (text or "").strip()
-    if not t:
+    if not t or not _LAB_OVERALL_ASK.search(t):
         return False
-    return bool(_LAB_OVERALL_ASK.search(t))
+    # 「分析…报告」若实际是体成分读数/对比，且没点明体检/检验/化验报告，不拦截。
+    if not re.search(r"(体检|检验|化验)报告", t):
+        if _has_body_comp_snapshot(t) or any(w in t for w in _BODY_COMP_STRONG):
+            return False
+    return True
+
+
+def lab_report_overall_subject(text: str) -> str | None:
+    """整体分析问句里点到的姓名；没有或不像姓名则 None。"""
+    t = (text or "").strip()
+    if not t:
+        return None
+    found = _LAB_OVERALL_SUBJECT.search(t)
+    if not found:
+        return None
+    name = (found.group(1) or "").strip()
+    if name.endswith("的"):
+        name = name[:-1].strip()
+    if (not name or name in _LAB_NAME_BLOCK
+            or any(name.startswith(word) for word in _LAB_NAME_BLOCK)):
+        return None
+    return name
 
 
 def _has_body_comp_snapshot(text: str) -> bool:

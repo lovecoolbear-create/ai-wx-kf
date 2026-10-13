@@ -4,7 +4,10 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from shared.utils.report_text import format_lab_report_brief, is_lab_report_overall_ask
+from shared.utils.report_text import (
+    format_lab_report_brief, is_lab_report_overall_ask,
+    lab_report_overall_subject, looks_like_body_comp_compare,
+)
 
 
 SAMPLE_PAYLOAD = {
@@ -176,3 +179,175 @@ def test_composer_fallback_to_template(monkeypatch):
     reply = pipe._reply([ask], open_kf, user, "fmt2")
     assert "【血糖血脂】" in reply
     assert "【影像】" in reply
+
+
+def test_named_overall_ask_not_body_comp():
+    """分析与报告之间可插入 1–8 字姓名；体成分对比仍不误判。"""
+    ask = "整体分析下张华斌的体检报告"
+    assert is_lab_report_overall_ask(ask)
+    assert lab_report_overall_subject(ask) == "张华斌"
+    assert not looks_like_body_comp_compare(ask)
+
+    assert is_lab_report_overall_ask("分析一下张华斌体检报告")
+    assert lab_report_overall_subject("分析一下张华斌体检报告") == "张华斌"
+    assert lab_report_overall_subject("整体分析下这份张华斌的体检报告") == "张华斌"
+    assert is_lab_report_overall_ask("整体分析下一二三四五六七八的检验报告")
+    assert lab_report_overall_subject(
+        "整体分析下一二三四五六七八的检验报告") == "一二三四五六七八"
+    # 超过 8 个汉字不算姓名槽，整句也不再当成整体解读
+    assert not is_lab_report_overall_ask("整体分析下一二三四五六七八九的体检报告")
+    assert lab_report_overall_subject("整体分析下这份体检报告") is None
+    assert lab_report_overall_subject("整体分析一下这份体检报告") is None
+    assert is_lab_report_overall_ask("整体分析下这份体检报告")
+    assert is_lab_report_overall_ask("整体分析一下这份体检报告")
+
+    # 原有无姓名问法仍命中
+    assert is_lab_report_overall_ask("整体分析这份体检报告")
+    assert is_lab_report_overall_ask(
+        "帮我整体分析下这份体检报告，异常部分是怎么回事，需要补充什么")
+
+    batch = "\n".join([
+        "[图片] 2026-10-08 体重 70.2 BMI 24.1 体脂率 28.5 内脏脂肪 10",
+        "[图片] 2026-10-09 体重 69.8 BMI 23.9 体脂率 28.1 内脏脂肪 9",
+        "这个从上到下是三天前，10/08、10/09和今天的，帮我梳理一下对比",
+    ])
+    assert not is_lab_report_overall_ask(batch)
+    assert looks_like_body_comp_compare(batch)
+    assert not is_lab_report_overall_ask("分析下体成分报告")
+    assert not is_lab_report_overall_ask("整体分析一下体重体脂对比")
+    assert lab_report_overall_subject("分析下体成分报告") is None
+
+
+def test_overall_falls_back_to_relative_archive(monkeypatch):
+    """H5 保存亲属档并 clear_draft 后，按姓名（或唯一亲属）回读，不写本人档。"""
+    from ai_platform.understand.understander import Understander
+    from gateway.pipeline import CursorStore, KfPipeline
+    from persistence import db
+    from persistence.repositories import (
+        ClientRepository, DraftRepository, RecordRepository,
+    )
+    from shared.constants import service_messages as sm
+
+    workdir = tempfile.mkdtemp(prefix="t_overall_rel_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+    db.reset_for_tests()
+    db.init_db()
+
+    user, open_kf = "u_rel", "kf1"
+    zhang = {
+        "type": "blood_glucose", "name": "空腹血糖", "value": 9.09,
+        "unit": "mmol/L", "flag": "H", "ref_range": "3.9-6.1",
+    }
+    li = {
+        "type": "other", "name": "尿酸", "value": 520,
+        "unit": "umol/L", "flag": "H",
+    }
+    s = db.get_session()
+    try:
+        crepo = ClientRepository(s)
+        crepo.set_consent(user, open_kf, sm.CONSENT_VERSION)
+        crepo.update_profile(user, open_kf, age=45, gender="男")
+        crepo.upsert_relative_archive(
+            user, age=70, gender="男", name="张华斌",
+            metrics=[zhang], findings=["肝内囊性低密度灶"],
+            exam_date="2026-10-12", summary="生化：空腹血糖偏高",
+            comments="【初步评估】空腹血糖偏高。")
+        crepo.upsert_relative_archive(
+            user, age=68, gender="女", name="李秀兰",
+            metrics=[li], findings=["不应被点名张华斌时读到"],
+            summary="尿酸偏高")
+        assert DraftRepository(s).get_draft(user) is None
+    finally:
+        s.close()
+
+    class _FakeKf:
+        def send_text(self, *a, **k):
+            return {"errcode": 0}
+        def send_msg_on_event(self, *a, **k):
+            return {"errcode": 0}
+
+    pipe = KfPipeline(
+        kf=_FakeKf(), understander=Understander(api_key=""),
+        cursor_store=CursorStore(Path(workdir) / "c.json"))
+
+    reply = pipe._reply(["整体分析下张华斌的体检报告"], open_kf, user, "rel1")
+    assert "9.09" in reply
+    assert "肝内囊性" in reply
+    assert "张华斌" in reply
+    assert "520" not in reply
+    assert "尿酸" not in reply
+    assert "BMI" not in reply
+
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(user, open_kf)
+        assert profile.age == 45 and profile.gender == "男"
+        assert DraftRepository(s).get_draft(user) is None
+        assert RecordRepository(s).list_for_client(profile.id) == []
+        rels = ClientRepository(s).list_relatives(user)
+        assert [r["name"] for r in rels] == ["张华斌", "李秀兰"]
+        assert rels[0]["metrics"][0]["value"] == 9.09
+        # 两位都有内容、问句没点名：不猜
+        assert pipe._lab_report_overall_reply(
+            s, profile, open_kf, user, "整体分析下这份体检报告") is None
+        # 点了档里没有的姓名：不用另一位顶上
+        assert pipe._lab_report_overall_reply(
+            s, profile, open_kf, user, "整体分析下王小明的体检报告") is None
+    finally:
+        s.close()
+
+
+def test_overall_unique_relative_without_name(monkeypatch):
+    """没点姓名、亲属档只有一位时，草稿清空后仍给出该位的解读。"""
+    from ai_platform.understand.understander import Understander
+    from gateway.pipeline import CursorStore, KfPipeline
+    from persistence import db
+    from persistence.repositories import ClientRepository, DraftRepository
+    from shared.constants import service_messages as sm
+
+    workdir = tempfile.mkdtemp(prefix="t_overall_rel1_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+    db.reset_for_tests()
+    db.init_db()
+
+    user, open_kf = "u_rel1", "kf1"
+    s = db.get_session()
+    try:
+        crepo = ClientRepository(s)
+        crepo.set_consent(user, open_kf, sm.CONSENT_VERSION)
+        crepo.update_profile(user, open_kf, age=45, gender="女")
+        crepo.upsert_relative_archive(
+            user, age=70, gender="男", name="张华斌",
+            metrics=[{
+                "type": "blood_glucose", "name": "空腹血糖", "value": 8.2,
+                "unit": "mmol/L", "flag": "H",
+            }],
+            findings=["双肾囊性灶"],
+            summary="血糖偏高")
+        DraftRepository(s).clear_draft(user)
+    finally:
+        s.close()
+
+    class _FakeKf:
+        def send_text(self, *a, **k):
+            return {"errcode": 0}
+        def send_msg_on_event(self, *a, **k):
+            return {"errcode": 0}
+
+    pipe = KfPipeline(
+        kf=_FakeKf(), understander=Understander(api_key=""),
+        cursor_store=CursorStore(Path(workdir) / "c.json"))
+    reply = pipe._reply(["整体分析下这份体检报告"], open_kf, user, "rel2")
+    assert "8.2" in reply
+    assert "双肾囊性" in reply
+    assert "张华斌" in reply
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(user, open_kf)
+        assert profile.age == 45 and profile.gender == "女"
+    finally:
+        s.close()

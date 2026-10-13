@@ -53,7 +53,8 @@ from shared.utils.meal_critique import (
 from shared.utils.claims import resolve_false_claims
 from shared.utils.report_text import (
     compare_report_numbers, format_lab_report_brief, is_lab_report_overall_ask,
-    looks_like_body_comp_compare, looks_like_health_report,
+    lab_report_overall_subject, looks_like_body_comp_compare,
+    looks_like_health_report,
 )
 from shared.utils.utterance_safety import (
     assess_critical, family_reading_ack, subject_is_self, symptom_topic,
@@ -2309,14 +2310,63 @@ class KfPipeline:
     # ---------- 发送 ----------
 
 
+    def _relative_lab_payload(self, session, external_userid: str,
+                              text: str) -> dict | None:
+        """挂起包和草稿都空时，只读 shadow_data.relatives 拼解读包。
+
+        问句点了姓名就按 name 对齐；没点名且仅一位亲属有指标/结论时用该位。
+        不写本人年龄、性别、打卡，也不改亲属档。
+        """
+        rels = [
+            r for r in ClientRepository(session).list_relatives(external_userid)
+            if isinstance(r, dict)
+        ]
+        usable = [r for r in rels if r.get("metrics") or r.get("findings")]
+        if not usable:
+            return None
+        subject = lab_report_overall_subject(text or "")
+        chosen = None
+        if subject:
+            for rel in usable:
+                if str(rel.get("name") or "").strip() == subject:
+                    chosen = rel
+                    break
+            if chosen is None:
+                return None
+        elif len(usable) == 1:
+            chosen = usable[0]
+        else:
+            return None
+        metrics = [
+            dict(m) for m in (chosen.get("metrics") or [])[:40]
+            if isinstance(m, dict)
+        ]
+        findings = [
+            str(f).strip() for f in (chosen.get("findings") or [])[:40]
+            if str(f).strip()
+        ]
+        return {
+            "doc_kind": "lab_report",
+            "archive_target": "relative",
+            "patient_name": str(chosen.get("name") or "").strip(),
+            "age": chosen.get("age"),
+            "gender": chosen.get("gender"),
+            "exam_date": chosen.get("exam_date"),
+            "summary": str(chosen.get("summary") or ""),
+            "findings": findings,
+            "metrics": metrics,
+            "comments": str(chosen.get("comments") or ""),
+        }
+
     def _lab_report_overall_reply(
         self, session, profile, open_kfid: str, external_userid: str, text: str,
         *, pending_ri: dict | None = None,
     ) -> str | None:
-        """整体分析体检报告：优先用身份挂起包 / 档案草稿里的指标与评估。
+        """整体分析体检报告：优先用身份挂起包 / 档案草稿，两者都空则只读亲属档。
 
         有内容才拦截；没有报告上下文则返回 None，让理解层继续。
         绝不调用 compare_report_numbers（那是体成分读数模板）。
+        亲属档只拼解读，不写本人年龄/性别/打卡。
         模板分段（企微可读）为底；COMPOSER_ENABLED 时用终审按用户问句改写。
         """
         payload = None
@@ -2328,6 +2378,15 @@ class KfPipeline:
             draft = DraftRepository(session).get_draft(external_userid)
             if draft is not None and isinstance(draft.payload, dict):
                 payload = draft.payload
+        if not payload or not (
+                payload.get("metrics") or payload.get("findings")
+                or (payload.get("comments") or "").strip()
+                or (payload.get("summary") or "").strip()):
+            # H5 保存亲属档会 clear_draft；此处只读 relatives，不落本人档
+            rel_payload = self._relative_lab_payload(
+                session, external_userid, text)
+            if rel_payload:
+                payload = rel_payload
         if not payload:
             return None
         if not (payload.get("metrics") or payload.get("findings")
