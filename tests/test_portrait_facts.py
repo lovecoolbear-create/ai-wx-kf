@@ -88,3 +88,22 @@ def test_howami_style_not_forced_when_no_denial():
     reply = "近两周有饮食打卡，体重最近一次 70kg。慢病和用药档案里暂无记录。"
     # 问法不算画像事实题，或问了但不否认 → 原样
     assert guard_portrait_reply("我最近怎么样", reply, p) == reply
+
+
+def test_guard_rewrites_duoda_age_ask():
+    """「你知道我多大吗」「多大」与「几岁/年龄」同路径改口。"""
+    p = build_portrait_facts(_client())
+    bad = "我目前没有看到您的年龄信息。如果您愿意分享，我可以帮您匹配建议。"
+    for ask in ("你知道我多大吗", "多大", "我多大了", "知道我多大吗"):
+        assert asks_profile_fact(ask), ask
+        out = guard_portrait_reply(ask, bad, p)
+        assert "45" in out, ask
+        assert "没有看到" not in out, ask
+        assert "年龄是 45" in out, ask
+
+
+def test_duoda_empty_age_honest():
+    p = build_portrait_facts(_client(age=None, gender=None, profile_completeness=0.0))
+    ans = render_portrait_answer("你知道我多大吗", p)
+    assert "暂无" in ans
+    assert "45" not in ans

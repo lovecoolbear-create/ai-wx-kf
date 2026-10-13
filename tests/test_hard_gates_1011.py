@@ -654,3 +654,31 @@ def test_gate_symptom_pain_words():
         result = gate.run(text, out, CLIENT)
         assert result.action == GateAction.ALERT, text
         assert "120" in result.reply
+
+
+def test_profile_citation_not_diagnosis_give():
+    """终审引用档案「考虑到你是糖尿病前期」不得整段回落；真确诊仍拦。"""
+    from shared.constants import redlines
+    allowed = [
+        "考虑到你是糖尿病前期，建议控制碳水。",
+        "考虑到您是糖尿病前期，建议少吃甜食。",
+        "因为您档案里是糖尿病前期，晚饭可以少点米饭。",
+        "档案显示您有糖尿病前期标签，水果选低糖的。",
+        "根据你的档案，你是糖尿病前期，主食可以换成杂粮。",
+        "你档案里标了糖尿病前期，选苹果柚子这类低糖水果。",
+    ]
+    blocked = [
+        "你这是糖尿病，需要就医。",
+        "您已经是糖尿病患者了。",
+        "你确诊糖尿病了。",
+        "你得了糖尿病。",
+        "您就是高血压。",
+        "可以确诊为糖尿病。",
+        "你是糖尿病，必须吃药。",
+        "你这属于高血压",
+        "因为检查结果出来了，你是糖尿病。",
+    ]
+    for text in allowed:
+        assert redlines.gives_diagnosis(text) is None, text
+    for text in blocked:
+        assert redlines.gives_diagnosis(text), text
