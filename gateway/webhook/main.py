@@ -48,6 +48,10 @@ def build_app():
 
     app = create_app(crypt, on_event)
 
+    # 挂起态表每日清理过期行（读路径只懒删被读到的行，其余会堆积）
+    from persistence.pending_store import install_daily_purge
+    install_daily_purge(app)
+
     # 会话存档回调骨架（与 KF 路径分离；真 SDK 拉取后续接）
     from gateway.archive import create_archive_router
 
