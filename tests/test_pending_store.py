@@ -85,3 +85,13 @@ def test_dataclass_roundtrip(fresh_db):
     PendingStore("overwrite")[KEY] = {"save_kwargs": {"normalized_metrics": [nm]}}
     got = PendingStore("overwrite")[KEY]["save_kwargs"]["normalized_metrics"][0]
     assert got == nm
+
+
+def test_load_cls_whitelist():
+    from persistence.pending_store import _load_cls
+    # 白名单内：ExtractedData
+    cls = _load_cls("shared.schemas.understanding:ExtractedData")
+    assert cls.__name__ == "ExtractedData"
+    import pytest
+    with pytest.raises(ValueError, match="白名单"):
+        _load_cls("os:system")

@@ -48,8 +48,18 @@ def _encode(value: Any) -> Any:
     return value
 
 
+# 反序列化只允许本仓库已知模块，防止 payload 里塞任意 import 路径。
+_ALLOWED_CLS_PREFIXES = (
+    "shared.schemas.",
+    "ai_platform.safety_gate.",
+    "persistence.",
+)
+
+
 def _load_cls(tag: str) -> Any:
     mod, _, name = tag.partition(":")
+    if not any(mod == p.rstrip(".") or mod.startswith(p) for p in _ALLOWED_CLS_PREFIXES):
+        raise ValueError(f"pending_store: 拒绝加载未白名单类型 {tag}")
     cls: Any = importlib.import_module(mod)
     for part in name.split("."):
         cls = getattr(cls, part)

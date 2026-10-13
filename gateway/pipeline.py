@@ -219,6 +219,8 @@ class KfPipeline:
         # 模糊意图待确认（纯图疑似运动/饮食）
         self._pending_confirm = PendingStore("confirm", ttl_seconds=24 * 3600)
         # 体检报告身份不符待选择：{payload, mismatch, ...}
+        # TTL 7 天（比打卡确认长）：客户可能隔几天才回「亲属档/只解读」。
+        # 短句（≤20 字）未选时会回写挂起并续期（见下方 report_identity 处理）。
         self._pending_report_identity = PendingStore(
             "report_identity", ttl_seconds=7 * 24 * 3600)
         # 本人预填提示去重：{(open_kfid, uid): last_ack_ts}
@@ -1245,6 +1247,7 @@ class KfPipeline:
                     choice = "analyze_only"
                 if choice is None:
                     # 未选：保留挂起，轻提示；当前句若像普通闲聊则继续链路
+                    # 短句回写 = 续期（PendingStore.__setitem__ 重置 expires_at）
                     if len((text or "").strip()) <= 20:
                         self._pending_report_identity[key] = pending_ri
                         reply = sm.REPORT_IDENTITY_HINT
@@ -1346,9 +1349,19 @@ class KfPipeline:
                 # 无关：不默认落库（与重复打卡不同），当前句继续正常理解
                 logger.info("确认挂起取消(接话茬) -> %s", external_userid[:8])
 
-            # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库
+            # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库。
+            # TTL 过期后 pop 得到 None：若客户仍回「覆盖/新增」，须提示重报，禁止静默丢数。
             pending = self._pending_overwrite.pop(key, None)
-            if pending is not None and redline_now:
+            if pending is None:
+                decision = sm.overwrite_decision(text)
+                if decision in ("overwrite", "append"):
+                    reply = sm.OVERWRITE_EXPIRED
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action="overwrite_expired")
+                    logger.info("重复打卡挂起已过期/不存在 -> %s decision=%s",
+                                external_userid[:8], decision)
+                    return reply
+            elif pending is not None and redline_now:
                 records.save_input(**pending["save_kwargs"])
                 logger.info("重复打卡默认落库后继续红线 -> %s", external_userid[:8])
             elif pending is not None:
