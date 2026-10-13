@@ -29,6 +29,7 @@ class IdentityMismatch:
     report_age: Optional[int]
     report_gender: Optional[str]
     report_name: Optional[str] = None
+    profile_name: Optional[str] = None
     reasons: list[str] | None = None
 
     def report_who(self) -> str:
@@ -43,6 +44,8 @@ class IdentityMismatch:
 
     def profile_who(self) -> str:
         bits = []
+        if self.profile_name:
+            bits.append(str(self.profile_name))
         if self.profile_age is not None:
             bits.append(f"{self.profile_age}岁")
         if self.profile_gender:
@@ -151,3 +154,217 @@ def can_accept_relative(
         if same_g and same_a and same_n and (g or age is not None or n):
             return True
     return len(rels) < MAX_RELATIVES
+
+
+@dataclass
+class SubjectDecision:
+    """上传归人结果。ask = 不落档、不猜，沿用身份询问。
+
+    action: self | relative | new_relative | ask
+    """
+
+    action: str
+    relative_id: Optional[int] = None
+    slot: Optional[int] = None
+    name: Optional[str] = None
+    age: Optional[int] = None
+    gender: Optional[str] = None
+    ask_kind: str = ""  # name_mismatch | ambiguous | slots_full
+    mismatch: Optional[IdentityMismatch] = None
+
+
+def _norm_name(value: Any) -> Optional[str]:
+    s = re.sub(r"\s+", "", (str(value) if value is not None else "").strip())
+    return s.casefold() or None
+
+
+def _report_bits(extraction) -> tuple[Optional[str], Optional[int], Optional[str]]:
+    if isinstance(extraction, dict):
+        raw_name = extraction.get("patient_name") or extraction.get("name") or ""
+        age = _as_age(extraction.get("age"))
+        gender = _norm_gender(extraction.get("gender"))
+    else:
+        raw_name = (getattr(extraction, "patient_name", None)
+                    or getattr(extraction, "name", None) or "")
+        age = _as_age(getattr(extraction, "age", None))
+        gender = _norm_gender(getattr(extraction, "gender", None))
+    name = _norm_name(raw_name)
+    display = (str(raw_name).strip() or None) if raw_name else None
+    return display if name else None, age, gender
+
+
+def _person_from(obj, *, kind: str) -> dict:
+    if isinstance(obj, dict):
+        raw_name = obj.get("name") or obj.get("nickname") or ""
+        return {
+            "kind": kind,
+            "relative_id": obj.get("id") or obj.get("relative_id"),
+            "slot": obj.get("slot"),
+            "name": _norm_name(raw_name),
+            "display_name": (str(raw_name).strip() or None) if raw_name else None,
+            "age": _as_age(obj.get("age")),
+            "gender": _norm_gender(obj.get("gender")),
+        }
+    raw_name = getattr(obj, "name", None) or getattr(obj, "nickname", None) or ""
+    return {
+        "kind": kind,
+        "relative_id": getattr(obj, "id", None) if kind == "relative" else None,
+        "slot": getattr(obj, "slot", None),
+        "name": _norm_name(raw_name),
+        "display_name": (str(raw_name).strip() or None) if raw_name else None,
+        "age": _as_age(getattr(obj, "age", None)),
+        "gender": _norm_gender(getattr(obj, "gender", None)),
+    }
+
+
+def _judge(person: dict, report_name, report_age, report_gender) -> tuple[list[str], list[str]]:
+    hits: list[str] = []
+    conflicts: list[str] = []
+    if person["name"] and report_name:
+        if person["name"] == report_name:
+            hits.append("name")
+        else:
+            conflicts.append("name")
+    if person["gender"] and report_gender:
+        if person["gender"] == report_gender:
+            hits.append("gender")
+        else:
+            conflicts.append("gender")
+    if person["age"] is not None and report_age is not None:
+        if abs(person["age"] - report_age) >= AGE_MISMATCH_DELTA:
+            conflicts.append("age")
+        else:
+            hits.append("age")
+    return hits, conflicts
+
+
+def _person_unknown(person: dict) -> bool:
+    return not person["name"] and person["age"] is None and not person["gender"]
+
+
+def merge_relative_people(table_rows, shadow_rows) -> list:
+    """表里的亲属优先；影子档里多出来的槽位补上（还没同步进 relative_profile 时）。"""
+    people: list = []
+    seen_slots = set()
+    for row in table_rows or []:
+        people.append(row)
+        seen_slots.add(getattr(row, "slot", None))
+    for row in shadow_rows or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("slot") in seen_slots:
+            continue
+        people.append(row)
+        seen_slots.add(row.get("slot"))
+    return people
+
+
+def _ask(profile_person, report_display, report_age, report_gender,
+         reasons: list[str], ask_kind: str) -> SubjectDecision:
+    mismatch = IdentityMismatch(
+        profile_age=profile_person["age"],
+        profile_gender=profile_person["gender"],
+        report_age=report_age,
+        report_gender=report_gender,
+        report_name=report_display,
+        profile_name=profile_person["display_name"],
+        reasons=reasons,
+    )
+    return SubjectDecision(
+        action="ask", ask_kind=ask_kind, mismatch=mismatch,
+        name=report_display, age=report_age, gender=report_gender,
+    )
+
+
+def resolve_report_subject(profile, relatives, extraction) -> SubjectDecision:
+    """报告是谁的：对照本人（昵称/年龄/性别）和亲属档。
+
+    唯一对上本人或某一亲属 → 归到该人。
+    姓名、年龄、性别都说明是另一个人，且亲属档未满 → new_relative（调用方建档）。
+    对上多人、姓名对不上但年龄性别又像本人、或信息不够 → ask，不猜。
+    报告上没有姓名/年龄/性别 → 本人（与旧逻辑一致，不拦）。
+    """
+    display_name, report_age, report_gender = _report_bits(extraction)
+    report_name = _norm_name(display_name)
+    self_person = _person_from(profile, kind="self")
+    rel_people = [_person_from(r, kind="relative") for r in (relatives or [])]
+    if not report_name and report_age is None and not report_gender:
+        return SubjectDecision(action="self")
+
+    judged = []
+    for person in [self_person, *rel_people]:
+        hits, conflicts = _judge(person, report_name, report_age, report_gender)
+        judged.append((person, hits, conflicts))
+
+    def status(hits, conflicts) -> str:
+        if conflicts:
+            return "conflict"
+        if hits:
+            return "match"
+        return "unknown"
+
+    matches = [p for p, hits, conflicts in judged if status(hits, conflicts) == "match"]
+    if len(matches) == 1:
+        chosen = matches[0]
+        if chosen["kind"] == "self":
+            return SubjectDecision(
+                action="self", name=display_name, age=report_age, gender=report_gender)
+        return SubjectDecision(
+            action="relative",
+            relative_id=chosen["relative_id"],
+            slot=chosen["slot"],
+            name=chosen["display_name"] or display_name,
+            age=chosen["age"] if chosen["age"] is not None else report_age,
+            gender=chosen["gender"] or report_gender,
+        )
+    if len(matches) > 1:
+        return _ask(
+            self_person, display_name, report_age, report_gender,
+            ["姓名/年龄/性别无法唯一对应到本人或某一亲属"], "ambiguous")
+
+    name_locked = [
+        p for p, hits, conflicts in judged if "name" in hits and conflicts
+    ]
+    if name_locked:
+        return _ask(
+            self_person, display_name, report_age, report_gender,
+            ["姓名对得上，但年龄或性别和已有档案不一致"], "ambiguous")
+
+    self_hits, self_conflicts = next(
+        (hits, conflicts) for p, hits, conflicts in judged if p["kind"] == "self")
+    relative_conflicts = any(
+        conflicts for p, hits, conflicts in judged
+        if p["kind"] == "relative" and conflicts
+    )
+    if _person_unknown(self_person) and not relative_conflicts:
+        return SubjectDecision(
+            action="self", name=display_name, age=report_age, gender=report_gender)
+    if _person_unknown(self_person) and relative_conflicts:
+        return _ask(
+            self_person, display_name, report_age, report_gender,
+            ["本人档案缺少姓名/年龄/性别，无法确认这份报告是谁的"], "ambiguous")
+
+    if ("name" in self_conflicts and "age" not in self_conflicts
+            and "gender" not in self_conflicts):
+        left = self_person["display_name"] or "当前档案"
+        right = display_name or "报告"
+        return _ask(
+            self_person, display_name, report_age, report_gender,
+            [f"姓名 {left}≠{right}"], "name_mismatch")
+
+    clear_new = bool(
+        self_person["name"] and report_name and self_person["name"] != report_name
+        and ("age" in self_conflicts or "gender" in self_conflicts)
+    )
+    if clear_new:
+        if len(rel_people) >= MAX_RELATIVES:
+            return _ask(
+                self_person, display_name, report_age, report_gender,
+                ["亲属档已满 2 位"], "slots_full")
+        return SubjectDecision(
+            action="new_relative",
+            name=display_name, age=report_age, gender=report_gender,
+        )
+    return _ask(
+        self_person, display_name, report_age, report_gender,
+        ["身份无法唯一确认"], "ambiguous")

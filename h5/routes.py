@@ -389,6 +389,47 @@ border-radius:8px;padding:14px;line-height:1.6}}
 {body_inner}
 </div></body></html>"""
 
+def _append_history_report(session, client_id, payload, metrics, comment, *,
+                           draft_id=None, relative_entry=None, source_record_id=None):
+    """历次报告：追加一份 health_report（本人/亲属都不覆盖）。
+
+    失败只记日志，不影响旧链路（health_record / shadow_data 照常写）。
+    """
+    from persistence.report_repository import ReportRepository
+    try:
+        repo = ReportRepository(session)
+        rel_id = None
+        subject = "self"
+        if relative_entry is not None:
+            rel_id = repo.sync_relative(client_id, relative_entry).id
+            subject = "relative"
+        elif payload.get("subject_type") == "relative" and payload.get("subject_relative_id"):
+            rel_id = int(payload.get("subject_relative_id"))
+            subject = "relative"
+        hid = payload.get("history_report_id")
+        common = dict(
+            subject_type=subject,
+            relative_id=rel_id,
+            exam_date=payload.get("exam_date"),
+            summary=payload.get("summary") or "",
+            conclusions=payload.get("findings") or [],
+            metrics=metrics,
+            source_record_id=source_record_id,
+            ai_comment=comment,
+        )
+        if hid:
+            updated = repo.rewrite_report(int(hid), **common)
+            if updated is not None:
+                return
+        repo.add_report(
+            client_id, source_draft_id=draft_id,
+            doc_kind=payload.get("doc_kind") or "lab_report", **common)
+    except Exception:  # noqa: BLE001
+        session.rollback()
+        import logging
+        logging.getLogger("h5").exception("append history report failed")
+
+
 @router.post("/profile", response_class=HTMLResponse)
 async def profile_save(request: Request, u: str = Query(""), sig: str = Query("")):
     _check(u, sig)
@@ -407,6 +448,7 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
     metrics_flushed = 0
     metrics_total = 0
     archive_note = ""
+    source_rec = None
     try:
         draft = DraftRepository(session).get_draft(u)
         target = ((draft.payload or {}).get("archive_target") if draft else None) or "self"
@@ -427,6 +469,7 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
             from shared.schemas.understanding import ExtractedData, Metric
             selected = []
             selected_dicts = []
+            report_metrics = []
             for key in form.keys():
                 if not (key.startswith("m") and key.endswith("_on")):
                     continue
@@ -443,6 +486,17 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
                 selected_dicts.append({
                     "type": mtype, "value": value, "unit": munit,
                     "name": mname or "",
+                })
+                # 历次报告：参考区间/异常标记照抄报告原文（表单不回传，按草稿下标取）
+                src = {}
+                pm = payload.get("metrics") or []
+                if i.isdigit() and int(i) < len(pm) and isinstance(pm[int(i)], dict):
+                    src = pm[int(i)]
+                report_metrics.append({
+                    "type": mtype, "value": value, "unit": munit,
+                    "name": mname or src.get("name") or "",
+                    "ref_range": src.get("ref_range") or "",
+                    "flag": src.get("flag") or "",
                 })
             comment = (form.get("comments") or "").strip() or None
             if comment is None:
@@ -467,6 +521,9 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
                         "<p style='color:#c0392b'>亲属档已满 2 位，未能保存。"
                         "本人档案未被修改。</p>")
                 else:
+                    _append_history_report(
+                        session, profile.id, payload, report_metrics, comment,
+                        draft_id=draft.id, relative_entry=entry)
                     metrics_flushed = len(selected_dicts)
                     findings_n = len(payload.get("findings") or [])
                     archive_note = (
@@ -483,7 +540,7 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
                     raw = f"[体检报告:{date_bit}] {payload.get('summary', '')}"
                 if findings_bit:
                     raw = (raw + "｜" + findings_bit)[:500]
-                RecordRepository(session).save_input(
+                source_rec = RecordRepository(session).save_input(
                     client_id=profile.id,
                     raw_text=raw[:500],
                     extracted=ExtractedData(metrics=selected),
@@ -495,6 +552,12 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
                 from ai_platform.shadow.report_to_shadow import metrics_to_vitals
                 ShadowRepository(session).append_vitals(
                     u, metrics_to_vitals(selected), source="lab_report")
+            if target != "relative":
+                # 本人：每次保存都追加一份历次报告（无勾选指标也留结论）
+                _append_history_report(
+                    session, profile.id, payload, report_metrics, comment,
+                    draft_id=draft.id,
+                    source_record_id=source_rec.id if source_rec is not None else None)
             DraftRepository(session).clear_draft(u)
     finally:
         session.close()

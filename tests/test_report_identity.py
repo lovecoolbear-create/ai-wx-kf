@@ -12,6 +12,7 @@ from shared.utils.report_identity import (
     can_accept_relative,
     identity_mismatch,
     report_identity_choice,
+    resolve_report_subject,
 )
 
 
@@ -210,12 +211,14 @@ class _SeqExtractor:
         return self._items.pop(0)
 
 
-def _ext(summary, *, age=70, gender="男", name="张华斌", metrics=None, findings=None):
+def _ext(summary, *, age=70, gender="男", name="张华斌", metrics=None, findings=None,
+        exam_date=None):
     return ReportExtraction(
         doc_kind="lab_report",
         patient_name=name,
         age=age,
         gender=gender,
+        exam_date=exam_date,
         metrics=metrics or [
             ReportMetric(
                 type="blood_glucose", name="空腹血糖", value=9.0,
@@ -587,6 +590,146 @@ def test_overall_ask_while_pending_is_analyze_only(monkeypatch):
         assert DraftRepository(s).get_draft(user) is None
         p = ClientRepository(s).get_or_create(user, open_kf)
         assert p.age == 45
+    finally:
+        s.close()
+
+
+def _upload(monkeypatch, user, profile_kw, pages):
+    """离线上传若干张已提取的体检图。不调用真模型。"""
+    from ai_platform.understand.understander import Understander
+    from gateway.pipeline import CursorStore, KfPipeline
+    from persistence import db
+    from persistence.repositories import ClientRepository
+    from shared.constants import service_messages as sm
+
+    workdir = tempfile.mkdtemp(prefix="t_ri_subj_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    db.reset_for_tests()
+    db.init_db()
+    kf = _FakeKf()
+    pipe = KfPipeline(
+        kf=kf, understander=Understander(api_key=""),
+        report_extractor=_SeqExtractor(pages),
+        cursor_store=CursorStore(Path(workdir) / "c.json"))
+
+    async def _noop(*a, **k):
+        return None
+    monkeypatch.setattr(pipe, "_fill_report_comments", _noop)
+
+    open_kf = "kf1"
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(user, open_kf, sm.CONSENT_VERSION)
+        nick = profile_kw.pop("nickname", None)
+        ClientRepository(s).update_profile(user, open_kf, **profile_kw)
+        if nick:
+            ClientRepository(s).set_nickname(user, nick)
+    finally:
+        s.close()
+    for i, _page in enumerate(pages):
+        msg = {
+            "msgtype": "image", "origin": 3, "external_userid": user,
+            "msgid": f"img{i}", "image": {"media_id": f"m{i}"},
+        }
+        asyncio.run(pipe._process_msg(open_kf, msg))
+    return kf
+
+
+def test_resolve_ambiguous_or_incomplete_does_not_guess():
+    profile = SimpleNamespace(nickname="李四", age=45, gender="男")
+    rel = SimpleNamespace(id=1, slot=1, name=None, age=44, gender="男")
+    ambiguous = resolve_report_subject(
+        profile, [rel], {"age": 45, "gender": "男", "patient_name": None})
+    assert ambiguous.action == "ask" and ambiguous.ask_kind == "ambiguous"
+    no_signal = resolve_report_subject(
+        profile, [], {"age": None, "gender": None, "patient_name": None})
+    assert no_signal.action == "self"
+    full = [
+        SimpleNamespace(id=1, slot=1, name="父", age=70, gender="男"),
+        SimpleNamespace(id=2, slot=2, name="母", age=66, gender="女"),
+    ]
+    slots = resolve_report_subject(
+        profile, full, {"patient_name": "赵六", "age": 30, "gender": "女"})
+    assert slots.action == "ask" and slots.ask_kind == "slots_full"
+
+
+def test_same_person_twice_appends_reports_sorted_by_date(monkeypatch):
+    """同一人两份不同日期的报告：追加两行，按体检日期排序，不覆盖。"""
+    from persistence import db
+    from persistence.models import HealthReport
+    from persistence.report_repository import ReportRepository
+    from persistence.repositories import ClientRepository
+    from sqlalchemy import select
+
+    user = "u_same"
+    kf = _upload(monkeypatch, user, {"nickname": "李四", "age": 45, "gender": "男"}, [
+        _ext("生化", age=45, gender="男", name="李四", exam_date="2024-01-01"),
+        _ext("复查", age=46, gender="男", name="李四", exam_date="2026-06-01"),
+    ])
+    assert not any(c.startswith("这份报告上的信息") for c in kf.sent)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(user, "kf1")
+        reps = ReportRepository(s).list_reports(profile.id, subject_type="self")
+        assert [r.exam_date for r in reps] == ["2026-06-01", "2024-01-01"]
+        assert all(r.subject_type == "self" and r.relative_id is None for r in reps)
+        assert len(list(s.scalars(select(HealthReport)))) == 2
+    finally:
+        s.close()
+
+
+def test_new_person_creates_relative_archive(monkeypatch):
+    """对不上本人、亲属档还有空位：新建亲属档并把报告挂在这个人下面。"""
+    from persistence import db
+    from persistence.models import HealthReport, RelativeProfile
+    from persistence.report_repository import ReportRepository
+    from persistence.repositories import ClientRepository
+    from sqlalchemy import select
+
+    user = "u_newrel"
+    kf = _upload(monkeypatch, user, {"nickname": "李四", "age": 40, "gender": "男"}, [
+        _ext("生化", age=68, gender="女", name="王五", exam_date="2024-03-01"),
+        _ext("复查", age=69, gender="女", name="王五", exam_date="2026-03-01"),
+    ])
+    assert not any(c.startswith("这份报告上的信息") for c in kf.sent)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(user, "kf1")
+        assert profile.age == 40 and profile.gender == "男" and profile.nickname == "李四"
+        rels = list(s.scalars(select(RelativeProfile)))
+        assert len(rels) == 1
+        assert rels[0].name == "王五" and rels[0].gender == "女" and rels[0].age == 68
+        reps = ReportRepository(s).list_reports(profile.id, subject_type="relative")
+        assert [r.exam_date for r in reps] == ["2026-03-01", "2024-03-01"]
+        assert all(
+            r.relative_id == rels[0].id and r.subject_type == "relative" for r in reps)
+        assert len(list(s.scalars(select(HealthReport)))) == 2
+    finally:
+        s.close()
+
+
+def test_mismatch_name_asks_and_does_not_file(monkeypatch):
+    """姓名对不上、年龄性别又像本人：询问，不猜是本人也不新建亲属。"""
+    from persistence import db
+    from persistence.models import HealthReport, RelativeProfile
+    from persistence.repositories import ClientRepository, DraftRepository
+    from sqlalchemy import select
+
+    user = "u_name"
+    kf = _upload(monkeypatch, user, {"nickname": "李四", "age": 45, "gender": "男"}, [
+        _ext("生化", age=45, gender="男", name="张三", exam_date="2026-01-01"),
+    ])
+    asks = [c for c in kf.sent if c.startswith("这份报告上的信息")]
+    assert len(asks) == 1
+    assert "张三" in asks[0] and "李四" in asks[0]
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(user, "kf1")
+        assert profile.nickname == "李四" and profile.age == 45 and profile.gender == "男"
+        assert list(s.scalars(select(HealthReport))) == []
+        assert list(s.scalars(select(RelativeProfile))) == []
+        assert DraftRepository(s).get_draft(user) is None
     finally:
         s.close()
 

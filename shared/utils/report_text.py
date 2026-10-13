@@ -66,12 +66,18 @@ _FIELDS = (
 )
 
 
+def _marked_lab_report(blob: str) -> bool:
+    """无日期的 [体检报告] 与带日期的 [体检报告:YYYY-MM-DD] 都算报告前缀。"""
+    text = blob or ""
+    return "[体检报告]" in text or "[体检报告:" in text
+
+
 def looks_like_health_report(text: str) -> bool:
     """体成分、体检、化验。日常「体重 70」或普通餐描不命中。"""
     blob = text or ""
     if not blob.strip():
         return False
-    if blob.startswith("[报告]") or "[报告]" in blob or "[体检报告]" in blob:
+    if blob.startswith("[报告]") or "[报告]" in blob or _marked_lab_report(blob):
         if any(word in blob for word in _STRONG) or sum(
                 1 for word in _WEAK if word in blob) >= 1:
             return True
@@ -123,7 +129,7 @@ def _is_plain_weight_checkin(text: str) -> bool:
     10-13 回归：这类句子被体成分对比截走，体重没落库。
     """
     blob = text or ""
-    if "[报告]" in blob or "[图片]" in blob or "[体检报告]" in blob:
+    if "[报告]" in blob or "[图片]" in blob or _marked_lab_report(blob):
         return False
     if _COMPARE_ASK.search(blob) or any(w in blob for w in _BODY_COMP_STRONG):
         return False

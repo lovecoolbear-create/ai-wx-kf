@@ -215,6 +215,13 @@ def merge_report_payload(old_payload: dict | None, new_payload: dict) -> dict:
         merged["exam_date"] = old.get("exam_date")
     if not merged.get("patient_name") and old.get("patient_name"):
         merged["patient_name"] = old.get("patient_name")
+    # 同一份检查的续页：归人结果和已追加的历次报告 id 跟着走
+    for key in (
+        "archive_target", "archive_owner", "subject_type",
+        "subject_relative_id", "history_report_id",
+    ):
+        if old.get(key) not in (None, "") and merged.get(key) in (None, ""):
+            merged[key] = old.get(key)
     merged["comments"] = ""  # stale comments must not outlive metrics
     merged["metrics_fp"] = metrics_fingerprint(merged["metrics"])
     return merged
