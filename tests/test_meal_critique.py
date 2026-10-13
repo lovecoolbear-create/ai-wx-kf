@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from shared.utils.meal_critique import (
     PHOTO_CRITIQUE_SYSTEM,
+    build_critique_user_payload,
     diet_photo_auto_enabled, photo_auto_enabled, profile_focus_lines,
     rule_fallback_critique, wants_diet_photo_auto, wants_meal_analysis,
     with_diet_photo_auto, with_photo_auto,
@@ -38,6 +39,18 @@ def test_profile_focus_diabetes():
     assert any("血糖" in x or "餐后" in x for x in lines)
 
 
+def test_weight_only_focus_does_not_mention_oil():
+    lines = profile_focus_lines(
+        tags=[],
+        health={"metrics": {"weight": {"latest": "80"}}},
+    )
+    blob = " ".join(lines)
+    assert "80" in blob
+    assert "油脂" not in blob
+    assert "主食" not in blob
+    assert "吸油" not in blob
+
+
 def test_rule_fallback_has_structure_and_tips():
     desc = ("桌上有菜花炒肉、豆芽炖肉、凉拌猪耳朵、清淡白菜汤，配白米饭")
     text = rule_fallback_critique(
@@ -71,12 +84,51 @@ def test_rule_fallback_without_log_prefix():
     assert "猪耳" not in text
 
 
-def test_meal_prompt_is_structure_not_one_meal():
+def test_meal_prompt_is_structure_only():
     text = PHOTO_CRITIQUE_SYSTEM
-    for heading in ("这顿我看清楚了", "整体评价", "热量估算", "蛋白质", "几个实在的点"):
+    for heading in ("这顿我看清楚了", "整体评价", "热量估算", "刚才那顿我记得"):
         assert heading in text
-    assert "禁止套用" in text or "不要套用" in text
-    assert "不是菜单" in text
+    assert "可选" in text
+    # 结构骨架，不写油脂/吸油/主食的内容提示，也不把芝麻当油脂例子
+    for banned in ("吸油", "油大", "油脂", "主食", "芝麻", "黑胡椒"):
+        assert banned not in text
+
+
+def test_meal_payload_passes_facts_not_critique_instructions():
+    payload = build_critique_user_payload(
+        "米饭、蛋、虾、豆腐和青菜，表面有芝麻",
+        tags=["减重"],
+        meds=["二甲双胍"],
+        health={
+            "age": 42,
+            "metrics": {
+                "weight": {"latest": "80", "unit": "kg"},
+                "blood_glucose": {"latest": "5.6", "unit": "mmol/L"},
+            },
+        },
+        scene="meal",
+    )
+    focus = "\n".join(payload["profile_focus"])
+    assert "42" in focus
+    assert "减重" in focus
+    assert "5.6" in focus
+    assert "二甲双胍" in focus
+    for banned in ("油脂", "吸油", "主食", "可点", "控制油脂", "少油炸"):
+        assert banned not in focus
+        assert banned not in payload["framework"]
+    # 体重数字仍可出现在指标提示里，但不附带「要点油脂」
+    assert "油脂" not in payload["recent_metrics_hint"]
+
+    weight_only = build_critique_user_payload(
+        "米饭、青菜、豆腐",
+        tags=[],
+        health={"metrics": {"weight": {"latest": "80", "unit": "kg"}}},
+        scene="meal",
+    )
+    weight_focus = "\n".join(weight_only["profile_focus"])
+    assert "油脂" not in weight_focus
+    assert "主食" not in weight_focus
+    assert "可点" not in weight_focus
 
 
 def test_exercise_fallback_factual():
