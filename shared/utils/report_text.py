@@ -117,6 +117,25 @@ def lab_report_overall_subject(text: str) -> str | None:
     return name
 
 
+def _is_plain_weight_checkin(text: str) -> bool:
+    """日常打卡「今天体重70」：只有一个体重读数、无报告前缀、无对比意图、无体成分词。
+
+    10-13 回归：这类句子被体成分对比截走，体重没落库。
+    """
+    blob = text or ""
+    if "[报告]" in blob or "[图片]" in blob or "[体检报告]" in blob:
+        return False
+    if _COMPARE_ASK.search(blob) or any(w in blob for w in _BODY_COMP_STRONG):
+        return False
+    if any(w in blob for w in _WEAK):
+        return False
+    snaps = [s for s in (_snapshot(c) for c in _chunks(blob)) if s]
+    if len(snaps) > 1:
+        return False
+    fields = snaps[0]["fields"] if snaps else (_snapshot(blob) or {}).get("fields", {})
+    return set(fields) <= {"体重"} and len(_FIELDS[0][1].findall(blob)) <= 1
+
+
 def _has_body_comp_snapshot(text: str) -> bool:
     if _snapshot(text or ""):
         return True
@@ -135,7 +154,7 @@ def looks_like_body_comp_compare(text: str) -> bool:
     if is_lab_report_overall_ask(blob) and not _has_body_comp_snapshot(blob):
         if not any(w in blob for w in _BODY_COMP_STRONG):
             return False
-    if _has_body_comp_snapshot(blob):
+    if _has_body_comp_snapshot(blob) and not _is_plain_weight_checkin(blob):
         return True
     if any(w in blob for w in _BODY_COMP_STRONG) and (
             _COMPARE_ASK.search(blob) or is_lab_report_overall_ask(blob)):

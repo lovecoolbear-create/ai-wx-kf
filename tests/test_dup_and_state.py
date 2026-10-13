@@ -133,7 +133,9 @@ def test_unrelated_reply_defaults_to_append(env):
     _say(pipe, "今天体重71", "m2")
     _say(pipe, "你好", "m3")
     assert len(_records()) == 2      # 保底落库
-    assert kf.sent[-1] == "你好呀！"  # 当前消息正常走链路
+    # 当前消息正常走链路（「你好」现由问候快路径回复，不再透传理解层草稿）
+    assert "覆盖" not in kf.sent[-1] and "新增" not in kf.sent[-1]
+    assert kf.sent[-1].startswith("你好呀")
 
 
 def test_profile_complete_state_aware(env):
@@ -149,3 +151,14 @@ def test_profile_complete_state_aware(env):
     _say(pipe, "完善资料", "m9")
     reply = kf.sent[-1]
     assert "已经填好" in reply and "45 岁" in reply and "http" in reply
+
+
+def test_plain_weight_checkin_not_body_comp_compare():
+    """10-13 回归：「今天体重70」被体成分对比路径截走，体重没落库。"""
+    from shared.utils.report_text import looks_like_body_comp_compare
+    for text in ("今天体重70", "体重70.5", "今天体重 71kg"):
+        assert not looks_like_body_comp_compare(text), text
+    # 真正的体成分对比仍命中
+    assert looks_like_body_comp_compare("体重70 体脂率25 帮我对比")
+    assert looks_like_body_comp_compare("[图片]体重70\n[图片]体重68")
+    assert looks_like_body_comp_compare("体重70 BMI 24")

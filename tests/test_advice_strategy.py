@@ -26,10 +26,13 @@ def test_facts_block_empty_sections():
 
 
 def test_facts_block_cites_vital():
+    # 用相对日期：固定日期会随时间滑出 slice_recent 的近 N 天窗口
+    from datetime import datetime, timedelta
+    day = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
     sliced = slice_recent({
         "vitals": [
             {"type": "blood_pressure", "value": "138/86", "unit": "mmHg",
-             "time": "2026-09-28T10:00:00"},
+             "time": f"{day}T10:00:00"},
         ],
         "meals": [],
         "exercise": [],
@@ -39,7 +42,7 @@ def test_facts_block_cites_vital():
     })
     block = build_facts_block(sliced)
     assert "138/86" in block
-    assert "2026-09-28" in block
+    assert day in block
 
 
 def test_template_report_ready_no_autosend_language():

@@ -99,9 +99,13 @@ def test_followup_hint_falls_back_to_newest_diet_then_critique():
         [], {"recent_diet": ["白米饭、凉拌猪耳", "虾仁蛋饼+红薯"]},
     )
     # recent_timeline 最新在前，取第一条饮食，不取窗口末尾的旧餐
+    # 相对日期：timeline 只取 36 小时内的新鲜条目，固定日期会过期
+    from datetime import datetime, timedelta
+    today = datetime.now().strftime("%Y-%m-%d")
+    old = (datetime.now() - timedelta(days=6)).strftime("%Y-%m-%d")
     line = followup_meal_hint([], {"recent_timeline": [
-        "2026-10-06 饮食:白米饭、炒菜花",
-        "2026-09-30 饮食:虾仁蛋饼+红薯",
+        f"{today} 饮食:白米饭、炒菜花",
+        f"{old} 饮食:虾仁蛋饼+红薯",
     ]})
     assert "白米饭" in line
     assert "虾仁" not in line
