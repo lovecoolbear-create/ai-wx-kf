@@ -125,3 +125,21 @@ def test_redline_templates_untouched():
 def test_grounded_longterm_doctor_line_kept():
     r = "鱼油主要含Omega-3。你在吃阿托伐他汀，如果想长期吃鱼油，复诊时问问医生。"
     assert strip(r, "鱼油有什么用") == r
+
+
+# ---- Alex B1：就医急症句不可被「长期…医生」剥离 ----
+
+def test_urgency_stomachache_jiuyi_kept():
+    """长期吃 + 出现症状 + 尽快就医：整句保留（Alex B1 复现）。"""
+    r = "燕麦膳食纤维多。长期吃的话如果出现胃痛黑便，请尽快就医并告诉医生。"
+    out = strip(r, "燕麦有什么好处")
+    assert out == r
+    assert "就医" in out and "胃痛黑便" in out
+
+
+def test_urgency_dizziness_timely_doctor_kept():
+    """长期使用后若头晕心慌，请及时找医生：保留。"""
+    r = "鱼油主要含Omega-3。长期使用后若头晕心慌，请及时找医生。"
+    out = strip(r, "鱼油有什么用")
+    assert out == r
+    assert "及时找医生" in out

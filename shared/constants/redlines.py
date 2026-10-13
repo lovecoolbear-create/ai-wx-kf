@@ -349,6 +349,15 @@ _GROUNDED_CUE_RE = re.compile(
     r"(?:你|您)(?:在吃|正在吃|在服用|正在服用|刚说|刚才说|提到|说过|之前说|的目标)"
     r"|(?:档案|记录)(?:里|中|上)?(?:显示|有|写着|在吃)"
 )
+# 就医/危急提示：句中有这些词时不剥「长期…医生」句（Alex B1：避免删掉就医指引）
+_URGENCY_CUE_RE = re.compile(
+    r"就医|医院|120|急诊|立即|及时|尽快|不适|症状|出现"
+)
+
+
+def _keep_longterm_doctor_sent(sent: str) -> bool:
+    """有依据的档案/对话提示，或就医急症提示，都保留整句。"""
+    return bool(_GROUNDED_CUE_RE.search(sent) or _URGENCY_CUE_RE.search(sent))
 
 
 def strip_generic_closings(reply: str) -> str:
@@ -356,11 +365,12 @@ def strip_generic_closings(reply: str) -> str:
 
     只看回复，不判断是否给了服用建议——调用方先用 supplement_usage_recommended 把关。
     与本轮话题或具体档案事实挂钩的收尾（如「你在吃二甲双胍，…」「你说最近睡不好，…」）不匹配，保留。
+    句中含就医急症提示（就医/医院/120/急诊/立即/及时/尽快/不适/症状/出现）时也保留。
     """
     text = reply or ""
     out = _EMPTY_FIELD_SENT_RE.sub("", text)
     out = _LONGTERM_DOCTOR_SENT_RE.sub(
-        lambda m: m.group(0) if _GROUNDED_CUE_RE.search(m.group(0)) else "", out)
+        lambda m: m.group(0) if _keep_longterm_doctor_sent(m.group(0)) else "", out)
     out = re.sub(r"[ \t]+\n", "\n", out)
     out = re.sub(r"\n{3,}", "\n\n", out)
     out = out.strip(" \t\n；;，,")
