@@ -328,6 +328,55 @@ _GENERIC_KNOWLEDGE_TAIL_RE = re.compile(
 )
 
 
+# ---- 套话收尾（2026-10-13：收尾可以有，但必须落在本轮对话/真实档案事实上）----
+# 1) 「长期服用/长期吃/长期补充」+「医生(确认/咨询)」：没给服用建议时就是套话，整句剥
+_LONGTERM_DOCTOR_SENT_RE = re.compile(
+    r"[^。！!？?\n]*长期(?:服用|吃|补充|使用)[^。！!？?\n]*"
+    r"(?:医生|医师)[^。！!？?\n]*[。！!.]?"
+    r"|[^。！!？?\n]*(?:请|建议|最好)?(?:先)?(?:与|和|跟|咨询)(?:您|你)?的?(?:医生|医师)"
+    r"(?:确认|沟通|咨询)?是否适合(?:你|您)(?:的具体情况)?[^。！!？?\n]*[。！!.]?"
+)
+# 2) 念空项：「你今年N岁，(目前)档案(里|中)暂无慢病和用药记录」之类
+_EMPTY_FIELD_SENT_RE = re.compile(
+    r"[^。！!？?\n]*(?:档案|记录)(?:里|中|上)?(?:目前)?(?:暂无|没有|暂时没有|还没有)"
+    r"(?:任何)?(?:慢病|慢性病|病史|用药|服药)[^。！!？?\n]*[。！!.]?"
+    r"|(?:你|您)(?:今年)?\s*\d{1,3}\s*岁[，,、]\s*(?=[^。！!？?\n]*(?:暂无|没有)[^。！!？?\n]*(?:慢病|用药))"
+)
+
+
+# 收尾挂了本轮话题/具体档案事实的提示词：命中则视为「有依据的收尾」，不剥
+_GROUNDED_CUE_RE = re.compile(
+    r"(?:你|您)(?:在吃|正在吃|在服用|正在服用|刚说|刚才说|提到|说过|之前说|的目标)"
+    r"|(?:档案|记录)(?:里|中|上)?(?:显示|有|写着|在吃)"
+)
+# 就医/危急提示：句中有这些词时不剥「长期…医生」句（Alex B1：避免删掉就医指引）
+_URGENCY_CUE_RE = re.compile(
+    r"就医|医院|120|急诊|立即|及时|尽快|不适|症状|出现"
+)
+
+
+def _keep_longterm_doctor_sent(sent: str) -> bool:
+    """有依据的档案/对话提示，或就医急症提示，都保留整句。"""
+    return bool(_GROUNDED_CUE_RE.search(sent) or _URGENCY_CUE_RE.search(sent))
+
+
+def strip_generic_closings(reply: str) -> str:
+    """剥与本轮无关的套话收尾（念档案空项、无服用建议时的长期服用问医生）。
+
+    只看回复，不判断是否给了服用建议——调用方先用 supplement_usage_recommended 把关。
+    与本轮话题或具体档案事实挂钩的收尾（如「你在吃二甲双胍，…」「你说最近睡不好，…」）不匹配，保留。
+    句中含就医急症提示（就医/医院/120/急诊/立即/及时/尽快/不适/症状/出现）时也保留。
+    """
+    text = reply or ""
+    out = _EMPTY_FIELD_SENT_RE.sub("", text)
+    out = _LONGTERM_DOCTOR_SENT_RE.sub(
+        lambda m: m.group(0) if _keep_longterm_doctor_sent(m.group(0)) else "", out)
+    out = re.sub(r"[ \t]+\n", "\n", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    out = out.strip(" \t\n；;，,")
+    return out if out.strip() else text
+
+
 def strip_unwarranted_supplement_disclaimer(reply: str, raw_text: str = "") -> str:
     """纯科普时去掉模型自贴的长期服用免责声明、开脱前言与「通用知识」收尾。
 
@@ -349,6 +398,7 @@ def strip_unwarranted_supplement_disclaimer(reply: str, raw_text: str = "") -> s
     )
     cleaned = _SUPPLEMENT_HEDGE_RE.sub("", cleaned)
     cleaned = _GENERIC_KNOWLEDGE_TAIL_RE.sub("", cleaned)
+    cleaned = strip_generic_closings(cleaned)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     cleaned = cleaned.strip(" \t\n；;，,")
