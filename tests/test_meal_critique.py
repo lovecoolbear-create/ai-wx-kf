@@ -256,6 +256,50 @@ def test_non_string_overall_kcal_tip_do_not_leak():
     assert "[" not in three
 
 
+def test_kcal_values_stay_in_range_and_normalize():
+    fish = "已记下这餐，有鱼。"
+    zero = critique_text_from_model(
+        '{"items":["鱼"],"kcal":0,"overall":"","tip":""}', logged=True)
+    assert zero == fish
+    negative = critique_text_from_model(
+        '{"items":["鱼"],"kcal":-300,"overall":"","tip":""}', logged=True)
+    assert negative == fish
+    assert "300" not in negative
+    swapped = critique_text_from_model(
+        '{"items":["鱼"],"kcal":{"min":700,"max":500},"overall":"","tip":""}',
+        logged=True,
+    )
+    assert "大约 500–700 大卡" in swapped
+    assert "700–500" not in swapped
+    same = critique_text_from_model(
+        '{"items":["鱼"],"kcal":[600,600],"overall":"","tip":""}', logged=True)
+    assert "大约 600 大卡" in same
+    assert "600–600" not in same
+    assert "–" not in same
+    integral = critique_text_from_model(
+        '{"items":["鱼"],"kcal":650.0,"overall":"","tip":""}', logged=True)
+    assert "大约 650 大卡" in integral
+    assert "650.0" not in integral
+    huge = critique_text_from_model(
+        '{"items":["鱼"],"kcal":[1e9,2e9],"overall":"","tip":""}', logged=True)
+    assert huge == fish
+    assert "大卡" not in huge
+    assert "1e" not in huge.lower()
+    assert "1000000000" not in huge
+    assert render_critique_text(items=["鱼"], kcal="650.0", logged=True).count("650.0") == 0
+    assert "大约 650 大卡" in render_critique_text(items=["鱼"], kcal="650.0", logged=True)
+
+
+def test_bare_number_tip_is_dropped():
+    text = critique_text_from_model(
+        '{"items":["鱼"],"overall":"","kcal":"约 400 大卡","tip":3}',
+        logged=True,
+    )
+    assert "3" not in text
+    assert "约 400 大卡" in text
+    assert render_critique_text(items=["鱼"], tip="3", logged=True) == "已记下这餐，有鱼。"
+
+
 def test_kcal_without_a_number_is_omitted():
     text = render_critique_text(items=["鱼"], kcal="看不清", logged=True)
     assert text == "已记下这餐，有鱼。"

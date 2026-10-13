@@ -1952,8 +1952,9 @@ class KfPipeline:
                                 meal_hint, profile, health, logged=False,
                                 scene="meal", followup=True)
                             if not (result.output.draft_reply or "").strip():
-                                result.output.draft_reply = followup_fallback_text(
-                                    meal_hint)
+                                fallback = followup_fallback_text(meal_hint)
+                                if fallback:
+                                    result.output.draft_reply = fallback
                             result.output.clarification_needed = False
                             result.output.clarification_question = None
                             result.output.reply_lock = "meal_critique"

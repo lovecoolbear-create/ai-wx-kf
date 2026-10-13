@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Optional
 
@@ -176,34 +177,72 @@ def _coerce_item(value) -> str:
     return got
 
 
-def _number_token(value) -> str:
+_KCAL_MIN = 0  # 必须大于 0
+_KCAL_MAX = 5000
+# 区间里的连字符不当成负号，所以减号不能紧挨在数字后面。
+_KCAL_NUM = re.compile(r"(?<![\d.])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_KCAL_RANGE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*([-–~～到至])\s*(\d+(?:\.\d+)?)"
+)
+
+
+def _format_kcal_number(n: float) -> str:
+    """650.0 写成 650，小数保留有效位。"""
+    text = format(n, "f").rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _kcal_ok(n: float) -> bool:
+    return math.isfinite(n) and _KCAL_MIN < n <= _KCAL_MAX
+
+
+def _kcal_number(value) -> float | None:
     if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        n = float(value)
+    elif isinstance(value, str) and re.fullmatch(
+            r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", value.strip()):
+        n = float(value.strip())
+    else:
+        return None
+    if not math.isfinite(n):
+        return None
+    return n
+
+
+def _kcal_phrase(a: float, b: float) -> str:
+    """两个数都要在范围内，否则整句不要。大的在前就对调，相等就写一个数。"""
+    if not (_kcal_ok(a) and _kcal_ok(b)):
         return ""
-    if isinstance(value, float):
-        if value.is_integer():
-            return str(int(value))
-        return str(value)
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str) and _is_bare_number(value):
-        return value.strip()
-    return ""
+    if a > b:
+        a, b = b, a
+    if a == b:
+        return f"大约 {_format_kcal_number(a)} 大卡"
+    return f"大约 {_format_kcal_number(a)}–{_format_kcal_number(b)} 大卡"
 
 
 def _kcal_field(value) -> str:
-    """字符串和数字照旧。区间写成大约 a–b 大卡。别的结构丢掉。"""
+    """字符串和数字照旧。区间写成大约 a–b 大卡。越界或别的结构整段丢掉。"""
     if isinstance(value, (list, tuple)):
-        if len(value) == 2:
-            a, b = _number_token(value[0]), _number_token(value[1])
-            if a and b:
-                return f"大约 {a}–{b} 大卡"
-        return ""
+        if len(value) != 2:
+            return ""
+        a, b = _kcal_number(value[0]), _kcal_number(value[1])
+        if a is None or b is None:
+            return ""
+        return _kcal_phrase(a, b)
     if isinstance(value, dict):
-        if "min" in value or "max" in value:
-            a, b = _number_token(value.get("min")), _number_token(value.get("max"))
-            if a and b:
-                return f"大约 {a}–{b} 大卡"
-        return ""
+        if "min" not in value and "max" not in value:
+            return ""
+        a, b = _kcal_number(value.get("min")), _kcal_number(value.get("max"))
+        if a is None or b is None:
+            return ""
+        return _kcal_phrase(a, b)
+    n = _kcal_number(value)
+    if n is not None:
+        if not _kcal_ok(n):
+            return ""
+        return _format_kcal_number(n)
     return _scalar_item(value)
 
 
@@ -221,15 +260,37 @@ def _join_items(items: list | None) -> str:
     return "、".join(clean[:-1]) + "和" + clean[-1]
 
 
+def _normalize_kcal_ranges(text: str) -> str:
+    def repl(m: re.Match) -> str:
+        a = float(m.group(1))
+        b = float(m.group(3))
+        if a > b:
+            a, b = b, a
+        if a == b:
+            return _format_kcal_number(a)
+        return f"{_format_kcal_number(a)}–{_format_kcal_number(b)}"
+    return _KCAL_RANGE.sub(repl, text)
+
+
 def _kcal_sentence(kcal: str) -> str:
-    """热量必须是大约或区间，不能落成精确个位。没有数字就整句不说。"""
+    """热量必须是大约或区间。任一数字不在 (0, 5000] 就整句不说。"""
     t = _strip_label(kcal)
     t = re.sub(r"^(热量)\s*[:：]\s*", "", t).strip()
     if not t or not re.search(r"\d", t):
         return ""
-    if not re.search(r"约|大概|左右|\d\s*[-–~～到至]\s*\d", t) and re.search(r"\d", t):
+    nums = []
+    for raw in _KCAL_NUM.findall(t):
+        try:
+            nums.append(float(raw))
+        except ValueError:
+            return ""
+    if not nums or any(not _kcal_ok(n) for n in nums):
+        return ""
+    t = _KCAL_NUM.sub(lambda m: _format_kcal_number(float(m.group(0))), t)
+    t = _normalize_kcal_ranges(t)
+    if not re.search(r"约|大概|左右", t):
         t = "大约 " + t
-    if "大卡" not in t and re.search(r"\d", t):
+    if "大卡" not in t:
         t += " 大卡"
     return _sentence(t)
 
@@ -245,6 +306,8 @@ def render_critique_text(
     scene: Scene = "meal",
 ) -> str:
     """把结构化字段拼成客户看到的话。不写分段标题。"""
+    if _is_bare_number(_strip_label(tip).strip().rstrip("。.!！")):
+        tip = ""
     scene = scene if scene in ("meal", "exercise", "other") else "meal"
     if scene == "exercise":
         seen = _join_items(items) or _strip_label(overall)

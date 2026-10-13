@@ -124,3 +124,12 @@ def test_followup_fallback_strips_timeline_date_and_caps():
     assert inner.endswith("…")
     plain = followup_fallback_text("糊状混合物 UNIQUE_OPAQUE")
     assert plain == "刚才那顿是糊状混合物 UNIQUE_OPAQUE。"
+    assert followup_fallback_text("2026-10-13饮食:白米饭") == "刚才那顿是饮食:白米饭。"
+    assert followup_fallback_text("2026-10-13") == ""
+    assert followup_fallback_text("2026-10-13 ") == ""
+    long_plain = "糊" * 100
+    capped_plain = followup_fallback_text(long_plain)
+    inner_plain = capped_plain.removeprefix("刚才那顿是").removesuffix("。")
+    assert len(inner_plain) == 80
+    assert inner_plain.endswith("…")
+    assert "刚才那顿是。" not in capped_plain
