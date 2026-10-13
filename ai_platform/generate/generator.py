@@ -74,10 +74,15 @@ THRESHOLD_REFUSAL = (
 )
 
 # 受控话题无受控知识命中时转顾问。话术里的转接必须同时写入这条告警。
+# 没挂顾问就不要说「帮您转接」——没有人接，这句是假承诺。
 CONTROLLED_TOPIC_HANDOFF = "CONTROLLED_TOPIC_HANDOFF"
 CONTROLLED_DEFER = (
     "这个问题涉及我们的服务或合规具体口径，为避免信息不准确，"
     "我帮您转接营养师为您确认，请稍候～"
+)
+CONTROLLED_NO_TRANSFER = (
+    "这个问题涉及我们的服务或合规具体口径，为避免信息不准确，"
+    "我这边不能替您确认。建议您向购买渠道或客服核实。"
 )
 
 
@@ -183,12 +188,15 @@ class ReplyGenerator:
                     pick = (controlled or hits)[0]
                     enriched = self._rag_enrich([pick], gate_result.reply)
                     reference = self._rescan_rag_output(enriched, gate_result.reply)
-                # 无受控命中：属受控话题（品牌/合规/FAQ）→ 转人工，不让 LLM 自由答。
-                # 转接句只有在告警真正落库后才算数，所以这里先请调用方写入告警。
+                # 无受控命中：属受控话题（品牌/合规/FAQ）→ 不让 LLM 自由答。
+                # 挂了顾问才转接，并请调用方把告警落库。没挂顾问就老实说不能确认。
                 elif is_controlled_topic(user_text):
-                    if alert_raiser is not None:
-                        alert_raiser(CONTROLLED_TOPIC_HANDOFF)
-                    return CONTROLLED_DEFER
+                    from shared.constants.service_mode import is_advisor_bound
+                    if is_advisor_bound(getattr(client, "service_mode", None)):
+                        if alert_raiser is not None:
+                            alert_raiser(CONTROLLED_TOPIC_HANDOFF)
+                        return CONTROLLED_DEFER
+                    return CONTROLLED_NO_TRANSFER
             # 3) 终审合成（灰度）：无 reply_lock 的 QA 由模型做最终措辞；
             #    失败/命中红线 → fallback 上面算好的 reference
             if composer_enabled():

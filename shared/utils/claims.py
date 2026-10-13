@@ -37,15 +37,27 @@ _LEXICON_GROUPS = (
 )
 
 _SENTENCE_END = re.compile(r"(?<=[。！？!?])")
+# 转交句按分句删：逗号、分号隔开的后半句不能把前面的正经话一起抹掉。
+_CLAUSE_SPLIT = re.compile(r"([。！？!?，,；;\n])")
 NEUTRAL_ACK = "收到～"
 
-# 转人工/转顾问。前面有没/未/不/没有时不算声称（与完成声明同一套否定保护）。
+# 转人工/转顾问。否定、条件、问句不算已经转交。
 _HANDOFF = re.compile(
-    r"(?<![没未不])(?<!没有)"
-    r"(?:转交|转给顾问|转达(?:顾问|营养师)|转接|转人工|"
-    r"通知(?:对方|顾问|营养师)|"
-    r"(?:顾问|营养师)(?:会|将|稍后)(?:联系|回复|关心|介入)|"
-    r"人工回复|紧急工单)"
+    r"(?:转交|转给(?:顾问|营养师)|转达(?:顾问|营养师)|转接|转人工|"
+    r"(?:通知|告知|同步给|反馈给)(?:对方|顾问|营养师)|"
+    r"跟(?:顾问|营养师)说|"
+    r"(?:顾问|营养师)(?:稍后)?(?:会|将)(?:尽快|马上|立刻|及时)?(?:联系|回复|关心|介入)|"
+    r"(?:顾问|营养师)稍后(?:联系|回复|关心|介入)|"
+    r"安排人工|人工(?:回复|跟进)|紧急工单|"
+    r"专人(?:联系|回复|跟进))"
+)
+# 紧挨着转交词的否定或「可以转」这类提议，不是已经转交。
+_HANDOFF_GUARD = re.compile(
+    r"(?:不需要|无需|不用|不要|如需|要不要|没有|别|没|未|不|可以)$"
+)
+# 问句和条件句是在问能不能转，不是在说已经转了。
+_HANDOFF_NOT_CLAIM = re.compile(
+    r"[？?]|需要的话|如果|假如|要是|若是|若要|如需|要不要"
 )
 
 _METRIC_BODY = (
@@ -81,16 +93,44 @@ def handoff_backed(alerts, *, hold_draft: bool = False) -> bool:
         flag and flag not in _NOT_A_HANDOFF_ALERT for flag in (alerts or []))
 
 
+def _clauses(text: str) -> list[tuple[str, str]]:
+    bits = _CLAUSE_SPLIT.split(text or "")
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < len(bits):
+        body = bits[i]
+        delim = bits[i + 1] if i + 1 < len(bits) else ""
+        if body.strip() or delim:
+            out.append((body, delim))
+        i += 2
+    return out
+
+
+def _clause_claims_handoff(clause: str) -> bool:
+    text = (clause or "").strip()
+    if not text or _HANDOFF_NOT_CLAIM.search(text):
+        return False
+    match = _HANDOFF.search(text)
+    if not match:
+        return False
+    if _HANDOFF_GUARD.search(text[:match.start()]):
+        return False
+    return True
+
+
 def handoff_claimed(reply: str) -> bool:
     """回复在说已经转交、会有人接手。没有告警或顾问草稿时不能留。"""
-    return bool(_HANDOFF.search(reply or ""))
+    return any(_clause_claims_handoff(body) for body, _delim in _clauses(reply))
 
 
 def without_unbacked_handoff(reply: str) -> str:
-    """删掉声称已经转交的句子。剩下的话留下；一句不剩就回「收到～」。"""
-    parts = [part.strip() for part in _SENTENCE_END.split(reply or "") if part.strip()]
-    kept = [part for part in parts if not handoff_claimed(part)]
-    body = "".join(kept).strip()
+    """删掉声称已经转交的分句。逗号前的正经话留下；一句不剩就回「收到～」。"""
+    pieces = []
+    for body, delim in _clauses(reply):
+        if not body.strip() or _clause_claims_handoff(body):
+            continue
+        pieces.append(body.strip() + delim)
+    body = re.sub(r"[，,；;\s]+$", "", "".join(pieces)).strip()
     if not body or handoff_claimed(body):
         return NEUTRAL_ACK
     return body
@@ -157,6 +197,12 @@ def unmet_claims(claims: list | None, reply: str, succeeded: set[str],
     return missing
 
 
+def _rewrite_hits_output_redline(text: str) -> bool:
+    """重写是新文本，要再过一遍输出红线。命中就丢掉这次重写。"""
+    from ai_platform.safety_gate.gate import SafetyGate
+    return SafetyGate._check_output_redlines(text or "") is not None
+
+
 def resolve_false_claims(reply: str, succeeded: set[str],
                          metric_types: set[str] | None = None,
                          rewrite_once=None, *,
@@ -172,22 +218,26 @@ def resolve_false_claims(reply: str, succeeded: set[str],
     if not missing and not handoff_bad:
         return reply or ""
     rewritten = None
+    still_missing: list[str] = []
     if rewrite_once is not None:
         try:
             rewritten = rewrite_once(reply)
         except Exception:
             rewritten = None
     if rewritten and rewritten.strip() and rewritten.strip() != (reply or "").strip():
-        still_missing = unmet_claims(None, rewritten, succeeded, metric_types)
-        still_handoff = (not handoff_ok) and handoff_claimed(rewritten)
-        if not still_missing and not still_handoff:
-            for banned in _FORBIDDEN_FALLBACK:
-                if banned in rewritten and banned not in (reply or ""):
-                    break
-            else:
-                return rewritten.strip()
-        reply = rewritten
-    cleaned = without_false_claims(reply) if missing else (reply or "")
+        if _rewrite_hits_output_redline(rewritten):
+            rewritten = None
+        else:
+            still_missing = unmet_claims(None, rewritten, succeeded, metric_types)
+            still_handoff = (not handoff_ok) and handoff_claimed(rewritten)
+            if not still_missing and not still_handoff:
+                for banned in _FORBIDDEN_FALLBACK:
+                    if banned in rewritten and banned not in (reply or ""):
+                        break
+                else:
+                    return rewritten.strip()
+            reply = rewritten
+    cleaned = without_false_claims(reply) if (missing or still_missing) else (reply or "")
     if not handoff_ok:
         cleaned = without_unbacked_handoff(cleaned)
     for banned in _FORBIDDEN_FALLBACK:

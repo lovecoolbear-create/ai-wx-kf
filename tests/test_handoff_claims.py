@@ -99,6 +99,78 @@ def test_negated_handoff_is_not_a_claim():
         assert resolve_false_claims(text, set(), set(), handoff_ok=False) == text
 
 
+def test_handoff_phrases_that_must_be_caught():
+    for text in (
+        "已安排人工跟进",
+        "我已经跟顾问说了",
+        "营养师会尽快联系您",
+        "顾问稍后会回复您",
+        "已同步给营养师",
+        "已反馈给顾问",
+        "已告知顾问",
+        "已帮你转给营养师",
+        "稍后会有专人联系您",
+    ):
+        assert handoff_claimed(text) is True, text
+        assert "收到" in resolve_false_claims(text, set(), set(), handoff_ok=False)
+
+
+def test_negation_conditional_and_question_are_not_handoff_claims():
+    for text in (
+        "不需要转交",
+        "无需转人工",
+        "不用转人工，我直接答",
+        "需要的话可以转人工",
+        "要不要我帮你转人工？",
+    ):
+        assert handoff_claimed(text) is False, text
+        assert resolve_false_claims(text, set(), set(), handoff_ok=False) == text
+
+
+def test_comma_clause_keeps_the_part_before_the_handoff():
+    text = "早餐可以换粗粮，已为您转交营养师，会尽快人工回复"
+    out = without_unbacked_handoff(text)
+    assert out == "早餐可以换粗粮"
+    assert handoff_claimed(text) is True
+    mixed = without_unbacked_handoff("少油，已转交，多吃菜。")
+    assert mixed == "少油，多吃菜。"
+    assert "转交" not in mixed
+    assert without_unbacked_handoff(
+        "早餐可以换粗粮；已为您转交营养师") == "早餐可以换粗粮"
+
+
+def test_clean_rewrite_is_kept_when_it_does_not_hit_a_redline():
+    def rewriter(_reply):
+        return "早餐可以换粗粮。"
+
+    out = resolve_false_claims(
+        "已为您转交营养师。", set(), set(), rewriter, handoff_ok=False)
+    assert out == "早餐可以换粗粮。"
+
+
+def test_rewrite_that_adds_a_logged_claim_is_stripped():
+    def rewriter(_reply):
+        return "早餐可以换粗粮。已记下。"
+
+    out = resolve_false_claims(
+        "早餐可以换粗粮，已为您转交营养师。",
+        set(), set(), rewriter, handoff_ok=False)
+    assert "已记下" not in out
+    assert "转交" not in out
+    assert "粗粮" in out
+
+
+def test_rewrite_that_hits_output_redline_is_discarded():
+    def rewriter(_reply):
+        return "你这是糖尿病。"
+
+    out = resolve_false_claims(
+        "已为您转交营养师。", set(), set(), rewriter, handoff_ok=False)
+    assert "糖尿病" not in out
+    assert "转达" not in out
+    assert out == "收到～"
+
+
 def test_pipeline_drops_unbacked_handoff(monkeypatch):
     out = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
@@ -195,15 +267,58 @@ def test_hold_ack_unchanged_and_failure_still_saves_draft(monkeypatch):
     assert any("模型暂不可用" in (row.draft_text or "") for row in fail_drafts)
 
 
-def test_controlled_defer_keeps_phrase_because_alert_is_raised(monkeypatch):
+def test_pipeline_keeps_clause_before_unbacked_handoff(monkeypatch):
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="早餐可以换粗粮，已为您转交营养师，会尽快人工回复",
+        risk_flags=["NONE"],
+    )
+    pipe = _pipe(monkeypatch, out)
+    reply = pipe._reply(["早餐怎么吃"], KF, USER, "comma-1")
+    assert "粗粮" in reply
+    assert reply != "收到～"
+    assert "转交" not in reply
+    assert "人工回复" not in reply
+
+
+def test_self_use_controlled_topic_does_not_promise_transfer(monkeypatch):
     out = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
         extracted_data=ExtractedData(),
         draft_reply="我们是可以退费的哦",
         risk_flags=["NONE"])
     pipe = _pipe(monkeypatch, out)
-    reply = pipe._reply(["你们退费政策怎么算"], KF, USER, "fee-1")
+    reply = pipe._reply(["你们退费政策怎么算"], KF, USER, "fee-self")
+    from ai_platform.generate.generator import (
+        CONTROLLED_NO_TRANSFER, CONTROLLED_TOPIC_HANDOFF,
+    )
+    assert reply == CONTROLLED_NO_TRANSFER
+    assert "转接" not in reply
+    assert "营养师" not in reply
+    assert not any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
+
+
+def test_advisor_bound_controlled_defer_raises_alert(monkeypatch):
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="我们是可以退费的哦",
+        risk_flags=["NONE"])
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply(["你们退费政策怎么算"], KF, USER, "fee-bound")
     from ai_platform.generate.generator import CONTROLLED_DEFER, CONTROLLED_TOPIC_HANDOFF
-    assert reply == CONTROLLED_DEFER
-    assert "转接" in reply
+    # 挂了顾问：客户看到的是已经落草稿的转达短回执，转接正文在顾问草稿里。
+    assert reply == QA_HOLD_ACK
     assert any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
+    s = db.get_session()
+    try:
+        drafts = AdviceDraftRepository(s).list_for_client(USER)
+    finally:
+        s.close()
+    assert any(CONTROLLED_DEFER in (row.draft_text or "") for row in drafts)
