@@ -1950,6 +1950,9 @@ class KfPipeline:
                             result.output.draft_reply = self._compose_photo_critique(
                                 meal_hint, profile, health, logged=False,
                                 scene="meal", followup=True)
+                            if not (result.output.draft_reply or "").strip():
+                                hint = meal_hint.strip().rstrip("。.!！")
+                                result.output.draft_reply = f"刚才那顿是{hint}。"
                             result.output.clarification_needed = False
                             result.output.clarification_question = None
                             result.output.reply_lock = "meal_critique"

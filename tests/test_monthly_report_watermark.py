@@ -2,7 +2,7 @@
 
 口径：打卡缺失率 = 1 - 当月打卡天数/当月天数；严格 > 50% 才降级。
 """
-from shared.utils.monthly_report import compute_missing
+from shared.utils.monthly_report import advisor_flags, compute_missing, _trend_text
 
 
 def test_september_low_checkin_degraded():
@@ -32,6 +32,19 @@ def test_february_boundary():
     m = compute_missing("2026-02", 10)
     assert m["degraded"] is True
     assert m["days_in_month"] == 28
+
+
+def test_monthly_average_high_is_advisor_flag_not_customer_text():
+    high = [{"type": "blood_glucose", "avg": 7.0, "min": 6.2, "max": 8.1}]
+    low = [{"type": "blood_glucose", "avg": 6.9, "min": 5.4, "max": 6.9}]
+    assert advisor_flags(high) == ["monthly_average_high"]
+    assert advisor_flags(low) == []
+    assert advisor_flags([]) == []
+    assert advisor_flags([{"type": "weight", "avg": 70}]) == []
+    customer = _trend_text(high)
+    assert "7.0" in customer
+    for word in ("偏高", "平稳", "复诊", "monthly_average_high"):
+        assert word not in customer
 
 
 def test_full_checkin_no_watermark():

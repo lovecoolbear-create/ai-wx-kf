@@ -146,10 +146,30 @@ def _sentence(text: str) -> str:
     return t
 
 
-def _join_items(items: list[str] | None) -> str:
+def _scalar_item(value) -> str:
+    """菜名只收字符串和数字。布尔值不是菜名。"""
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, (int, float, str)):
+        return str(value).strip()
+    return ""
+
+
+def _coerce_item(value) -> str:
+    """dict 只取 name / item / food；取不到或不是字符串、数字就丢掉。"""
+    if isinstance(value, dict):
+        for key in ("name", "item", "food"):
+            got = _scalar_item(value.get(key))
+            if got:
+                return got
+        return ""
+    return _scalar_item(value)
+
+
+def _join_items(items: list | None) -> str:
     clean: list[str] = []
     for raw in items or []:
-        s = _strip_label(str(raw)).strip("，,。 ")
+        s = _strip_label(_coerce_item(raw)).strip("，,。 ")
         if not s or s in ("肉", "猪", "汤", "菜") or s in clean:
             continue
         clean.append(s)
@@ -161,10 +181,10 @@ def _join_items(items: list[str] | None) -> str:
 
 
 def _kcal_sentence(kcal: str) -> str:
-    """热量必须是大约或区间，不能落成精确个位。"""
+    """热量必须是大约或区间，不能落成精确个位。没有数字就整句不说。"""
     t = _strip_label(kcal)
     t = re.sub(r"^(热量)\s*[:：]\s*", "", t).strip()
-    if not t:
+    if not t or not re.search(r"\d", t):
         return ""
     if not re.search(r"约|大概|左右|\d\s*[-–~～到至]\s*\d", t) and re.search(r"\d", t):
         t = "大约 " + t
@@ -249,7 +269,7 @@ def _parse_critique_json(raw: str) -> dict | None:
     if isinstance(items, str):
         data["items"] = [p.strip() for p in re.split(r"[、，,；;]|和|跟|及", items) if p.strip()]
     elif isinstance(items, list):
-        data["items"] = [str(x).strip() for x in items if str(x).strip()]
+        data["items"] = [s for x in items if (s := _coerce_item(x))]
     else:
         data["items"] = []
     return data

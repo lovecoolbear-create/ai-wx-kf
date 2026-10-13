@@ -192,6 +192,38 @@ def test_render_reads_as_prose_and_keeps_calorie_range():
     assert foods_from_critique(text) == ["焯水绿叶菜", "肠粉或米皮卷"]
 
 
+def test_dict_items_render_as_names_not_repr():
+    """模型把菜写成对象时，客户不能看到 {'name': '鱼'}。"""
+    raw = (
+        '{"items":[{"name":"鱼"},{"item":"青菜"},{"food":"米饭"},'
+        '{"name":"  ","food":"豆腐"},{"other":"汤"},{"name":""},'
+        'null,["nested"],true,2,"蛋"],'
+        '"overall":"","kcal":"大约 400–600 大卡","tip":""}'
+    )
+    text = critique_text_from_model(raw, logged=True)
+    assert text.startswith("已记下这餐，有鱼、青菜、米饭、豆腐、2和蛋。")
+    assert "{" not in text
+    assert "name" not in text
+    assert "True" not in text
+    assert "nested" not in text
+    assert "汤" not in text
+
+
+def test_kcal_without_a_number_is_omitted():
+    text = render_critique_text(items=["鱼"], kcal="看不清", logged=True)
+    assert text == "已记下这餐，有鱼。"
+    assert "大卡" not in text
+    bare = critique_text_from_model(
+        '{"items":["鱼"],"kcal":"大约","overall":"","tip":""}',
+        logged=True,
+    )
+    assert "大约" not in bare
+    assert "大卡" not in bare
+    ranged = render_critique_text(items=["鱼"], kcal="约 500", logged=True)
+    assert "500" in ranged
+    assert "大卡" in ranged
+
+
 def test_model_json_renders_and_prose_is_rejected():
     raw = (
         '{"items":["菜花","猪耳"],"overall":"","kcal":"大约 500–800 大卡，按一个人吃，不是称过",'

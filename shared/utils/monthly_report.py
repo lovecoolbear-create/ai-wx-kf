@@ -47,6 +47,10 @@ def _period_bounds(period: str) -> tuple[datetime, datetime]:
     return start, end
 
 
+# 月均血糖达到这个值时给顾问标记。客户摘要只报数字，不写偏高或复诊。
+_GLUCOSE_AVG_HIGH = 7.0
+
+
 def _trend_text(stats: list[dict]) -> str:
     """血糖只报月均和高低，不判平稳/偏高，也不写复诊或改方案。"""
     bg = next((s for s in stats if s["type"] == "blood_glucose"), None)
@@ -56,6 +60,20 @@ def _trend_text(stats: list[dict]) -> str:
         f"血糖月均 {bg['avg']:.1f} mmol/L"
         f"（最低 {bg['min']:.1f}，最高 {bg['max']:.1f}）。"
     )
+
+
+def advisor_flags(stats: list[dict]) -> list[str]:
+    """顾问侧标记。不进入 summary_text，也不发给客户。"""
+    bg = next((s for s in stats if s.get("type") == "blood_glucose"), None)
+    if bg is None:
+        return []
+    try:
+        avg = float(bg.get("avg"))
+    except (TypeError, ValueError):
+        return []
+    if avg >= _GLUCOSE_AVG_HIGH:
+        return ["monthly_average_high"]
+    return []
 
 
 def generate_monthly_report(session, client: ClientProfile,
@@ -147,6 +165,7 @@ def generate_monthly_report(session, client: ClientProfile,
         "alerts_count": int(alerts_count),
         "stats": stats,
         "summary_text": summary_text,
+        "advisor_flags": advisor_flags(stats),
     }
 
 

@@ -141,6 +141,24 @@ def test_nutrient_followup_uses_session_meal_not_old_breakfast(monkeypatch):
         s.close()
 
 
+def test_empty_followup_fallback_still_names_the_meal(monkeypatch):
+    """点评层和规则兜底都空时，至少说出刚才那顿是什么。"""
+    pipe, understander = _pipe(monkeypatch)
+    meal = "糊状混合物 UNIQUE_OPAQUE"
+    _save_meal(meal, days_ago=0, msgid="opaque")
+
+    def _empty(image_desc, **kwargs):
+        understander.hints.append(image_desc)
+        return ""
+
+    understander.critique_photo = _empty
+    reply = pipe._reply([ASK], KF, USER, "mid-empty-follow")
+    assert understander.hints
+    hint = understander.hints[-1].strip().rstrip("。.!！")
+    assert reply.strip() == f"刚才那顿是{hint}。"
+    assert "UNIQUE_OPAQUE" in reply
+
+
 def test_nutrient_followup_without_session_uses_newest_diet(monkeypatch):
     """会话里没有餐图时，用 recent_diet 最新一条，而不是 90 天里最早的早餐。"""
     pipe, understander = _pipe(monkeypatch)

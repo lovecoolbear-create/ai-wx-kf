@@ -100,6 +100,9 @@ def test_generate_creates_draft(env):
     assert abs(bg["avg"] - 7.85) < 0.01
     assert d.content["alerts_count"] == 1
     assert d.content["checkin_days"] == 1   # 三条记录同刻提交，落同一天
+    assert d.content["advisor_flags"] == ["monthly_average_high"]
+    for word in ("偏高", "平稳", "复诊"):
+        assert word not in d.content["summary_text"]
 
 
 def test_report_preview_renders(env):
@@ -111,6 +114,8 @@ def test_report_preview_renders(env):
     assert "驳回" in resp.text
     assert "指标统计" in resp.text
     assert "7.85" in resp.text              # 血糖均值展示
+    assert "monthly_average_high" in resp.text
+    assert "不会写进发给客户的摘要" in resp.text
     assert "24h" in resp.text or "剩" in resp.text  # 倒计时展示
 
 

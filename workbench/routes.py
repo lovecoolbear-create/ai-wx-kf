@@ -3938,6 +3938,13 @@ def _render_report(t, draft, client, err: str = "") -> str:
     alerts = data.get("alerts_count", 0)
     checkin = data.get("checkin_days", 0)
     total = data.get("total_records", 0)
+    advisor_note = ""
+    if "monthly_average_high" in (data.get("advisor_flags") or []):
+        advisor_note = (
+            '<div class="meta" style="margin:10px 0;padding:8px 12px;'
+            'background:#fff6e5;border-radius:8px">'
+            "顾问标记：月均血糖偏高（monthly_average_high）。"
+            "只在审核页显示，不会写进发给客户的摘要。</div>")
     if stats:
         srows = ""
         for s in stats:
@@ -3990,6 +3997,7 @@ def _render_report(t, draft, client, err: str = "") -> str:
       </div>
     </div>
     {err_html}
+    {advisor_note}
     <div class="card"><h2>指标统计</h2>{stable}</div>
     <div class="card"><h2>审核与发布</h2>{actions}</div>
     """
