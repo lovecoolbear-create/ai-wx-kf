@@ -48,16 +48,14 @@ def _period_bounds(period: str) -> tuple[datetime, datetime]:
 
 
 def _trend_text(stats: list[dict]) -> str:
-    """基于血糖均值给一句确定性趋势描述（阈值规则，不依赖 AI）"""
+    """血糖只报月均和高低，不判平稳/偏高，也不写复诊或改方案。"""
     bg = next((s for s in stats if s["type"] == "blood_glucose"), None)
     if bg is None:
-        return "本月未见血糖记录，建议保持规律打卡。"
-    avg = bg["avg"]
-    if avg < 7.0:
-        return f"血糖控制平稳（月均 {avg:.1f} mmol/L），请继续保持。"
-    if avg <= 10.0:
-        return f"血糖略偏高（月均 {avg:.1f} mmol/L），建议关注饮食与运动。"
-    return f"血糖明显偏高（月均 {avg:.1f} mmol/L），建议尽快复诊调整方案。"
+        return "本月未见血糖记录。"
+    return (
+        f"血糖月均 {bg['avg']:.1f} mmol/L"
+        f"（最低 {bg['min']:.1f}，最高 {bg['max']:.1f}）。"
+    )
 
 
 def generate_monthly_report(session, client: ClientProfile,

@@ -187,8 +187,10 @@ def test_escalate_and_symptom_still_alert():
 
 def test_meal_critique_keeps_seven_sections_and_is_not_mangled():
     text = rule_fallback_critique("白米饭、凉拌猪耳、炒菜花", logged=False)
-    for part in ("看清楚了", "整体评价", "热量", "蛋白质", "几个实在的点", "想改进"):
-        assert part in text
+    assert "这顿有" in text and "大卡" in text
+    assert "猪耳" in text and "菜花" in text
+    for part in ("看清楚了", "整体评价", "热量估算", "蛋白质", "几个实在的点", "想改进"):
+        assert part not in text
     assert "减脂" not in text and "稳血糖" not in text and "增肌" not in text
     long = text if len(text) > 280 else text + ("。" * 80)
     d = decide_client_send(
@@ -223,7 +225,7 @@ def test_meal_critique_keeps_seven_sections_and_is_not_mangled():
     r = _gate().run("总结营养素", locked, thin)
     assert r.action == GateAction.ALLOW
     assert "PROFILE_INCOMPLETE" not in r.alerts
-    assert "看清楚了" in r.reply
+    assert r.reply == text
 
 
 # ---------- A18 / R2 ----------

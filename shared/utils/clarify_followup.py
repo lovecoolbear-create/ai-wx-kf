@@ -48,8 +48,17 @@ def dialog_excerpt(content: str, *, direction: str = "") -> str:
 
 
 def is_meal_critique(text: str) -> bool:
+    """这条助手消息是不是餐评。新旧两种正文都认。"""
     t = text or ""
-    return "看清楚了" in t or ("热量估算" in t and "整体评价" in t)
+    if "看清楚了" in t or ("热量估算" in t and "整体评价" in t):
+        return True
+    if "已记下这餐，有" in t or "刚才那顿是" in t:
+        return True
+    if "这顿有" in t and "大卡" in t:
+        return True
+    if "已记下这餐" in t and "大卡" in t:
+        return True
+    return False
 
 
 # 纠错/餐次/分量的短回执不是新的记账种类，要继续往前看上一顿
@@ -78,7 +87,9 @@ def last_logged_kind(history: list) -> str | None:
             continue
         if is_meal_critique(content) or ("已记下" in content and re.search(r"这餐|饮食", content)):
             return "diet"
-        if re.search(r"已记下这次运动|从照片看", content) and "建议" in content:
+        if "已记下这次运动" in content:
+            return "exercise"
+        if "从照片看" in content and "建议" in content:
             return "exercise"
         if "已记下" in content:
             if re.search(r"骑|跑|游|走|练|健身|运动", content):

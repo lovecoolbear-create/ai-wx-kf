@@ -1,12 +1,12 @@
 """健康相关图片点评：路由只分大类，内容交给模型（不靠你逐图定规则）。
 
-- scene=meal：认得出的食物、大致热量、一两句总评，建议可选
-- scene=exercise：健身/运动场景（强度、恢复、姿势可见信息）
-- scene=other：轻量生活方式反馈
+模型只回 JSON（items / overall / kcal / tip）。代码拼成客户看到的话：
+记下了什么、认得出什么、大约热量、可选一句。不出现分段标题。
 不诊断、不改药。
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Optional
 
@@ -37,19 +37,13 @@ _STARCH = (
     "米饭", "白饭", "米饭", "面", "馒头", "包子", "饼", "粉", "粥", "土豆",
     "红薯", "玉米", "年糕", "米粉", "面条",
 )
-_OILY = (
-    "炸", "红烧", "糖醋", "肥肠", "五花", "猪耳", "油焖", "干锅", "回锅",
-    "茄子",  # 吸油
-)
 _SOUP = ("汤", "羹", "粥")
-_FRUIT = ("水果", "苹果", "香蕉", "橙", "莓", "葡萄", "梨", "桃", "瓜")
-_WHOLE = ("糙米", "燕麦", "藜麦", "玉米", "红薯", "紫薯", "全麦", "杂粮", "糙米饭")
 
-# 哈佛健康餐盘口径的 211：用手掌/拳头估量，不按盘面百分比硬套
-PLATE_211 = (
-    "211餐盘（哈佛健康餐盘）：2拳蔬菜、1拳（约一掌）蛋白质、1拳全谷物；"
-    "水果适量、不拿水果代替蔬菜；用好油（少油炸少肥腻）；多喝水。"
-    "白米饭/精制面算主食但不是全谷物，要点出并建议减量或换成杂粮。"
+_SECTION_LABEL = re.compile(
+    r"^(?:这顿我看清楚了|刚才那顿我记得|整体评价|热量估算(?:（[^）]*）)?|建议)\s*[:：]\s*"
+)
+_SECTION_LABEL_ANY = re.compile(
+    r"(?:这顿我看清楚了|刚才那顿我记得|整体评价|热量估算(?:（[^）]*）)?|建议)\s*[:：]\s*"
 )
 
 
@@ -96,49 +90,221 @@ def with_photo_auto(shadow_data: Optional[dict], enabled: bool = True) -> dict:
     return data
 
 
+def _dated_reading(label: str, blob: dict | None, *, default_unit: str = "") -> str | None:
+    """指标原样事实。有记录日就带上，不把读数叫成「近期」。"""
+    if not isinstance(blob, dict) or blob.get("latest") in (None, ""):
+        return None
+    unit = str(blob.get("unit") or default_unit or "")
+    when = str(blob.get("latest_on") or "").strip()
+    text = f"{label} {blob.get('latest')}{unit}".strip()
+    if when:
+        text += f"（记录于 {when}）"
+    return text
+
+
 def profile_focus_lines(
     *,
     tags: list | None = None,
     meds: list | None = None,
     health: dict | None = None,
 ) -> list[str]:
-    """运动图和规则兜底用的侧重点。餐图 LLM 不走这里，避免写成该批评什么。"""
+    """运动图用的档案事实。只留原样标签、指标和用药红线，不写该怎么吃。"""
     tags = [str(t) for t in (tags or []) if t]
     meds = [str(m) for m in (meds or []) if m]
     health = health or {}
     metrics = health.get("metrics") or {}
     lines: list[str] = []
-
-    tag_blob = " ".join(tags)
-    if any(k in tag_blob for k in ("糖尿", "血糖", "糖耐", "代谢")):
-        lines.append("关注餐后血糖：主食分量、进餐顺序（汤→菜→肉→主食）、少油炸")
-    if any(k in tag_blob for k in ("血压", "高血")):
-        lines.append("关注血压：少盐少酱料、控制肥腻与加工肉")
-    if any(k in tag_blob for k in ("血脂", "肥胖", "减重", "超重")):
-        lines.append("关注体重/血脂：控制油脂与主食分量，多嚼慢咽蔬菜")
-    if any(k in tag_blob for k in ("尿酸", "痛风")):
-        lines.append("关注尿酸：内脏/浓汤适量，多喝白水，配足蔬菜")
-
-    bg = metrics.get("blood_glucose") or {}
-    if bg.get("latest") and not any("血糖" in x for x in lines):
-        lines.append(
-            f"近期有血糖记录（最近 {bg.get('latest')}{bg.get('unit') or 'mmol/L'}），"
-            "点评偏向稳餐后血糖的吃法"
-        )
-    wt = metrics.get("weight") or {}
-    if wt.get("latest") and not any("体重" in x for x in lines):
-        lines.append(f"档案有体重记录（最近 {wt.get('latest')}kg）")
-
+    if tags:
+        lines.append("标签 " + "、".join(tags))
+    for key, label, unit in (
+        ("blood_glucose", "血糖", "mmol/L"),
+        ("blood_pressure", "血压", "mmHg"),
+        ("weight", "体重", "kg"),
+    ):
+        fact = _dated_reading(label, metrics.get(key) or {}, default_unit=unit)
+        if fact and not any(label in x for x in lines):
+            lines.append(fact)
     if meds:
         lines.append("有在服药物：只给饮食生活方式建议，不评价、不调整用药")
-
-    if not lines:
-        lines.append("先按盘里实际的菜点评；211餐盘只作附加对照。不确定处写「从照片看」")
     return lines[:4]
 
 
 def _hits(desc: str, words: tuple[str, ...]) -> list[str]:
     return [w for w in words if w in (desc or "")]
+
+
+def _strip_label(text: str) -> str:
+    return _SECTION_LABEL.sub("", (text or "").strip()).strip()
+
+
+def _sentence(text: str) -> str:
+    t = _strip_label(text)
+    if not t:
+        return ""
+    if t[-1] not in "。！？…":
+        t += "。"
+    return t
+
+
+def _join_items(items: list[str] | None) -> str:
+    clean: list[str] = []
+    for raw in items or []:
+        s = _strip_label(str(raw)).strip("，,。 ")
+        if not s or s in ("肉", "猪", "汤", "菜") or s in clean:
+            continue
+        clean.append(s)
+    if not clean:
+        return ""
+    if len(clean) == 1:
+        return clean[0]
+    return "、".join(clean[:-1]) + "和" + clean[-1]
+
+
+def _kcal_sentence(kcal: str) -> str:
+    """热量必须是大约或区间，不能落成精确个位。"""
+    t = _strip_label(kcal)
+    t = re.sub(r"^(热量)\s*[:：]\s*", "", t).strip()
+    if not t:
+        return ""
+    if not re.search(r"约|大概|左右|\d\s*[-–~～到至]\s*\d", t) and re.search(r"\d", t):
+        t = "大约 " + t
+    if "大卡" not in t and re.search(r"\d", t):
+        t += " 大卡"
+    return _sentence(t)
+
+
+def render_critique_text(
+    *,
+    items: list[str] | None = None,
+    overall: str = "",
+    kcal: str = "",
+    tip: str = "",
+    logged: bool = True,
+    followup: bool = False,
+    scene: Scene = "meal",
+) -> str:
+    """把结构化字段拼成客户看到的话。不写分段标题。"""
+    scene = scene if scene in ("meal", "exercise", "other") else "meal"
+    if scene == "exercise":
+        seen = _join_items(items) or _strip_label(overall)
+        parts = []
+        if logged:
+            parts.append("已记下这次运动。")
+        if seen:
+            parts.append(_sentence(seen))
+        extra = _sentence(tip)
+        if extra:
+            parts.append(extra)
+        return _SECTION_LABEL_ANY.sub("", "\n".join(parts)).strip()
+    if scene == "other":
+        body = _sentence(overall or tip or "和健康相关的信息有限")
+        head = "已收到这张图。" if logged else ""
+        ask = "若要记账，直接说是饮食还是运动。"
+        return "\n".join(p for p in (head, body, ask) if p).strip()
+
+    dishes = _join_items(items)
+    parts: list[str] = []
+    if logged and not followup:
+        parts.append(f"已记下这餐，有{dishes}。" if dishes else "已记下这餐。")
+    elif followup:
+        if logged:
+            parts.append("已记下这餐。")
+        if dishes:
+            parts.append(f"刚才那顿是{dishes}。")
+    elif dishes:
+        parts.append(f"这顿有{dishes}。")
+    elif logged:
+        parts.append("已记下这餐。")
+    kcal_s = _kcal_sentence(kcal)
+    if kcal_s:
+        parts.append(kcal_s)
+    overall_s = _sentence(overall)
+    if overall_s:
+        parts.append(overall_s)
+    tip_s = _sentence(tip)
+    if tip_s:
+        parts.append(tip_s)
+    text = _SECTION_LABEL_ANY.sub("", "\n".join(parts)).strip()
+    return text
+
+
+def _parse_critique_json(raw: str) -> dict | None:
+    t = (raw or "").strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```(?:json)?\s*", "", t)
+        t = re.sub(r"\s*```$", "", t).strip()
+    try:
+        data = json.loads(t)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", t, re.S)
+        if not m:
+            return None
+        try:
+            data = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(data, dict):
+        return None
+    items = data.get("items")
+    if isinstance(items, str):
+        data["items"] = [p.strip() for p in re.split(r"[、，,；;]|和|跟|及", items) if p.strip()]
+    elif isinstance(items, list):
+        data["items"] = [str(x).strip() for x in items if str(x).strip()]
+    else:
+        data["items"] = []
+    return data
+
+
+def critique_text_from_model(
+    raw: str,
+    *,
+    logged: bool = True,
+    followup: bool = False,
+    scene: Scene = "meal",
+) -> str:
+    """模型 JSON → 客户正文。不是 JSON 就返回空，调用方走薄兜底，不把旧分段原文发出去。"""
+    data = _parse_critique_json(raw)
+    if not data:
+        return ""
+    text = render_critique_text(
+        items=data.get("items") or [],
+        overall=str(data.get("overall") or ""),
+        kcal=str(data.get("kcal") or ""),
+        tip=str(data.get("tip") or ""),
+        logged=logged,
+        followup=followup,
+        scene=scene if scene in ("meal", "exercise", "other") else "meal",
+    )
+    if len(text) > 640:
+        text = text[:637] + "…"
+    return text
+
+
+def _recognized_dishes(desc: str) -> list[str]:
+    """从描述里抽出认得出的菜名。不评价油、主食或蛋白质够不够。"""
+    named_meal = re.search(r"客户更正后的这餐[:：]\s*([^。\n]+)", desc or "")
+    if named_meal:
+        dish = named_meal.group(1).strip()
+        return [dish] if dish else []
+    # 「米饭」嵌在「糙米饭」里不是另一碗白米饭
+    plain_rice = bool(
+        re.search(r"(?<![糙杂全])米饭", desc or "")
+        or "白饭" in (desc or "")
+        or "白米饭" in (desc or "")
+    )
+    def take(words: tuple[str, ...], n: int) -> list[str]:
+        out: list[str] = []
+        for w in _hits(desc, words):
+            if w in ("肉", "猪", "汤", "菜") or w in out:
+                continue
+            if w == "米饭" and not plain_rice:
+                continue
+            out.append(w)
+            if len(out) >= n:
+                break
+        return out
+
+    return take(_VEG, 3) + take(_PROTEIN, 2) + take(_STARCH, 1) + take(_SOUP, 1)
 
 
 def rule_fallback_critique(
@@ -149,162 +315,28 @@ def rule_fallback_critique(
     scene: Scene = "meal",
     followup: bool = False,
 ) -> str:
-    """无 LLM 时的薄兜底；meal 按认菜+总评+大概热量，exercise 只点活动与恢复。"""
+    """无 LLM 时的薄兜底：记下了、认得出的菜、大约热量。不开油/主食/蛋白质的方子。"""
     if scene == "exercise":
-        return _rule_fallback_exercise(meal_desc, focus=focus, logged=logged)
+        return _rule_fallback_exercise(meal_desc, logged=logged)
     if scene == "other":
-        head = "已收到这张图。" if logged else "从照片看，"
-        return head + "和健康相关的信息有限；若要记账，直接说是饮食还是运动就行。"
-    desc = (meal_desc or "").strip() or "这餐"
-    # 更正后重算只认客户改过的菜名，避免「糙米饭」又被关键字收成「米饭」
-    named_meal = re.search(r"客户更正后的这餐[:：]\s*([^。\n]+)", desc)
-    veg = _hits(desc, _VEG)
-    protein = _hits(desc, _PROTEIN)
-    starch = _hits(desc, _STARCH)
-    oily = _hits(desc, _OILY)
-    soup = _hits(desc, _SOUP)
-    # 「米饭」嵌在「糙米饭」里不是白米饭，不另算一碗白饭的热量
-    plain_rice = bool(re.search(r"(?<![糙杂全])米饭", desc) or "白饭" in desc or "白米饭" in desc)
-
-    if named_meal:
-        dish = named_meal.group(1).strip() or "这几盘菜"
-    else:
-        named = []
-        for group in (veg[:3], protein[:2], starch[:1], soup[:1]):
-            named.extend(group)
-        # 去重保序；丢掉「肉/猪/汤」这种过宽的字
-        seen = []
-        for n in named:
-            if n in ("肉", "猪", "汤", "菜") or n in seen:
-                continue
-            if n == "米饭" and not plain_rice:
-                continue
-            seen.append(n)
-        dish = "、".join(seen) if seen else "这几盘菜"
-    parts: list[str] = []
-    if logged:
-        parts.append("已记下这餐。")
-    head = "刚才那顿我记得：" if followup else "这顿家常饭我看清楚了："
-    parts.append(f"{head}{dish}。")
-
-    oily_hit = bool(oily)
-    collagen = any(k in desc for k in ("猪耳", "肥肠", "猪皮", "蹄"))
-    quality = [p for p in protein if p not in ("猪耳", "肉")]
-    if oily_hit and not quality:
-        verdict = "家常水平可以，但不算清淡健康餐，也算不上高蛋白。"
-    elif oily_hit:
-        verdict = "菜有了，但油或肥肉偏多，不能直接算健康餐。"
-    elif not protein:
-        verdict = "蔬菜还行，蛋白质偏少。"
-    else:
-        verdict = "家常搭配清楚，按你的目标再收一收油和主食就更好。"
-    parts.append(f"整体评价：{verdict}")
-
-    kcal_lines = ["热量估算（大概值，按一个人吃各来一些，不是把整桌精确称过）："]
-    if plain_rice:
-        kcal_lines.append("· 米饭一小碗：约 150–200 大卡")
-    if collagen:
-        kcal_lines.append("· 猪耳/肥腻部位：约 150–250 大卡，主要是皮和油")
-    elif protein:
-        kcal_lines.append(f"· {'、'.join(protein[:2])}：约 120–200 大卡")
-    if oily and not collagen:
-        kcal_lines.append(f"· {'、'.join(oily[:2])}：吸油，约 150–250 大卡")
-    if soup:
-        kcal_lines.append("· 清汤一碗：约 30–50 大卡")
-    if len(kcal_lines) == 1:
-        kcal_lines.append("· 图里分量看不清，先不拆到每一盘")
-    kcal_lines.append("· 整顿下来常常落在大约 500–800 大卡，只作量级，不是实验室数字")
-    parts.append("\n".join(kcal_lines))
-
-    if collagen and not any(x in desc for x in ("鸡胸", "鱼", "蛋", "瘦肉", "虾")):
-        protein_line = (
-            "蛋白质：看着有肉，但猪耳这类主要是胶原蛋白，氨基酸不全，"
-            "不太能算健身说的优质蛋白。真正常吃的瘦肉、蛋、鱼这桌不多。"
-        )
-    elif protein:
-        protein_line = f"蛋白质：看到{'、'.join(protein[:2])}。分量如果不大，这餐蛋白仍然偏少。"
-    else:
-        protein_line = "蛋白质：这餐几乎没看到瘦肉、蛋或鱼，偏少。"
-    parts.append(protein_line)
-
-    slots = []
-    if oily_hit:
-        slots.append(f"油偏多：{'、'.join(oily[:2])}容易把脂肪吃高")
-    if any(k in desc for k in ("腊", "酱", "卤", "咸")) or "猪耳" in desc:
-        slots.append("盐偏多：凉拌、卤味、腊肉的调料通常是钠")
-    if veg:
-        slots.append(f"优点也有：蔬菜看到{'、'.join(veg[:3])}" + ("，汤也清淡" if soup else ""))
-    elif soup:
-        slots.append("优点：有一碗清汤，负担比浓汤小")
-    if not slots:
-        slots.append("先按盘里实际的菜看，不硬夸")
-    parts.append("几个实在的点：\n" + "\n".join(f"· {s}" for s in slots[:3]))
-
-    swaps = []
-    if "油豆腐" in desc or "炸" in desc:
-        swaps.append("油豆腐或油炸换成普通豆腐、蛋或瘦肉")
-    if collagen:
-        swaps.append("猪耳少夹几块，换成瘦肉或鱼")
-    if oily_hit:
-        swaps.append("炒菜时油少放一勺")
-    if plain_rice:
-        swaps.append("米饭先盛小半碗，先吃菜")
-    if not swaps:
-        swaps.append("下一顿加一份蛋或瘦肉，油继续收着")
-    parts.append("想改进的话，先动最明显的两三处：\n" + "\n".join(
-        f"· {s}" for s in swaps[:3]))
-    # 收尾不写死「减脂还是稳血糖」。有档案侧重点就不再问目标。
-    text = "\n\n".join(parts)
-    if len(text) > 900:
-        text = text[:897] + "…"
-    return text
-
-
-def _plate_211_addon(desc: str) -> str:
-    """211 餐盘是附加对照，不替换上面的按菜点评。"""
-    veg = _hits(desc, _VEG)
-    protein = _hits(desc, _PROTEIN)
-    fruit = _hits(desc, _FRUIT)
-    whole = _hits(desc, _WHOLE)
-    refined = bool(_hits(desc, _STARCH) or "饭" in desc or "面" in desc) and not whole
-    lines = ["对照211餐盘（附加）"]
-    lines.append("· 蔬菜约2拳" + (f"：看到{'、'.join(veg[:2])}" if veg else "：这餐偏少"))
-    lines.append("· 蛋白约1拳" + (f"：看到{'、'.join(protein[:2])}" if protein else "：这餐偏少"))
-    if whole:
-        lines.append(f"· 全谷物约1拳：{'、'.join(whole[:2])}")
-    elif refined:
-        lines.append("· 全谷物约1拳：白米饭是精制主食，不是全谷物")
-    else:
-        lines.append("· 全谷物约1拳：图里不明显")
-    if fruit:
-        lines.append(f"· 水果适量：{'、'.join(fruit[:2])}，不要拿来代替蔬菜")
-    else:
-        lines.append("· 水果：这餐没看到，适量即可")
-    lines.append("· 用好油、多喝水")
-    return "\n".join(lines)
+        return render_critique_text(logged=logged, scene="other")
+    desc = (meal_desc or "").strip()
+    items = _recognized_dishes(desc)
+    # 认得出菜才给一个量级；没有菜名就不编一个总热量。
+    kcal = "大约 500–800 大卡，按一个人吃来估，不是称过" if items else ""
+    return render_critique_text(
+        items=items, kcal=kcal, logged=logged, followup=followup, scene="meal",
+    )
 
 
 def _rule_fallback_exercise(
     desc: str,
     *,
-    focus: list[str] | None = None,
     logged: bool = True,
 ) -> str:
     d = (desc or "").strip() or "这次运动"
     short = d if len(d) <= 48 else d[:48] + "…"
-    parts = []
-    if logged:
-        parts.append("已记下这次运动。")
-    parts.append(f"从照片看\n· {short}")
-    tips = ["动作不舒服就减一点重量或组数，别硬撑"]
-    if any("血糖" in f or "餐后" in f for f in (focus or [])):
-        tips.append("若刚练完，可留意后续血糖波动并记一笔")
-    if any("血压" in f for f in (focus or [])):
-        tips.append("憋气用力时放慢节奏，感觉头晕就停下休息")
-    tips.append("练后补水、拉伸，比多拍一张更有用")
-    parts.append("建议\n" + "\n".join(f"· {t}" for t in tips[:3]))
-    text = "\n\n".join(parts)
-    return text[:417] + "…" if len(text) > 420 else text
+    return render_critique_text(items=[short], logged=logged, scene="exercise")
 
 
 def _meal_profile_facts(
@@ -325,10 +357,16 @@ def _meal_profile_facts(
     med_s = [str(m).strip() for m in (meds or []) if str(m).strip()]
     if med_s:
         facts.append("在用 " + "、".join(med_s[:8]))
-    bg = (health.get("metrics") or {}).get("blood_glucose") or {}
-    if bg.get("latest"):
-        unit = bg.get("unit") or ""
-        facts.append(f"近期血糖 {bg.get('latest')}{unit}")
+        facts.append("有在服药物：只给饮食生活方式建议，不评价、不调整用药")
+    metrics = health.get("metrics") or {}
+    for key, label in (
+        ("blood_glucose", "血糖"),
+        ("blood_pressure", "血压"),
+        ("weight", "体重"),
+    ):
+        fact = _dated_reading(label, metrics.get(key) or {})
+        if fact:
+            facts.append(fact)
     return facts
 
 
@@ -348,9 +386,9 @@ def build_critique_user_payload(
     else:
         focus = profile_focus_lines(tags=tags, meds=meds, health=health)
     frameworks = {
-        "meal": "按四段写：这顿我看清楚了、整体评价、热量估算、可选一句只针对这一餐的建议。",
-        "exercise": "可见活动类型/强度线索 + 恢复与安全（不编造未出现的组数重量）",
-        "other": "仅基于可见信息的轻量健康相关反馈",
+        "meal": "只填 JSON 的 items、overall、kcal、tip。kcal 用约或区间。",
+        "exercise": "items 写看得见的活动。不要编组数或重量。",
+        "other": "overall 一句。items 与 kcal 可空。",
     }
     # 餐图细描述大约 150～400 字；多图拼在一起后仍要留给点评，不能卡在 400
     desc = (meal_desc or "").strip()[:1200]
@@ -362,9 +400,10 @@ def build_critique_user_payload(
         "tags": list(tags or []),
         "meds": list(meds or [])[:8],
         "recent_metrics_hint": _metric_hint(health),
+        "as_of": str((health or {}).get("as_of") or ""),
         "already_logged": bool(logged),
         "framework": frameworks[scene],
-        "followup": bool(followup),  # 追问旧餐、无新图：开头用"刚才那顿我记得"
+        "followup": bool(followup),
     }
 
 
@@ -377,35 +416,26 @@ def _metric_hint(health: dict | None) -> str:
         ("blood_pressure", "血压"),
         ("weight", "体重"),
     ):
-        st = m.get(key) or {}
-        if st.get("latest"):
-            unit = st.get("unit") or ""
-            bits.append(f"{label}最近{st['latest']}{unit}")
-    return "；".join(bits) if bits else "暂无近期指标"
+        fact = _dated_reading(label, m.get(key) or {})
+        if fact:
+            bits.append(fact)
+    return "；".join(bits) if bits else "暂无指标记录"
 
 
 PHOTO_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的图片点评搭子（非医生，不诊断、不改药）。
 
-只按 image_description 里有的内容写，不编没看到的菜、重量、组数或时长。热量用「约」和一个区间。
+只输出一个 JSON 对象，不要 markdown，不要其它文字：
+{"items":[],"overall":"","kcal":"","tip":""}
 
-meal 按这四段写，顺序不变，段与段之间空一行：
-（already_logged 为 true 时，第一行可写「已记下这餐。」）
-这顿我看清楚了：这一餐认得出的食物
-整体评价：一两句
-热量估算：每样大约多少大卡，最后给这一餐的大约总区间
-（可选）一句只针对这一餐的建议
+- items：这张图里认得出的食物，或看得见的活动。没有就 []。不要编没看到的菜、重量、组数或时长。
+- overall：可空。有内容也只是一句，不要加小标题。
+- kcal：meal 时写这一餐的大约总区间，必须含「约」或数字区间，并写明按一个人吃、不是称过。看不清或不是餐就 ""。
+- tip：可空。有就一句，只针对这一餐或这一次。不要列清单。
 
-followup 为 true 时，食物那一段用「刚才那顿我记得：」，不要写「这顿我看清楚了」。
-
-exercise：
-从照片看
-· …
-建议
-· …
-
-other：一两句。若要记账，问是饮食还是运动。
-
-换行分段。不要用 #，不要表格。只输出正文。"""
+禁止诊断、改药、承诺疗效，禁止把指标说成正常、危险或达标。
+profile_focus、recent_metrics_hint 里的日期是记录日，对照 as_of 判断新旧；不要把较早的读数说成近期。
+followup 为 true 时不要写「已记下」。
+不要输出分段标题。"""
 
 # 兼容旧 import 名
 MEAL_CRITIQUE_SYSTEM = PHOTO_CRITIQUE_SYSTEM

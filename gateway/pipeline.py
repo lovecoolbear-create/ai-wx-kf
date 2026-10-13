@@ -1877,33 +1877,34 @@ class KfPipeline:
                         logger.info("餐图先分析再问记 -> %s", external_userid[:8])
                         return reply
 
-            # 餐食/运动记账：短回执升级为档案向点评；并记下自动分析偏好
+            # 餐图点评只走点评层。理解层草稿再长也不直发，
+            # 否则旧的长分段会在「未点名要分析且草稿≥80字」时漏给客户。
             u_only = user_text_only(texts) or text
             self._maybe_enable_photo_auto(clients, profile, u_only)
             if (result.output is not None
                     and image_lines(texts)
                     and desc_suggests_diet(texts)
-                    and result.output.extracted_data.diet
-                    and (wants_photo_analysis(u_only)
-                         or len((result.output.draft_reply or "").strip()) < 80)):
-                # 点评吃完整识图文本。理解层抽出的菜名往往过短，不能拿来覆盖描述。
-                seen = critique_image_text(texts)
-                if not seen:
-                    item0 = result.output.extracted_data.diet[0]
-                    seen = (getattr(item0, "item", None)
-                            or diet_hint_from_texts(texts))
-                result.output.intent = Intent.INPUT
-                result.output.qa_subtype = None
-                result.output.clarification_needed = False
-                result.output.draft_reply = self._compose_photo_critique(
-                    seen, profile, health, logged=True, scene="meal")
-                result.output.reply_lock = "meal_critique"
+                    and result.output.extracted_data.diet):
+                # 前面的餐次配图分支已经点评过就不再打第二次模型。
+                # 理解层自己写的长草稿没有这把锁，这里仍会换成点评层。
+                if getattr(result.output, "reply_lock", None) != "meal_critique":
+                    seen = critique_image_text(texts)
+                    if not seen:
+                        item0 = result.output.extracted_data.diet[0]
+                        seen = (getattr(item0, "item", None)
+                                or diet_hint_from_texts(texts))
+                    result.output.intent = Intent.INPUT
+                    result.output.qa_subtype = None
+                    result.output.clarification_needed = False
+                    result.output.draft_reply = self._compose_photo_critique(
+                        seen, profile, health, logged=True, scene="meal")
+                    result.output.reply_lock = "meal_critique"
+                    logger.info("餐图点评增强 -> %s", external_userid[:8])
                 # 菜名清单随记录落库：客户后续「白的是X」按项替换，健康本按项展示
                 from shared.utils.meal_correction import foods_from_critique
                 _foods = foods_from_critique(result.output.draft_reply)
-                if _foods:
+                if _foods and not result.output.extracted_data.diet[0].foods:
                     result.output.extracted_data.diet[0].foods = _foods
-                logger.info("餐图点评增强 -> %s", external_userid[:8])
             if (result.output is not None
                     and image_lines(texts)
                     and desc_suggests_exercise(texts)
@@ -2428,7 +2429,7 @@ class KfPipeline:
         followup: bool = False,
     ) -> str:
         """LLM 点评优先；失败则薄规则兜底。scene: meal|exercise|other。
-        followup=True 表示追问旧餐（无新图），开头用"刚才那顿我记得"。"""
+        followup=True 表示追问旧餐（无新图），正文用「刚才那顿是…」，不写分段标题。"""
         tags = list(getattr(profile, "tags", None) or [])
         meds = list(getattr(profile, "meds", None) or [])
         health = dict(health or {})

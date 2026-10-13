@@ -60,16 +60,7 @@ class _StubUnderstander:
         self.hints.append(image_desc)
         assert kwargs.get("scene") == "meal"
         assert kwargs.get("logged") is False
-        return (
-            "这顿我看清楚了：" + image_desc + "\n\n"
-            "整体评价：家常可以。\n\n"
-            "热量估算（大概，按一个人吃）：\n"
-            "· 整顿大约 500–700 大卡\n\n"
-            "蛋白质：看这桌实际食材。\n\n"
-            "几个实在的点：\n· 有蔬菜\n\n"
-            "想改进的话：\n· 主食少一半\n\n"
-            "你最近是在控制饮食，还是想增肌？"
-        )
+        return "刚才那顿是" + image_desc + "。\n大约 500–700 大卡。"
 
 
 def _pipe(monkeypatch):
@@ -135,7 +126,8 @@ def test_nutrient_followup_uses_session_meal_not_old_breakfast(monkeypatch):
     assert hint == DINNER
     assert OLD_BREAKFAST not in hint
     assert "虾仁" not in hint
-    assert "看清楚了" in reply
+    assert "刚才那顿是" in reply
+    assert "看清楚了" not in reply
     assert "UNIQUE_DINNER_TAIL" in reply
     assert "虾仁蛋饼" not in reply
 

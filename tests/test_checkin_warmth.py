@@ -51,6 +51,27 @@ def test_no_invent_when_plain_glucose():
     assert "正常" not in reply and "偏高" not in reply
 
 
+def test_exercise_and_glucose_receipts_stay_factual():
+    from shared.schemas.understanding import ExerciseItem
+    exercise = enrich_checkin_reply(
+        base="已记下跑步 5公里。",
+        user_text="跑了5公里，恭喜我",
+        exercise=[ExerciseItem(activity="跑步", distance_text="5公里")],
+        health={"checkin_days_7": 4},
+    )
+    assert exercise == "已记下跑步 5公里。"
+    glucose = enrich_checkin_reply(
+        base="已记下空腹血糖 6.2。",
+        user_text="血糖6.2，恭喜我",
+        metrics=[Metric(type="blood_glucose", value=6.2, unit="mmol/L")],
+        health={"checkin_days_7": 5},
+    )
+    assert glucose == "已记下空腹血糖 6.2。"
+    for canned in ("很扎实", "动起来就很棒", "点赞", "坚持测", "这份用心", "节奏不错"):
+        assert canned not in exercise
+        assert canned not in glucose
+
+
 def test_advice_reply_not_appended_exercise_tip():
     from shared.schemas.understanding import ExerciseItem
     advice = (

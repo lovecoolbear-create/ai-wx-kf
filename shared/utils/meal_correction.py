@@ -56,7 +56,9 @@ _KINSHIP = (
     "哥哥", "姐姐", "弟弟", "妹妹", "公公", "婆婆", "岳父", "岳母", "媳妇",
     "家人", "别人",
 )
-_MEAL_CRITIQUE_MARK = re.compile(r"看清楚了|我记得|已记下这餐|热量估算")
+_MEAL_CRITIQUE_MARK = re.compile(
+    r"看清楚了|我记得|已记下这餐|热量估算|刚才那顿是|这顿有"
+)
 
 
 def is_eater_not_dish(name: str) -> bool:
@@ -158,13 +160,28 @@ def _split_foods(line: str) -> list[str]:
 
 
 def foods_from_critique(text: str) -> list[str]:
-    """从餐评「这顿我看清楚了：A、B。」/「刚才那顿我记得：A、B。」取菜名。"""
-    m = re.search(r"(?:看清楚了|我记得)[:：]\s*([^\n。]+)", text or "")
-    if not m:
-        return []
-    line = m.group(1)
-    # 「A、B或C」：「或」是同一样的不同猜测，保留为一项
-    return _split_foods(line)
+    """从餐评里取菜名。
+
+    新正文是「已记下这餐，有A和B。」/「刚才那顿是A、B。」/「这顿有A、B。」。
+    旧正文「看清楚了：A、B」仍认，历史消息不用重写。
+    """
+    t = text or ""
+    patterns = (
+        r"(?:看清楚了|我记得)[:：]\s*([^\n。]+)",
+        r"已记下这餐，有([^。\n]+)",
+        r"刚才那顿是([^。\n]+)",
+        r"这顿有([^。\n]+)",
+    )
+    for pat in patterns:
+        m = re.search(pat, t)
+        if not m:
+            continue
+        line = m.group(1)
+        # 「A、B或C」：「或」是同一样的不同猜测，保留为一项
+        foods = _split_foods(line)
+        if foods:
+            return foods
+    return []
 
 
 def _push_dish(out: list[str], text: str) -> None:
@@ -221,6 +238,10 @@ def foods_from_latest_meal_critique(history) -> list[str]:
             continue
         content = getattr(m, "content", "") or ""
         if not _MEAL_CRITIQUE_MARK.search(content):
+            continue
+        # 「这顿有点咸」不是菜名清单；新正文里的「这顿有」会同时写着大卡。
+        if ("这顿有" in content and "大卡" not in content
+                and "看清楚了" not in content and "已记下这餐，有" not in content):
             continue
         return foods_from_critique(content)
     return []
