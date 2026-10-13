@@ -80,6 +80,8 @@ logger = logging.getLogger("pipeline")
 
 # 连发体检图合并窗口：窗口内后续 lab_report 并入同一挂起包/草稿；
 # 只发一次「稍等」，窗口安静且评估落定后再发一次档案链接。
+# 同一报告身份（metrics_fp + exam_date + history_report_id）已发过链接后，
+# 即使再开一个合并窗口，也不清已发标记、不重复稍等、不重发链接。
 LAB_REPORT_COALESCE_SEC = 120
 # 同一客户短时重复上传同一张图（media_id / 内容 sha1）跳过 OCR
 LAB_REPORT_IMAGE_DEDUP_SEC = 20 * 60
@@ -233,8 +235,10 @@ class KfPipeline:
         self._recent_lab_report_wait: dict[tuple[str, str], float] = {}
         # 连发窗口内最近一页到达时间（用于安静后再发链接）
         self._lab_report_last_page: dict[tuple[str, str], float] = {}
-        # 本窗口已发过档案链接：{(open_kfid, uid): metrics_fp}
-        self._lab_report_link_sent: dict[tuple[str, str], str] = {}
+        # 已发过档案链接的报告身份：
+        # {(open_kfid, uid): (metrics_fp, exam_date, history_report_id)}
+        # 身份未变不因新窗口重发；变了才允许再发一次。
+        self._lab_report_link_sent: dict[tuple[str, str], tuple[str, str, str]] = {}
         # 链接发送 settle 代数，后到页会作废前一次 settle
         self._lab_report_settle_gen: dict[tuple[str, str], int] = {}
         # 图片去重缓存：key -> (expire_ts, extraction.model_dump())
@@ -599,23 +603,39 @@ class KfPipeline:
                     and last_page is not None
                     and (now - last_page) < gap_limit
                 )
+                link_id = self._report_link_identity(payload)
+                sent_id = self._lab_report_link_sent.get(key)
+                same_link = bool(sent_id) and sent_id == link_id
                 if not in_window:
-                    # 新窗口：先回「稍等」，链接等评估落定后再发
+                    # 新窗口：先回「稍等」，链接等评估落定后再发。
+                    # 报告身份未变（指标指纹 / 体检日 / 历次报告 id）时保留已发标记，
+                    # 避免 ≥120s 停顿后再发一条相同档案链接。
                     self._recent_lab_report_wait[key] = now
                     self._recent_lab_report_ack[key] = now  # 兼容旧字段
-                    self._lab_report_link_sent.pop(key, None)
-                    self._send(open_kfid, external_userid, sm.REPORT_WAIT_ACK)
-                    logger.info(
-                        "体检报告已收，等待评估后再发链接 -> %s metrics=%d fp=%s",
-                        external_userid[:8],
-                        len(payload.get("metrics") or []),
-                        expected_fp)
+                    if same_link:
+                        logger.info(
+                            "同一报告已发过档案链接，新窗口不重复稍等 -> %s id=%s",
+                            external_userid[:8], link_id)
+                    else:
+                        if sent_id:
+                            self._lab_report_link_sent.pop(key, None)
+                        self._send(open_kfid, external_userid, sm.REPORT_WAIT_ACK)
+                        logger.info(
+                            "体检报告已收，等待评估后再发链接 -> %s metrics=%d fp=%s",
+                            external_userid[:8],
+                            len(payload.get("metrics") or []),
+                            expected_fp)
                 else:
                     logger.info(
                         "连发报告已合并草稿，跳过重复等待提示 -> %s metrics=%d fp=%s",
                         external_userid[:8],
                         len(payload.get("metrics") or []),
                         expected_fp)
+                if same_link:
+                    logger.info(
+                        "同一报告指纹已发过链接，跳过重复评估与发送 -> %s id=%s",
+                        external_userid[:8], link_id)
+                    return
                 # 评估 + 窗口安静后发链接（单飞；指纹未变且已有评估则跳过重跑）
                 asyncio.create_task(
                     self._assess_and_settle_report_link(
@@ -2889,16 +2909,26 @@ class KfPipeline:
             summary=summary,
             new_client=new_client)
 
+    @staticmethod
+    def _report_link_identity(payload: dict | None) -> tuple[str, str, str]:
+        """同一上传/检查的链接去重键：指标指纹 + 体检日 + 历次报告 id。"""
+        from ai_platform.understand.report_ocr import metrics_fingerprint
+        payload = payload or {}
+        fp = (payload.get("metrics_fp")
+              or metrics_fingerprint(payload.get("metrics") or []))
+        exam = str(payload.get("exam_date") or "").strip()
+        hid = payload.get("history_report_id")
+        hid_s = "" if hid in (None, "") else str(hid)
+        return (str(fp or ""), exam, hid_s)
+
     async def _send_report_link_if_ready(
             self, open_kfid: str, external_userid: str,
             expected_fp: str = "", prefill_who: str | None = None,
             summary: str = "已识别主要指标",
             new_client: bool = False) -> None:
-        """评估已落定（有文案 / 已标记暂无）才发链接；同一窗口只发一次。"""
+        """评估已落定（有文案 / 已标记暂无）才发链接；同一报告身份只发一次。"""
         from ai_platform.understand.report_ocr import metrics_fingerprint
         key = (open_kfid, external_userid)
-        if key in self._lab_report_link_sent:
-            return
         session = get_session()
         try:
             draft = DraftRepository(session).get_draft(external_userid)
@@ -2909,6 +2939,10 @@ class KfPipeline:
                       or metrics_fingerprint(payload.get("metrics") or []))
             if expected_fp and cur_fp and expected_fp != cur_fp:
                 # 指纹已变，等新一轮评估任务发链接
+                return
+            cur_id = self._report_link_identity(payload)
+            sent_id = self._lab_report_link_sent.get(key)
+            if sent_id and cur_id and sent_id == cur_id:
                 return
             comments = (payload.get("comments") or "").strip()
             flight_key = (external_userid, cur_fp or expected_fp)
@@ -2934,11 +2968,14 @@ class KfPipeline:
                 reply = sm.REPORT_PREFILL_PROMPT.format(
                     summary=summary or payload.get("summary") or "已识别主要指标",
                     url=profile_url(external_userid))
+            MessageLogRepository(session).log(
+                open_kfid, external_userid, "out", reply,
+                gate_action="report_profile_link")
             self._send(open_kfid, external_userid, reply)
-            self._lab_report_link_sent[key] = cur_fp or expected_fp or "1"
+            self._lab_report_link_sent[key] = cur_id
             logger.info(
-                "体检报告链接已发送 -> %s fp=%s",
-                external_userid[:8], cur_fp or expected_fp)
+                "体检报告链接已发送 -> %s fp=%s id=%s",
+                external_userid[:8], cur_fp or expected_fp, cur_id)
         finally:
             session.close()
 
