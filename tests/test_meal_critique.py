@@ -197,16 +197,63 @@ def test_dict_items_render_as_names_not_repr():
     raw = (
         '{"items":[{"name":"鱼"},{"item":"青菜"},{"food":"米饭"},'
         '{"name":"  ","food":"豆腐"},{"other":"汤"},{"name":""},'
-        'null,["nested"],true,2,"蛋"],'
+        'null,["nested"],true,1.5,2,"2两鱼","蛋"],'
         '"overall":"","kcal":"大约 400–600 大卡","tip":""}'
     )
     text = critique_text_from_model(raw, logged=True)
-    assert text.startswith("已记下这餐，有鱼、青菜、米饭、豆腐、2和蛋。")
+    assert text.startswith("已记下这餐，有鱼、青菜、米饭、豆腐、2两鱼和蛋。")
+    assert "1.5" not in text
     assert "{" not in text
     assert "name" not in text
     assert "True" not in text
     assert "nested" not in text
     assert "汤" not in text
+
+
+def test_non_string_overall_kcal_tip_do_not_leak():
+    pair = critique_text_from_model(
+        '{"items":["鱼"],"overall":"","kcal":{"min":500,"max":700},"tip":""}',
+        logged=True,
+    )
+    assert "大约 500–700 大卡" in pair
+    assert "{" not in pair and "min" not in pair and "max" not in pair
+
+    listed = critique_text_from_model(
+        '{"items":["鱼"],"overall":"","kcal":[500,700],"tip":""}',
+        logged=True,
+    )
+    assert "大约 500–700 大卡" in listed
+    assert "[" not in listed
+
+    tip_list = critique_text_from_model(
+        '{"items":["鱼"],"overall":"","kcal":"约 400 大卡","tip":["少喝点汤"]}',
+        logged=True,
+    )
+    assert "少喝点汤" not in tip_list
+    assert "[" not in tip_list
+    assert "约 400 大卡" in tip_list
+
+    overall_obj = critique_text_from_model(
+        '{"items":["鱼"],"overall":{"text":"清淡"},"kcal":"","tip":{"note":"少喝点汤"}}',
+        logged=True,
+    )
+    assert overall_obj == "已记下这餐，有鱼。"
+    assert "清淡" not in overall_obj
+    assert "少喝点汤" not in overall_obj
+
+    other_kcal = critique_text_from_model(
+        '{"items":["鱼"],"overall":"","kcal":{"low":500,"high":700},"tip":""}',
+        logged=True,
+    )
+    assert "大卡" not in other_kcal
+    assert "500" not in other_kcal
+
+    three = critique_text_from_model(
+        '{"items":["鱼"],"overall":"","kcal":[500,700,900],"tip":""}',
+        logged=True,
+    )
+    assert "大卡" not in three
+    assert "[" not in three
 
 
 def test_kcal_without_a_number_is_omitted():

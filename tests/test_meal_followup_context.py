@@ -159,6 +159,30 @@ def test_empty_followup_fallback_still_names_the_meal(monkeypatch):
     assert "UNIQUE_OPAQUE" in reply
 
 
+def test_empty_timeline_fallback_drops_date_and_caps(monkeypatch):
+    pipe, understander = _pipe(monkeypatch)
+    body = "饮食:" + ("糊状混合物" * 20)
+    timeline = f"2026-10-13 {body}"
+    monkeypatch.setattr(
+        "gateway.pipeline.followup_meal_hint",
+        lambda *a, **k: timeline,
+    )
+
+    def _empty(image_desc, **kwargs):
+        understander.hints.append(image_desc)
+        return ""
+
+    understander.critique_photo = _empty
+    reply = pipe._reply([ASK], KF, USER, "mid-timeline-cap")
+    assert "2026-10-13" not in reply
+    assert reply.startswith("刚才那顿是")
+    inner = reply.removeprefix("刚才那顿是")
+    assert inner.endswith("。")
+    assert len(inner[:-1]) <= 80
+    assert inner[:-1].endswith("…")
+    assert "饮食:" in inner
+
+
 def test_nutrient_followup_without_session_uses_newest_diet(monkeypatch):
     """会话里没有餐图时，用 recent_diet 最新一条，而不是 90 天里最早的早餐。"""
     pipe, understander = _pipe(monkeypatch)

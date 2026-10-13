@@ -1,6 +1,7 @@
 """澄清下一句应接回刚才那餐，而不是再问一遍"""
 from shared.utils.clarify_followup import (
-    dialog_excerpt, followup_kind, followup_meal_hint, is_clarify_prompt,
+    dialog_excerpt, followup_fallback_text, followup_kind, followup_meal_hint,
+    is_clarify_prompt,
     is_fact_correction, last_logged_kind, is_meal_portion_note,
     latest_assistant_meal_critique, latest_meal_desc, latest_meal_image_desc,
     meal_already_acked,
@@ -109,3 +110,17 @@ def test_followup_hint_falls_back_to_newest_diet_then_critique():
     ]})
     assert "白米饭" in line
     assert "虾仁" not in line
+
+
+def test_followup_fallback_strips_timeline_date_and_caps():
+    short = followup_fallback_text("2026-10-13 饮食:白米饭、炒菜花")
+    assert short == "刚才那顿是饮食:白米饭、炒菜花。"
+    assert "2026-10-13" not in short
+    long_body = "饮食:" + ("青菜" * 40)
+    capped = followup_fallback_text(f"2026-09-30 {long_body}")
+    inner = capped.removeprefix("刚才那顿是").removesuffix("。")
+    assert "2026-09-30" not in capped
+    assert len(inner) == 80
+    assert inner.endswith("…")
+    plain = followup_fallback_text("糊状混合物 UNIQUE_OPAQUE")
+    assert plain == "刚才那顿是糊状混合物 UNIQUE_OPAQUE。"

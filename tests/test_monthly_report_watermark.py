@@ -45,6 +45,28 @@ def test_monthly_average_high_is_advisor_flag_not_customer_text():
     assert "7.0" in customer
     for word in ("偏高", "平稳", "复诊", "monthly_average_high"):
         assert word not in customer
+    mixed = [
+        {"value": 6.2, "context": "fasting"},
+        {"value": 11.4, "context": "postprandial"},
+    ]
+    assert advisor_flags(
+        [{"type": "blood_glucose", "avg": 8.8}], mixed,
+    ) == []
+    fasting_high = [
+        {"value": 8.1, "context": "fasting"},
+        {"value": 5.4, "context": "postprandial"},
+    ]
+    assert advisor_flags(
+        [{"type": "blood_glucose", "avg": 6.75}], fasting_high,
+    ) == ["monthly_average_high"]
+    assert advisor_flags(
+        [{"type": "blood_glucose", "avg": 11.0}],
+        [{"value": 11.0, "context": "postprandial"}],
+    ) == []
+    assert advisor_flags(
+        [{"type": "blood_glucose", "avg": 8.0}],
+        [{"value": 8.0, "context": ""}, {"value": 8.0, "context": None}],
+    ) == ["monthly_average_high"]
 
 
 def test_full_checkin_no_watermark():

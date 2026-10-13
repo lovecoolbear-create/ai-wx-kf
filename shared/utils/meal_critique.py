@@ -147,7 +147,7 @@ def _sentence(text: str) -> str:
 
 
 def _scalar_item(value) -> str:
-    """菜名只收字符串和数字。布尔值不是菜名。"""
+    """只收字符串和数字。布尔值、对象、列表都丢掉。"""
     if isinstance(value, bool) or value is None:
         return ""
     if isinstance(value, (int, float, str)):
@@ -155,13 +155,54 @@ def _scalar_item(value) -> str:
     return ""
 
 
+_BARE_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _is_bare_number(text: str) -> bool:
+    return bool(_BARE_NUMBER.fullmatch((text or "").strip()))
+
+
 def _coerce_item(value) -> str:
-    """dict 只取 name / item / food；取不到或不是字符串、数字就丢掉。"""
+    """dict 只取 name / item / food。纯数字不是菜名，其余非字符串丢掉。"""
     if isinstance(value, dict):
         for key in ("name", "item", "food"):
             got = _scalar_item(value.get(key))
-            if got:
+            if got and not _is_bare_number(got):
                 return got
+        return ""
+    got = _scalar_item(value)
+    if _is_bare_number(got):
+        return ""
+    return got
+
+
+def _number_token(value) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str) and _is_bare_number(value):
+        return value.strip()
+    return ""
+
+
+def _kcal_field(value) -> str:
+    """字符串和数字照旧。区间写成大约 a–b 大卡。别的结构丢掉。"""
+    if isinstance(value, (list, tuple)):
+        if len(value) == 2:
+            a, b = _number_token(value[0]), _number_token(value[1])
+            if a and b:
+                return f"大约 {a}–{b} 大卡"
+        return ""
+    if isinstance(value, dict):
+        if "min" in value or "max" in value:
+            a, b = _number_token(value.get("min")), _number_token(value.get("max"))
+            if a and b:
+                return f"大约 {a}–{b} 大卡"
         return ""
     return _scalar_item(value)
 
@@ -288,9 +329,9 @@ def critique_text_from_model(
         return ""
     text = render_critique_text(
         items=data.get("items") or [],
-        overall=str(data.get("overall") or ""),
-        kcal=str(data.get("kcal") or ""),
-        tip=str(data.get("tip") or ""),
+        overall=_scalar_item(data.get("overall")),
+        kcal=_kcal_field(data.get("kcal")),
+        tip=_scalar_item(data.get("tip")),
         logged=logged,
         followup=followup,
         scene=scene if scene in ("meal", "exercise", "other") else "meal",

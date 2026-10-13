@@ -62,18 +62,51 @@ def _trend_text(stats: list[dict]) -> str:
     )
 
 
-def advisor_flags(stats: list[dict]) -> list[str]:
-    """顾问侧标记。不进入 summary_text，也不发给客户。"""
+_FASTING_CTX = {"fasting", "空腹"}
+_GLUCOSE_CTX = _FASTING_CTX | {"postprandial", "餐后", "random", "随机"}
+
+
+def _glucose_avg_for_flag(
+    stats: list[dict],
+    glucose_readings: list[dict] | None = None,
+) -> float | None:
+    """能分空腹/餐后时只用空腹。分不出来才用全部血糖的月均。"""
+    readings = list(glucose_readings or [])
+    distinguished = any(
+        str(r.get("context") or "").strip().lower() in _GLUCOSE_CTX
+        for r in readings
+    )
+    if distinguished:
+        fasting: list[float] = []
+        for r in readings:
+            ctx = str(r.get("context") or "").strip().lower()
+            if ctx not in _FASTING_CTX:
+                continue
+            try:
+                fasting.append(float(r.get("value")))
+            except (TypeError, ValueError):
+                continue
+        if not fasting:
+            return None
+        return sum(fasting) / len(fasting)
     bg = next((s for s in stats if s.get("type") == "blood_glucose"), None)
     if bg is None:
-        return []
+        return None
     try:
-        avg = float(bg.get("avg"))
+        return float(bg.get("avg"))
     except (TypeError, ValueError):
+        return None
+
+
+def advisor_flags(
+    stats: list[dict],
+    glucose_readings: list[dict] | None = None,
+) -> list[str]:
+    """顾问侧标记。不进入 summary_text，也不发给客户。"""
+    avg = _glucose_avg_for_flag(stats, glucose_readings)
+    if avg is None or avg < _GLUCOSE_AVG_HIGH:
         return []
-    if avg >= _GLUCOSE_AVG_HIGH:
-        return ["monthly_average_high"]
-    return []
+    return ["monthly_average_high"]
 
 
 def generate_monthly_report(session, client: ClientProfile,
@@ -92,6 +125,7 @@ def generate_monthly_report(session, client: ClientProfile,
     # 指标按 type 分组
     buckets: dict[str, list[float]] = {}
     contexts: dict[str, set] = {}
+    glucose_readings: list[dict] = []
     checkin_days: set[str] = set()
     for rec in records:
         if rec.created_at is not None:
@@ -106,6 +140,11 @@ def generate_monthly_report(session, client: ClientProfile,
             buckets.setdefault(t, []).append(v)
             if m.get("context"):
                 contexts.setdefault(t, set()).add(m["context"])
+            if t == "blood_glucose":
+                glucose_readings.append({
+                    "value": v,
+                    "context": m.get("context") or "",
+                })
 
     stats: list[dict] = []
     for t, vals in buckets.items():
@@ -165,7 +204,7 @@ def generate_monthly_report(session, client: ClientProfile,
         "alerts_count": int(alerts_count),
         "stats": stats,
         "summary_text": summary_text,
-        "advisor_flags": advisor_flags(stats),
+        "advisor_flags": advisor_flags(stats, glucose_readings),
     }
 
 

@@ -105,6 +105,27 @@ def test_generate_creates_draft(env):
         assert word not in d.content["summary_text"]
 
 
+def test_generate_high_flag_ignores_postprandial(env):
+    from shared.utils.monthly_report import generate_monthly_report
+    s = db.get_session()
+    client = ClientRepository(s).get_or_create("wmN5pp0000000002", "kf1")
+    cid = client.id
+    s.add(HealthRecord(
+        client_id=cid, raw_text="空腹 6.2", confidence=0.9,
+        metrics=[{"type": "blood_glucose", "value": 6.2, "unit": "mmol/L",
+                  "context": "fasting"}]))
+    s.add(HealthRecord(
+        client_id=cid, raw_text="餐后 11.4", confidence=0.9,
+        metrics=[{"type": "blood_glucose", "value": 11.4, "unit": "mmol/L",
+                  "context": "postprandial"}]))
+    s.commit()
+    content = generate_monthly_report(s, client, _this_month())
+    s.close()
+    assert content["advisor_flags"] == []
+    assert "偏高" not in content["summary_text"]
+    assert "mmol/L" in content["summary_text"]
+
+
 def test_report_preview_renders(env):
     _gen(env)
     rid = _draft_id(env)

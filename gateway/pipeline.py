@@ -37,7 +37,8 @@ from shared.utils.adherence import (
 )
 from shared.utils.clarify_followup import (
     already_critiqued_this_meal, dialog_excerpt, followup_kind,
-    followup_meal_hint, is_clarify_prompt, is_fact_correction,
+    followup_fallback_text, followup_meal_hint, is_clarify_prompt,
+    is_fact_correction,
     is_meal_annotation, is_meal_critique, is_meal_portion_note,
     last_assistant_text, last_logged_kind, latest_meal_desc,
     meal_already_acked, meal_slot_correction, recent_portion_note,
@@ -1951,8 +1952,8 @@ class KfPipeline:
                                 meal_hint, profile, health, logged=False,
                                 scene="meal", followup=True)
                             if not (result.output.draft_reply or "").strip():
-                                hint = meal_hint.strip().rstrip("。.!！")
-                                result.output.draft_reply = f"刚才那顿是{hint}。"
+                                result.output.draft_reply = followup_fallback_text(
+                                    meal_hint)
                             result.output.clarification_needed = False
                             result.output.clarification_question = None
                             result.output.reply_lock = "meal_critique"
