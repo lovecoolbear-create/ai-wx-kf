@@ -545,10 +545,19 @@ class SafetyGate:
             )
         if not confirmed:
             flag = flags[0] if flags else "ESCALATE_HANDOFF"
+            reply = draft if len(draft) >= 8 else templates.ESCALATE_HANDOFF_REPLY
+            reply = self._escalate_text_for_client(client, reply)
         else:
+            # 原文已经确认危急：发给客户的是代码模板，不用模型草稿里的「顾问会联系你」。
             flag = flags[0] if flags else "REDLINE_EMERGENCY"
-        reply = draft if len(draft) >= 8 else templates.ESCALATE_HANDOFF_REPLY
-        reply = self._escalate_text_for_client(client, reply)
+            from shared.utils.claims import _EXPLICIT_EMERGENCY_ALERTS
+            from shared.utils.utterance_safety import _self_template
+            if flag not in _EXPLICIT_EMERGENCY_ALERTS:
+                flag = "REDLINE_EMERGENCY"
+            reply = _self_template(
+                flag,
+                allow_hypo_b=bool(self.config.allow_hypoglycemia_first_aid_script),
+            )
         return GateResult(
             action=GateAction.ALERT,
             reply=reply,

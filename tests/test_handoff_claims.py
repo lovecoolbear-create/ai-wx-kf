@@ -147,9 +147,21 @@ def test_questions_keep_their_mark_and_are_not_wiped():
         "顾问会联系你吗？",
         "需要转人工吗",
         "可以转给顾问吗",
+        "需要我帮你转人工了吗",
+        "需要我帮你转人工了呢？",
+        "要不要我帮你转人工了吗",
     ):
         assert handoff_claimed(text) is False, text
         assert without_unbacked_handoff(text) == text, text
+
+
+def test_already_turned_after_an_offer_is_a_claim():
+    text = "我可以帮你转人工，已经转了。"
+    assert handoff_claimed(text) is True
+    assert without_unbacked_handoff(text) == "我可以帮你转人工"
+    for done in ("已经转了", "已帮你转了", "已为您转好了", "已经为您转过去了"):
+        assert handoff_claimed(done) is True, done
+        assert without_unbacked_handoff(done) == "收到～", done
 
 
 def test_finished_handoff_with_ne_or_ma_is_still_a_claim():
@@ -329,11 +341,24 @@ def test_alert_backs_a_handoff_only_for_a_bound_advisor():
     extra = gate_templates.CRITICAL_HYPOGLYCEMIA_A + "已触发紧急工单。"
     assert extra.strip() != gate_templates.CRITICAL_HYPOGLYCEMIA_A.strip()
     assert handoff_backed(
-        ["CRITICAL_HYPOGLYCEMIA"], advisor_bound=False, reply=extra) is True
-    assert "紧急工单" in extra
+        ["CRITICAL_HYPOGLYCEMIA"], advisor_bound=False, reply=extra) is False
+    kept_extra = without_unbacked_handoff(extra, keep_template_clauses=True)
+    assert "我们已为您触发紧急工单" in kept_extra
+    assert kept_extra.count("紧急工单") == 1
     assert handoff_backed(
         ["ESCALATE_HANDOFF"], advisor_bound=False, reply=extra) is False
     assert "紧急工单" not in without_unbacked_handoff(extra)
+    assert handoff_backed(
+        ["CRITICAL_MADE_UP"], advisor_bound=False,
+        reply=gate_templates.CRITICAL_HYPOGLYCEMIA_A) is False
+    mixed = gate_templates.CRITICAL_HYPOGLYCEMIA_A + "顾问会联系你。"
+    assert handoff_backed(
+        ["CRITICAL_HYPOGLYCEMIA"], advisor_bound=False, reply=mixed) is False
+    kept = without_unbacked_handoff(
+        mixed, drop_soft_contact=True, keep_template_clauses=True)
+    assert "顾问会联系" not in kept
+    assert "紧急工单" in kept
+    assert "3.9" in kept
     assert handoff_backed(
         [], advisor_bound=False,
         reply=gate_templates.CRITICAL_HYPERGLYCEMIA_A) is False
@@ -344,6 +369,23 @@ def test_alert_backs_a_handoff_only_for_a_bound_advisor():
     kept = without_unbacked_handoff("先坐下歇一会儿，我帮您转给真人顾问。")
     assert "转给" not in kept
     assert "坐下" in kept
+
+
+def test_confirmed_critical_escalate_does_not_send_model_handoff():
+    from ai_platform.safety_gate.gate import ClientContext, SafetyGate
+    from shared.config.settings import RecordTypeConfig
+    gate = SafetyGate(RecordTypeConfig())
+    out = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="顾问会联系你，先别急。",
+        risk_flags=["NONE"],
+    )
+    result = gate._escalate_alert(
+        out, [], "出冷汗手抖快晕了", ClientContext(client_id="c"))
+    assert result is not None
+    assert result.reply == gate_templates.REDLINE_EMERGENCY_REPLY
+    assert "顾问会联系" not in result.reply
+    assert "REDLINE_EMERGENCY" in result.alerts
 
 
 def test_self_use_strips_maybe_advisor_contact(monkeypatch):

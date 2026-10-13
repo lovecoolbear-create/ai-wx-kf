@@ -2381,15 +2381,20 @@ class KfPipeline:
                         logger.exception("补档引导时间写回失败（不影响发送）")
                 else:
                     out_text = body or out_text
-            # 补档告警不是转人工。没挂顾问时，告警也不撑转交句；
-            # 这一轮有危急或急救告警时原文留下，后面多写的紧急工单也留下。
+            # 补档告警不是转人工。没挂顾问时，告警也不撑模型写的转交句。
+            # 危急/急救只留代码模板里的句子。
+            from shared.utils.claims import _has_emergency_alert
+            keep_templates = (not advisor_bound) and _has_emergency_alert(
+                gate_result.alerts)
             if not handoff_backed(
                     gate_result.alerts,
                     hold_draft=decision.mode == "hold" and draft_saved,
                     advisor_bound=advisor_bound, reply=out_text):
                 from shared.utils.claims import without_unbacked_handoff
                 out_text = without_unbacked_handoff(
-                    out_text, drop_soft_contact=not advisor_bound)
+                    out_text,
+                    drop_soft_contact=not advisor_bound,
+                    keep_template_clauses=keep_templates)
             msglog.log(open_kfid, external_userid, "out", out_text,
                        gate_action=gate_result.action.value,
                        confidence=gate_result.confidence, model=result.model or None)

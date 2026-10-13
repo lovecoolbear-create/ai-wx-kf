@@ -41,6 +41,8 @@ _SENTENCE_END = re.compile(r"(?<=[。！？!?])")
 _CLAUSE_SPLIT = re.compile(r"([。！？!?，,；;\n])")
 NEUTRAL_ACK = "收到～"
 
+# 「已经转了 / 已帮你转好了 / 已经为您转过去了」。提议句后面这一小句也算做成了。
+_DONE_TURN = r"(?:已|已经)(?:帮你|帮您|为你|为您)?转(?:了|好了|过去了)"
 # 已经做成的转交。问句、否定、条件提议不算。
 _HANDOFF = re.compile(
     r"(?:转交|转给(?:真人)?(?:顾问|营养师)|转达(?:顾问|营养师)|转接|转人工|"
@@ -49,8 +51,10 @@ _HANDOFF = re.compile(
     r"(?:顾问|营养师)(?:稍后)?(?:会|将)(?:尽快|马上|立刻|及时)?(?:联系|回复|关心|介入)|"
     r"(?:顾问|营养师)稍后(?:联系|回复|关心|介入)|"
     r"安排人工|人工(?:回复|跟进)|紧急工单|"
-    r"专人(?:联系|回复|跟进))"
+    r"专人(?:联系|回复|跟进)|"
+    + _DONE_TURN + r")"
 )
+_DONE_TURN_RE = re.compile(rf"^{_DONE_TURN}$")
 # 提交/报给、让顾问联系，必须带完成或承诺（已/已经/我这边帮你、我会让）。
 # 「建议提交」「可以把报告提交」「记得报给」是建议，不是已经转交。
 _HANDOFF_COMMITTED = re.compile(
@@ -111,30 +115,75 @@ _NOT_A_HANDOFF_ALERT = {"PROFILE_INCOMPLETE"}
 MODEL_HANDOFF = "MODEL_HANDOFF"
 
 
+# 只认代码里真正会写的危急旗标。模型自造的 CRITICAL_ 前缀不算。
+_EXPLICIT_EMERGENCY_ALERTS = frozenset({
+    "REDLINE_EMERGENCY",
+    "CRITICAL_HYPOGLYCEMIA",
+    "CRITICAL_HYPERGLYCEMIA",
+    "CRITICAL_HYPERTENSION",
+    "CRITICAL_TEMPERATURE",
+})
+
+
 def _has_emergency_alert(alerts) -> bool:
-    """这一轮有急救或危急值告警时，转交句随红线原文留下。看旗标，不看句子是否逐字等于模板。"""
-    for flag in alerts or []:
-        name = flag or ""
-        if name == "REDLINE_EMERGENCY" or name.startswith("CRITICAL_"):
+    """这一轮的告警是不是急救或危急值。只认列出来的旗标。"""
+    return any((flag or "") in _EXPLICIT_EMERGENCY_ALERTS for flag in (alerts or []))
+
+
+def _code_critical_templates() -> tuple[str, ...]:
+    from ai_platform.safety_gate import templates as gate_templates
+    return (
+        gate_templates.CRITICAL_HYPOGLYCEMIA_A,
+        gate_templates.CRITICAL_HYPOGLYCEMIA_B,
+        gate_templates.CRITICAL_HYPERGLYCEMIA_A,
+        gate_templates.CRITICAL_HYPERTENSION_A,
+        gate_templates.CRITICAL_TEMPERATURE_A,
+        gate_templates.REDLINE_EMERGENCY_REPLY,
+    )
+
+
+def _clause_in_code_template(text: str) -> bool:
+    clause = re.sub(r"\s+", "", (text or "").strip())
+    if len(clause) < 4:
+        return False
+    for template in _code_critical_templates():
+        if clause in re.sub(r"\s+", "", template):
             return True
     return False
+
+
+def _only_template_handoff(reply: str | None) -> bool:
+    """转交分句全都落在代码危急模板里。模型另写的「顾问会联系你」不算。"""
+    saw = False
+    for body, delim in _clauses(reply or ""):
+        hard = _clause_claims_handoff(body, delim)
+        soft = (not _is_question(body, delim)
+                and _SOFT_ADVISOR_CONTACT.search(body))
+        if not hard and not soft:
+            continue
+        saw = True
+        if not _clause_in_code_template(body):
+            return False
+    return saw
 
 
 def handoff_backed(alerts, *, hold_draft: bool = False,
                    advisor_bound: bool = False,
                    reply: str | None = None) -> bool:
-    """转交句什么时候留得住。
+    """转交句什么时候整段留得住。
 
     顾问暂缓且草稿已经存下，算交到人手里。
-    这一轮有 REDLINE_EMERGENCY 或 CRITICAL_* 时，后面多出来的「紧急工单」也留下。
-    其他告警只在客户已经挂了顾问时，才撑得住转交句。reply 不参与判断。
+    没挂顾问时，只有危急/急救告警、并且转交分句都是代码模板里的句子，才整段留下。
+    模型写的「顾问会联系你」不在模板里，自用客户仍要删。
+    其他告警只在客户已经挂了顾问时撑得住转交句。
     """
     if hold_draft:
         return True
-    if _has_emergency_alert(alerts):
-        return True
+    emergency = _has_emergency_alert(alerts)
     if not advisor_bound:
-        return False
+        return bool(emergency and _only_template_handoff(reply))
+    if emergency:
+        return True
     return any(
         flag and flag not in _NOT_A_HANDOFF_ALERT for flag in (alerts or []))
 
@@ -153,12 +202,20 @@ def _clauses(text: str) -> list[tuple[str, str]]:
 
 
 def _is_question(text: str, delim: str) -> bool:
-    """问号算问句。呢 不算。吗 只在这句没有已/已经/了时算问句。"""
+    """问号算问句，优先于句中的「了」。呢 本身不算。
+
+    吗 在这句有已/已经/了时通常不算问句。需要我 / 要不要 是在问要不要转，
+    这时句中的「了」不取消问句。
+    """
     if delim in ("？", "?"):
         return True
     body = text or ""
+    if re.search(r"[？?]", body):
+        return True
     if not re.search(r"吗\s*$", body):
         return False
+    if re.search(r"需要我|要不要", body):
+        return True
     if _COMPLETION_MARKER.search(body) or "了" in body:
         return False
     return True
@@ -184,8 +241,11 @@ def _clause_claims_handoff(clause: str, delim: str = "") -> bool:
     if offer and not (match or (committed and not advised)):
         return False
     while match and (
-            _OFFER_LEAD.search(text[:match.start()])
-            or _HANDOFF_GUARD.search(text[:match.start()])):
+            _HANDOFF_GUARD.search(text[:match.start()])
+            or (
+                _OFFER_LEAD.search(text[:match.start()])
+                and not _DONE_TURN_RE.match(match.group(0))
+            )):
         match = _HANDOFF.search(text, match.end())
     if match:
         return True
@@ -202,21 +262,31 @@ def handoff_claimed(reply: str) -> bool:
         _clause_claims_handoff(body, delim) for body, delim in _clauses(reply))
 
 
-def without_unbacked_handoff(reply: str, *, drop_soft_contact: bool = False) -> str:
+def without_unbacked_handoff(reply: str, *, drop_soft_contact: bool = False,
+                             keep_template_clauses: bool = False) -> str:
     """删掉声称已经转交的分句。逗号前的正经话留下；一句不剩就回「收到～」。
 
     drop_soft_contact：自用客户再去掉「顾问也许会联系你」这类说法。问句留下。
+    keep_template_clauses：危急/急救这一轮只留代码模板里的句子，模型另写的转交删掉。
     """
     pieces = []
     for body, delim in _clauses(reply):
-        if not body.strip() or _clause_claims_handoff(body, delim):
+        if not body.strip():
             continue
-        if (drop_soft_contact and not _is_question(body, delim)
+        template_clause = keep_template_clauses and _clause_in_code_template(body)
+        if _clause_claims_handoff(body, delim) and not template_clause:
+            continue
+        if (drop_soft_contact and not template_clause
+                and not _is_question(body, delim)
                 and _SOFT_ADVISOR_CONTACT.search(body)):
             continue
         pieces.append(body.strip() + delim)
     body = re.sub(r"[，,；;\s]+$", "", "".join(pieces)).strip()
-    if not body or handoff_claimed(body):
+    if not body:
+        return NEUTRAL_ACK
+    if handoff_claimed(body):
+        if keep_template_clauses and _only_template_handoff(body):
+            return body
         return NEUTRAL_ACK
     return body
 
