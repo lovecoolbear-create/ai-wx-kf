@@ -41,9 +41,8 @@ _SENTENCE_END = re.compile(r"(?<=[。！？!?])")
 _CLAUSE_SPLIT = re.compile(r"([。！？!?，,；;\n])")
 NEUTRAL_ACK = "收到～"
 
-# 「已经转了 / 已帮你转好了 / 已经为您转过去了」。提议句后面这一小句也算做成了。
-_DONE_TURN = r"(?:已|已经)(?:帮你|帮您|为你|为您)?转(?:了|好了|过去了)"
 # 已经做成的转交。问句、否定、条件提议不算。
+# 裸的「已经转了」不放进这里：血糖转好、钱转账会误伤。
 _HANDOFF = re.compile(
     r"(?:转交|转给(?:真人)?(?:顾问|营养师)|转达(?:顾问|营养师)|转接|转人工|"
     r"(?:通知|告知|同步给|反馈给)(?:对方|顾问|营养师)|"
@@ -51,10 +50,21 @@ _HANDOFF = re.compile(
     r"(?:顾问|营养师)(?:稍后)?(?:会|将)(?:尽快|马上|立刻|及时)?(?:联系|回复|关心|介入)|"
     r"(?:顾问|营养师)稍后(?:联系|回复|关心|介入)|"
     r"安排人工|人工(?:回复|跟进)|紧急工单|"
-    r"专人(?:联系|回复|跟进)|"
-    + _DONE_TURN + r")"
+    r"专人(?:联系|回复|跟进))"
 )
-_DONE_TURN_RE = re.compile(rf"^{_DONE_TURN}$")
+# 裸的「已经转了 / 已帮你转了 / 转过去了」。不含「转好了」。
+# 后面粘着账、阴性这类字不算。同句里的人工/顾问/营养师/真人可以接在后面。
+_DONE_TURN = re.compile(
+    r"(?:已|已经)(?:帮你|帮您|为你|为您)?转(?:过去了|了)"
+    r"(?:人工|顾问|营养师|真人)?"
+    r"(?![\u4e00-\u9fff])"
+)
+_DONE_SUBJECT = re.compile(r"([\u4e00-\u9fff]{1,16})$")
+_HANDOFF_PERSON = re.compile(r"人工|顾问|营养师|真人")
+_HANDOFF_OFFER = re.compile(
+    r"(?:我可以(?:帮你|帮您)?|可以|需要我|要不要|如果|假如|要是|若是|若要)"
+    r".{0,16}(?:转交|转给|转达|转接|转人工)"
+)
 # 提交/报给、让顾问联系，必须带完成或承诺（已/已经/我这边帮你、我会让）。
 # 「建议提交」「可以把报告提交」「记得报给」是建议，不是已经转交。
 _HANDOFF_COMMITTED = re.compile(
@@ -242,10 +252,7 @@ def _clause_claims_handoff(clause: str, delim: str = "") -> bool:
         return False
     while match and (
             _HANDOFF_GUARD.search(text[:match.start()])
-            or (
-                _OFFER_LEAD.search(text[:match.start()])
-                and not _DONE_TURN_RE.match(match.group(0))
-            )):
+            or _OFFER_LEAD.search(text[:match.start()])):
         match = _HANDOFF.search(text, match.end())
     if match:
         return True
@@ -256,10 +263,50 @@ def _clause_claims_handoff(clause: str, delim: str = "") -> bool:
     return True
 
 
+def _sentence_groups(text: str) -> list[list[tuple[str, str]]]:
+    groups: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    for body, delim in _clauses(text or ""):
+        current.append((body, delim))
+        if delim in "。！？!?":
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _done_turn_is_claim(clause: str, delim: str, prev: str, sentence: str) -> bool:
+    """裸的「已经转了」只在两种情况下算转交。
+
+    上一分句是转人工提议，或这一句里有人工/顾问/营养师/真人。
+    紧挨在前面的名词主语（血糖、钱、化验结果）取消。
+    """
+    text = (clause or "").strip()
+    if not text or _is_question(text, delim):
+        return False
+    match = _DONE_TURN.search(text)
+    if not match:
+        return False
+    subject = _DONE_SUBJECT.search(text[:match.start()])
+    if subject and not _HANDOFF_PERSON.search(subject.group(1)):
+        return False
+    if _HANDOFF_PERSON.search(sentence or ""):
+        return True
+    return bool((prev or "").strip() and _HANDOFF_OFFER.search(prev))
+
+
 def handoff_claimed(reply: str) -> bool:
     """回复在说已经转交、会有人接手。没有告警或顾问草稿时不能留。"""
-    return any(
-        _clause_claims_handoff(body, delim) for body, delim in _clauses(reply))
+    for group in _sentence_groups(reply):
+        sentence = "".join(body + delim for body, delim in group)
+        prev = ""
+        for body, delim in group:
+            if (_clause_claims_handoff(body, delim)
+                    or _done_turn_is_claim(body, delim, prev, sentence)):
+                return True
+            prev = body
+    return False
 
 
 def without_unbacked_handoff(reply: str, *, drop_soft_contact: bool = False,
@@ -270,17 +317,29 @@ def without_unbacked_handoff(reply: str, *, drop_soft_contact: bool = False,
     keep_template_clauses：危急/急救这一轮只留代码模板里的句子，模型另写的转交删掉。
     """
     pieces = []
-    for body, delim in _clauses(reply):
-        if not body.strip():
-            continue
-        template_clause = keep_template_clauses and _clause_in_code_template(body)
-        if _clause_claims_handoff(body, delim) and not template_clause:
-            continue
-        if (drop_soft_contact and not template_clause
-                and not _is_question(body, delim)
-                and _SOFT_ADVISOR_CONTACT.search(body)):
-            continue
-        pieces.append(body.strip() + delim)
+    for group in _sentence_groups(reply):
+        sentence = "".join(body + delim for body, delim in group)
+        prev = ""
+        for body, delim in group:
+            if not body.strip():
+                prev = body
+                continue
+            template_clause = (
+                keep_template_clauses and _clause_in_code_template(body))
+            claimed = (
+                _clause_claims_handoff(body, delim)
+                or _done_turn_is_claim(body, delim, prev, sentence)
+            )
+            if claimed and not template_clause:
+                prev = body
+                continue
+            if (drop_soft_contact and not template_clause
+                    and not _is_question(body, delim)
+                    and _SOFT_ADVISOR_CONTACT.search(body)):
+                prev = body
+                continue
+            pieces.append(body.strip() + delim)
+            prev = body
     body = re.sub(r"[，,；;\s]+$", "", "".join(pieces)).strip()
     if not body:
         return NEUTRAL_ACK

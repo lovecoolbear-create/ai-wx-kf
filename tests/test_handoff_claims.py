@@ -159,9 +159,35 @@ def test_already_turned_after_an_offer_is_a_claim():
     text = "我可以帮你转人工，已经转了。"
     assert handoff_claimed(text) is True
     assert without_unbacked_handoff(text) == "我可以帮你转人工"
-    for done in ("已经转了", "已帮你转了", "已为您转好了", "已经为您转过去了"):
+    offered = "我可以帮你转交，已经转了。"
+    assert handoff_claimed(offered) is True
+    assert without_unbacked_handoff(offered) == "我可以帮你转交"
+    for done in (
+        "顾问已经转了。",
+        "已经转了人工。",
+        "营养师已经为您转过去了。",
+        "真人已经转了",
+    ):
         assert handoff_claimed(done) is True, done
         assert without_unbacked_handoff(done) == "收到～", done
+
+
+def test_turned_better_money_or_lab_is_not_a_handoff():
+    for text in (
+        "血糖已经转好了",
+        "指标已经转好了",
+        "您的情况已经转好了吗",
+        "化验结果已转了阴性",
+        "钱已经转了",
+        "已经转了账",
+        "已转好了，继续保持",
+    ):
+        assert handoff_claimed(text) is False, text
+        assert without_unbacked_handoff(text) == text, text
+    # 名词主语取消，即使上一句是转人工提议。
+    mixed = "我可以帮你转人工，钱已经转了。"
+    assert handoff_claimed(mixed) is False
+    assert without_unbacked_handoff(mixed) == mixed
 
 
 def test_finished_handoff_with_ne_or_ma_is_still_a_claim():
@@ -386,6 +412,42 @@ def test_confirmed_critical_escalate_does_not_send_model_handoff():
     assert result.reply == gate_templates.REDLINE_EMERGENCY_REPLY
     assert "顾问会联系" not in result.reply
     assert "REDLINE_EMERGENCY" in result.alerts
+
+
+def test_confirmed_critical_uses_the_matching_template():
+    from ai_platform.safety_gate.gate import ClientContext, SafetyGate
+    from shared.config.settings import RecordTypeConfig
+    gate = SafetyGate(RecordTypeConfig())
+    cases = (
+        ("血糖2.8", "CRITICAL_HYPOGLYCEMIA", gate_templates.CRITICAL_HYPOGLYCEMIA_A),
+        ("血糖20多", "CRITICAL_HYPERGLYCEMIA", gate_templates.CRITICAL_HYPERGLYCEMIA_A),
+        ("血压190多", "CRITICAL_HYPERTENSION", gate_templates.CRITICAL_HYPERTENSION_A),
+        ("发烧四十多度", "CRITICAL_TEMPERATURE", gate_templates.CRITICAL_TEMPERATURE_A),
+    )
+    for raw, flag, reply in cases:
+        out = UnderstandingOutput(
+            intent="escalate", extracted_data=ExtractedData(),
+            draft_reply="顾问会联系你，先别急。",
+            risk_flags=["NONE"],
+        )
+        result = gate._escalate_alert(
+            out, [], raw, ClientContext(client_id="c"))
+        assert result is not None, raw
+        assert result.reply == reply, raw
+        assert result.alerts == [flag], raw
+        assert "顾问会联系" not in result.reply, raw
+        assert result.reply != gate_templates.REDLINE_EMERGENCY_REPLY, raw
+    signed = SafetyGate(RecordTypeConfig(allow_hypoglycemia_first_aid_script=True))
+    hypo = UnderstandingOutput(
+        intent="escalate", extracted_data=ExtractedData(),
+        draft_reply="顾问会联系你，先别急。",
+        risk_flags=["CRITICAL_HYPOGLYCEMIA"],
+    )
+    signed_hit = signed._escalate_alert(
+        hypo, [], "血糖2.8", ClientContext(client_id="c"))
+    assert signed_hit is not None
+    assert signed_hit.reply == gate_templates.CRITICAL_HYPOGLYCEMIA_B
+    assert signed_hit.alerts == ["CRITICAL_HYPOGLYCEMIA"]
 
 
 def test_self_use_strips_maybe_advisor_contact(monkeypatch):
