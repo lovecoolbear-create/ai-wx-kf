@@ -1,0 +1,172 @@
+"""回复后处理（strip / guard / dedupe）统一登记表。
+
+只登记、不改调用：每个函数仍在原模块、原调用点生效，行为与登记前完全一致。
+新增或改动一个「代码兜底」时，先在这里加一条，写清：
+
+- target      函数/正则的导入路径 ``module:attr``
+- stage       作用在哪一层（generator / composer / gate / pipeline / safety_gate）
+- purpose     它管哪句话
+- trigger     什么时候动手（以及什么时候不动）
+- call_sites  在哪调用（``path:片段``，测试会核对片段确实还在源码里）
+- tests       主要覆盖的测试文件
+
+测试 ``tests/test_postprocess_registry.py`` 校验：target 能导入、call_sites 片段仍存在、
+源码里新增的 strip_/guard_/_dedup_ 后处理函数都已登记（防止半年后没人记得）。
+"""
+from __future__ import annotations
+
+import importlib
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class PostProcessor:
+    name: str
+    target: str
+    stage: str
+    purpose: str
+    trigger: str
+    call_sites: tuple[str, ...] = ()
+    tests: tuple[str, ...] = ()
+    added: str = ""
+    notes: str = ""
+
+    def resolve(self) -> Any:
+        mod, _, attr = self.target.partition(":")
+        obj: Any = importlib.import_module(mod)
+        for part in attr.split("."):
+            obj = getattr(obj, part)
+        return obj
+
+
+REGISTRY: tuple[PostProcessor, ...] = (
+    PostProcessor(
+        name="strip_unwarranted_supplement_disclaimer",
+        target="shared.constants.redlines:strip_unwarranted_supplement_disclaimer",
+        stage="generator / composer / gate",
+        purpose="纯科普回复里剥掉模型自贴的「如需长期服用，请与您的医生确认」、"
+                "开脱前言（_SUPPLEMENT_HEDGE_RE）和「这是通用健康知识」收尾。",
+        trigger="回复非空且 supplement_usage_recommended() 为 False（没在推荐服用/剂量）。"
+                "真给了服用建议时原样返回，短免责声明仍由闸门按需追加。删空则保留原文。",
+        call_sites=(
+            "ai_platform/generate/generator.py:_rl.strip_unwarranted_supplement_disclaimer(",
+            "ai_platform/safety_gate/gate.py:redlines.strip_unwarranted_supplement_disclaimer(",
+        ),
+        tests=("tests/test_disclaimer_scope.py",),
+        added="2026-10",
+    ),
+    PostProcessor(
+        name="_GENERIC_KNOWLEDGE_TAIL_RE",
+        target="shared.constants.redlines:_GENERIC_KNOWLEDGE_TAIL_RE",
+        stage="（被 strip_unwarranted_supplement_disclaimer 调用）",
+        purpose="「这是通用健康知识。你档案里暂无…」「需要说明的是…不构成对你个人…判断」"
+                "整段脚本式收尾。",
+        trigger="随 strip_unwarranted_supplement_disclaimer 一起生效（同样的「非服用建议」前提）。"
+                "10-12 起 prompt 不再强制加这句，由代码剥。",
+        call_sites=("shared/constants/redlines.py:_GENERIC_KNOWLEDGE_TAIL_RE.sub(",),
+        added="2026-10-12",
+    ),
+    PostProcessor(
+        name="guard_portrait_reply",
+        target="shared.utils.portrait:guard_portrait_reply",
+        stage="pipeline（发送前，resolve_false_claims 之后）",
+        purpose="画像题里模型否认档案已有的年龄/性别/档案时，改用代码答法 render_portrait_answer。",
+        trigger="asks_profile_fact(user_text) 且 reply_denies_known_portrait()；"
+                "闸门 action=allow 时才跑。否则原样返回。",
+        call_sites=("gateway/pipeline.py:final_reply = guard_portrait_reply(",),
+        tests=("tests/test_portrait_facts.py",),
+        added="2026-10-11",
+    ),
+    PostProcessor(
+        name="_dedup_encouragement",
+        target="ai_platform.generate.generator:_dedup_encouragement",
+        stage="generator（QA/CHAT 终审合成或 reference 出口）",
+        purpose="上一轮助手已说过「继续保持/坚持下去/为你加油/再接再厉」时，删掉本轮重复的鼓励句。",
+        trigger="history 里最近一条 out 命中 _ENCOURAGEMENT_RE；按句删，删空保留原文。",
+        call_sites=("ai_platform/generate/generator.py:return _dedup_encouragement(",),
+        added="2026-10-11",
+    ),
+    PostProcessor(
+        name="strip_exercise_receipt",
+        target="shared.utils.exercise_dedup:strip_exercise_receipt",
+        stage="pipeline（运动重复打卡）",
+        purpose="同一运动当天已记过时，去掉「已记下今天的××记录：…」回执前缀，只留闲聊部分。",
+        trigger="is_duplicate_exercise() 判定为重复且无新证据（has_new_exercise_evidence 为 False）。",
+        call_sites=("gateway/pipeline.py:strip_exercise_receipt(result.output.draft_reply)",),
+        tests=("tests/test_exercise_dedup.py",),
+    ),
+    PostProcessor(
+        name="resolve_false_claims",
+        target="shared.utils.claims:resolve_false_claims",
+        stage="pipeline（发送前）",
+        purpose="回复声称「已记下/已改/已删」但对应动作没成功时，终审开着就重写一次，否则删完成句。",
+        trigger="unmet_claims() 非空；闸门 action=allow。用药打卡一律不允许声称已记录。",
+        call_sites=("gateway/pipeline.py:final_reply = resolve_false_claims(",),
+        tests=("tests/test_hard_gates_1011.py",),
+        notes="内部用 without_false_claims 兜底删句；一句不剩回 NEUTRAL_ACK。",
+    ),
+    PostProcessor(
+        name="strip_profile_incomplete_tip",
+        target="ai_platform.safety_gate.templates:strip_profile_incomplete_tip",
+        stage="pipeline（发送层）",
+        purpose="去掉闸门/旧版「点这里补全健康档案」引导句，发送层再拼带真实链接的版本。",
+        trigger="发送前总是调用（文本里没有该句时无副作用）。",
+        call_sites=("gateway/pipeline.py:gate_templates.strip_profile_incomplete_tip(",),
+    ),
+    PostProcessor(
+        name="_clean_composed",
+        target="ai_platform.generate.composer:_clean_composed",
+        stage="composer",
+        purpose="去掉终审模型偶尔包的代码块/引号，压缩 3+ 连续空行。",
+        trigger="每次终审合成返回后。",
+        call_sites=("ai_platform/generate/composer.py:text = _clean_composed(raw)",),
+    ),
+    PostProcessor(
+        name="composer_output_redline_fallback",
+        target="ai_platform.safety_gate.gate:SafetyGate._check_output_redlines",
+        stage="generator._try_compose",
+        purpose="终审合成文本命中输出红线（用药/诊断等）时整段丢弃，回落闸门放行过的 reference。",
+        trigger="_check_output_redlines(text) 非 None。",
+        call_sites=("ai_platform/generate/generator.py:hit = SafetyGate._check_output_redlines(text)",),
+    ),
+    PostProcessor(
+        name="drop_old_dish_calorie_lines",
+        target="shared.utils.meal_correction:drop_old_dish_calorie_lines",
+        stage="pipeline（餐评纠正重算）",
+        purpose="客户纠正菜名后重算点评，丢掉仍在报旧菜热量的行（新名含旧字如「糙米饭」的保留）。",
+        trigger="餐评纠正路径重算后。",
+        call_sites=("gateway/pipeline.py:redo = drop_old_dish_calorie_lines(",),
+    ),
+    PostProcessor(
+        name="drop_invented_critical",
+        target="shared.utils.utterance_safety:drop_invented_critical",
+        stage="safety_gate（入库前，作用于抽取指标而非回复）",
+        purpose="理解层编出的危急读数（原话里没有）丢掉，防止误报危急值。",
+        trigger="指标达到危急阈值且 explicit_supports(原话) 为 False。非危急指标不动。",
+        call_sites=("ai_platform/safety_gate/gate.py:drop_invented_critical(raw_text, normalized",),
+        notes="与硬闸「记录须与原话一致」同源。",
+    ),
+)
+
+# 源码扫描时认作「后处理」的函数名前缀；新增同类函数须登记或列入 IGNORED
+SCAN_PREFIXES = ("strip_", "guard_", "_dedup_", "dedup_", "drop_")
+# 名字像但不是回复后处理的函数（解析/工具类）
+IGNORED: frozenset[str] = frozenset({
+    "_strip_negation_tail",   # 菜名解析
+})
+
+
+def by_name(name: str) -> PostProcessor:
+    for item in REGISTRY:
+        if item.name == name:
+            return item
+    raise KeyError(name)
+
+
+def describe() -> str:
+    """人读清单（工作台/文档用）。"""
+    lines = []
+    for item in REGISTRY:
+        lines.append(f"- {item.name} [{item.stage}]\n  管：{item.purpose}\n  触发：{item.trigger}")
+    return "\n".join(lines)
