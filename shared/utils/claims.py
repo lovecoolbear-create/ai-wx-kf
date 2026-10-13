@@ -39,6 +39,15 @@ _LEXICON_GROUPS = (
 _SENTENCE_END = re.compile(r"(?<=[。！？!?])")
 NEUTRAL_ACK = "收到～"
 
+# 转人工/转顾问。前面有没/未/不/没有时不算声称（与完成声明同一套否定保护）。
+_HANDOFF = re.compile(
+    r"(?<![没未不])(?<!没有)"
+    r"(?:转交|转给顾问|转达(?:顾问|营养师)|转接|转人工|"
+    r"通知(?:对方|顾问|营养师)|"
+    r"(?:顾问|营养师)(?:会|将|稍后)(?:联系|回复|关心|介入)|"
+    r"人工回复|紧急工单)"
+)
+
 _METRIC_BODY = (
     (re.compile(
         r"体重.{0,8}(?:记下了|已记下|记上了|记好了|已经记下|帮你记下)|"
@@ -58,6 +67,33 @@ _FORBIDDEN_FALLBACK = ("哪一餐", "哪个数")
 def claims_success(reply: str) -> bool:
     """回复在说这件事已经做成了。动作被跳过时不能留这种句子。"""
     return bool(_CLAIM.search(reply or ""))
+
+
+# 补档提醒会写入 alert_log，但没有人接手，不能当成转交已发生。
+_NOT_A_HANDOFF_ALERT = {"PROFILE_INCOMPLETE"}
+
+
+def handoff_backed(alerts, *, hold_draft: bool = False) -> bool:
+    """转交句成立：有人手上的告警，或顾问暂缓且草稿已经存下。"""
+    if hold_draft:
+        return True
+    return any(
+        flag and flag not in _NOT_A_HANDOFF_ALERT for flag in (alerts or []))
+
+
+def handoff_claimed(reply: str) -> bool:
+    """回复在说已经转交、会有人接手。没有告警或顾问草稿时不能留。"""
+    return bool(_HANDOFF.search(reply or ""))
+
+
+def without_unbacked_handoff(reply: str) -> str:
+    """删掉声称已经转交的句子。剩下的话留下；一句不剩就回「收到～」。"""
+    parts = [part.strip() for part in _SENTENCE_END.split(reply or "") if part.strip()]
+    kept = [part for part in parts if not handoff_claimed(part)]
+    body = "".join(kept).strip()
+    if not body or handoff_claimed(body):
+        return NEUTRAL_ACK
+    return body
 
 
 def without_false_claims(reply: str) -> str:
@@ -123,13 +159,17 @@ def unmet_claims(claims: list | None, reply: str, succeeded: set[str],
 
 def resolve_false_claims(reply: str, succeeded: set[str],
                          metric_types: set[str] | None = None,
-                         rewrite_once=None) -> str:
-    """对不上就重写一次；重写后仍对不上，或重写失败，就删掉完成句。
+                         rewrite_once=None, *,
+                         handoff_ok: bool = False) -> str:
+    """对不上就重写一次；重写后仍对不上，或重写失败，就删掉那一句。
 
-    不会改成「哪一餐 / 哪个数」。
+    完成句要对上已执行的动作。转交句只在 handoff_ok 时留下
+    （已经写入告警，或顾问暂缓且草稿已存）。不会改成「哪一餐 / 哪个数」，
+    也不会另编一句转交。
     """
     missing = unmet_claims(None, reply, succeeded, metric_types)
-    if not missing:
+    handoff_bad = (not handoff_ok) and handoff_claimed(reply)
+    if not missing and not handoff_bad:
         return reply or ""
     rewritten = None
     if rewrite_once is not None:
@@ -138,14 +178,18 @@ def resolve_false_claims(reply: str, succeeded: set[str],
         except Exception:
             rewritten = None
     if rewritten and rewritten.strip() and rewritten.strip() != (reply or "").strip():
-        if not unmet_claims(None, rewritten, succeeded, metric_types):
+        still_missing = unmet_claims(None, rewritten, succeeded, metric_types)
+        still_handoff = (not handoff_ok) and handoff_claimed(rewritten)
+        if not still_missing and not still_handoff:
             for banned in _FORBIDDEN_FALLBACK:
                 if banned in rewritten and banned not in (reply or ""):
                     break
             else:
                 return rewritten.strip()
         reply = rewritten
-    cleaned = without_false_claims(reply)
+    cleaned = without_false_claims(reply) if missing else (reply or "")
+    if not handoff_ok:
+        cleaned = without_unbacked_handoff(cleaned)
     for banned in _FORBIDDEN_FALLBACK:
         if banned in cleaned and banned not in (reply or ""):
             return NEUTRAL_ACK

@@ -52,7 +52,7 @@ from shared.utils.meal_critique import (
     photo_auto_enabled, profile_focus_lines, rule_fallback_critique,
     wants_photo_analysis, wants_photo_auto,
 )
-from shared.utils.claims import resolve_false_claims
+from shared.utils.claims import handoff_backed, resolve_false_claims
 from persistence.pending_store import PendingStore
 from shared.utils.report_text import (
     compare_report_numbers, format_lab_report_brief, is_lab_report_overall_ask,
@@ -985,8 +985,9 @@ class KfPipeline:
         payload = build_composer_payload(
             user_text, [], {}, reply or "",
             {"action": "allow",
-             "instruction": "删掉已记下、已改、已删这类完成句，其余的话留下。"
-                            "不要问哪一餐或哪个数。"},
+            "instruction": "删掉已记下、已改、已删这类完成句；没有真实转交时，"
+                           "也删掉转人工、转营养师、会有人回复这类句子。"
+                           "其余的话留下。不要问哪一餐或哪个数。不要新写转交。"},
         )
         return compose(payload)
 
@@ -2187,11 +2188,19 @@ class KfPipeline:
                         return KnowledgeRepository(sess).search(q, top_k=3)
                     finally:
                         sess.close()
+                def _raise_controlled_handoff(flag: str) -> None:
+                    alerts.raise_alerts(
+                        open_kfid, external_userid, [flag],
+                        ["controlled_topic_handoff"], text)
+                    if flag not in (gate_result.alerts or []):
+                        gate_result.alerts.append(flag)
+
                 final_reply = self.generator.generate(
                     user_text=text, gate_result=gate_result,
                     understanding_output=result.output, client=client,
                     knowledge_search=_kb_search, health=health,
-                    history=history)
+                    history=history,
+                    alert_raiser=_raise_controlled_handoff)
 
             # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）
             if (result.output is not None
@@ -2202,19 +2211,48 @@ class KfPipeline:
                 if adh == AdherenceStatus.YES:
                     final_reply = "好的，已记下今天按时吃了～"
                 elif adh == AdherenceStatus.NO:
-                    final_reply = "已记下今天还没吃，顾问稍后会关心你一声。"
+                    final_reply = "已记下今天还没吃。"
                 else:
                     final_reply = "收到，先帮你记下，有不清楚的再告诉我。"
 
-            # 没做成的「已记下 / 已改 / 已删」：开着终审就重写一次，然后删句。
-            # 用药打卡不允许声称已记录。红线模板本身不改。
+            # 没做成的「已记下 / 已改 / 已删」，以及没有告警、也不是顾问暂缓的转交句：
+            # 开着终审就重写一次，然后删句。用药打卡不允许声称已记录。
+            # 闸门的转人工 / 危急 / 升级模板不进这里。
             if gate_result.action.value == "allow":
+                from shared.utils.send_policy import decide_client_send
+                _intent = (result.output.intent.value
+                           if result.output is not None else None)
+                _qa = None
+                if result.output is not None and result.output.qa_subtype is not None:
+                    _qa = result.output.qa_subtype.value
+                _locked = bool(
+                    result.output is not None
+                    and getattr(result.output, "reply_lock", None) == "meal_critique"
+                    and is_meal_critique(final_reply or "")
+                )
+                _tentative = decide_client_send(
+                    gate_action=gate_result.action.value,
+                    intent=_intent,
+                    alerts=list(gate_result.alerts or []),
+                    reply=final_reply or "",
+                    qa_subtype=_qa,
+                    service_mode=getattr(profile, "service_mode", None) or "self",
+                    preserve_full=_locked,
+                    symptom_topic=symptom_topic(user_line),
+                )
+                _draft_saved = bool(
+                    _tentative.mode == "hold"
+                    and _tentative.save_draft
+                    and (_tentative.draft_text or "").strip()
+                )
                 claim_ok = set() if checkin else saved_claim_types
                 claim_metrics = set() if checkin else saved_metric_types
                 final_reply = resolve_false_claims(
                     final_reply or "", claim_ok, claim_metrics,
                     rewrite_once=lambda current: self._rewrite_false_claim_once(
-                        current, text))
+                        current, text),
+                    handoff_ok=handoff_backed(
+                        gate_result.alerts, hold_draft=_draft_saved))
 
                 # 画像事实题：模型若否认档案里已有的年龄/性别/档案，代码改口
                 from shared.utils.portrait import guard_portrait_reply
@@ -2245,6 +2283,7 @@ class KfPipeline:
                 preserve_full=critique_locked,
                 symptom_topic=symptom_topic(user_line),
             )
+            draft_saved = False
             if decision.save_draft and (decision.draft_text or "").strip():
                 AdviceDraftRepository(session).save(
                     client_id=profile.id,
@@ -2253,6 +2292,7 @@ class KfPipeline:
                     kind="qa" if intent_val == "qa" else "hold",
                     user_text=text,
                     draft_text=decision.draft_text)
+                draft_saved = True
                 logger.info("话术草稿已存 -> %s kind=%s subtype=%s mode=%s",
                             external_userid[:8], intent_val or "hold",
                             qa_sub, decision.mode)
@@ -2274,6 +2314,12 @@ class KfPipeline:
                         logger.exception("补档引导时间写回失败（不影响发送）")
                 else:
                     out_text = body or out_text
+            # 补档告警不是转人工。客户这句话里的转交，只有告警或暂缓草稿撑得住才留。
+            if not handoff_backed(
+                    gate_result.alerts,
+                    hold_draft=decision.mode == "hold" and draft_saved):
+                from shared.utils.claims import without_unbacked_handoff
+                out_text = without_unbacked_handoff(out_text)
             msglog.log(open_kfid, external_userid, "out", out_text,
                        gate_action=gate_result.action.value,
                        confidence=gate_result.confidence, model=result.model or None)

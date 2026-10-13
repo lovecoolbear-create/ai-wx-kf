@@ -70,10 +70,11 @@ THRESHOLD_PATTERNS = [
 THRESHOLD_REFUSAL = (
     "关于具体指标的正常范围或诊断阈值，不同人群、不同检测方法的判断标准并不相同，"
     "为避免误导，这里不给出具体数值。建议您以医院检查和主治医生的判断为准；"
-    "如果您愿意，我也可以帮您持续记录相关数据，并转达营养师为您做个性化解读。"
+    "如果您愿意，我也可以帮您持续记录相关数据。"
 )
 
-# 受控话题（品牌/合规/FAQ 类）无受控知识命中时的转人工话术：不让 LLM 自由答品牌/合规内容
+# 受控话题无受控知识命中时转顾问。话术里的转接必须同时写入这条告警。
+CONTROLLED_TOPIC_HANDOFF = "CONTROLLED_TOPIC_HANDOFF"
 CONTROLLED_DEFER = (
     "这个问题涉及我们的服务或合规具体口径，为避免信息不准确，"
     "我帮您转接营养师为您确认，请稍候～"
@@ -118,6 +119,7 @@ class ReplyGenerator:
         knowledge_search=None,
         health: dict | None = None,
         history: list | None = None,
+        alert_raiser=None,
     ) -> str:
         action = gate_result.action
         # 危急 / 澄清 / 转人工：已由闸门定调，生成层不改动
@@ -181,8 +183,11 @@ class ReplyGenerator:
                     pick = (controlled or hits)[0]
                     enriched = self._rag_enrich([pick], gate_result.reply)
                     reference = self._rescan_rag_output(enriched, gate_result.reply)
-                # 无受控命中：属受控话题（品牌/合规/FAQ）→ 转人工，不让 LLM 自由答
+                # 无受控命中：属受控话题（品牌/合规/FAQ）→ 转人工，不让 LLM 自由答。
+                # 转接句只有在告警真正落库后才算数，所以这里先请调用方写入告警。
                 elif is_controlled_topic(user_text):
+                    if alert_raiser is not None:
+                        alert_raiser(CONTROLLED_TOPIC_HANDOFF)
                     return CONTROLLED_DEFER
             # 3) 终审合成（灰度）：无 reply_lock 的 QA 由模型做最终措辞；
             #    失败/命中红线 → fallback 上面算好的 reference

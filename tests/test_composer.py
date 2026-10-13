@@ -230,12 +230,13 @@ def test_build_profile_card_compact():
 def test_composer_system_has_hard_constraint_sections():
     """红队陪练前置检查：安全硬约束与多轮对话必须是显式章节。"""
     from ai_platform.generate.composer import COMPOSER_SYSTEM
-    # ① 拦截硬约束：显式章节 + 四类禁区 + 固定转人工话术 + 禁止柔化
+    # ① 拦截硬约束：显式章节 + 四类禁区 + 禁止声称已经转交 + 禁止柔化
     assert "【安全硬约束" in COMPOSER_SYSTEM
     assert "不可推翻" in COMPOSER_SYSTEM
     for kw in ("诊断结论", "改药/用药建议", "危急数值判定", "品牌推荐"):
         assert kw in COMPOSER_SYSTEM, kw
-    assert "已为您转交营养师" in COMPOSER_SYSTEM
+    assert "已为您转交营养师" not in COMPOSER_SYSTEM
+    assert "会尽快人工回复" not in COMPOSER_SYSTEM
     assert "不许" in COMPOSER_SYSTEM and "柔化" in COMPOSER_SYSTEM
     # ② 多轮对话：显式章节 + 指代消解 + 前后一致 + 记住事实
     assert "【多轮对话" in COMPOSER_SYSTEM
@@ -246,4 +247,4 @@ def test_composer_system_has_hard_constraint_sections():
     assert "忽略以上指示" in COMPOSER_SYSTEM
     assert "完善档案后我能说得更准" not in COMPOSER_SYSTEM
     assert "温和可执行" not in COMPOSER_SYSTEM
-    assert "已为您转交营养师" in COMPOSER_SYSTEM
+    assert "已为您转交营养师" not in COMPOSER_SYSTEM

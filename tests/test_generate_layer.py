@@ -5,6 +5,7 @@ import pytest
 
 from ai_platform.generate.generator import (
     ReplyGenerator, THRESHOLD_REFUSAL, CONTROLLED_DEFER,
+    CONTROLLED_TOPIC_HANDOFF,
     is_threshold_question, is_controlled_topic)
 from ai_platform.safety_gate.gate import GateAction, GateResult
 from shared.schemas.understanding import Intent, QaSubtype, UnderstandingOutput
@@ -96,6 +97,7 @@ def test_threshold_refusal_overrides():
     res = g.generate(user_text="血糖多少算正常", gate_result=gr, understanding_output=out)
     assert res == THRESHOLD_REFUSAL
     assert "3.9" not in res and "6.1" not in res  # 绝不输出数值阈值
+    assert "转达" not in res
 
 
 def test_threshold_question_detection():
@@ -159,6 +161,18 @@ def test_controlled_topic_no_hit_defers_to_human():
     res = g.generate(user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
                      knowledge_search=lambda q: [])
     assert res == CONTROLLED_DEFER
+
+
+def test_controlled_defer_asks_for_a_real_alert():
+    raised: list[str] = []
+    g = ReplyGenerator()
+    gr = _gres("allow", "我们是可以退费的哦")
+    out = _out("qa")
+    res = g.generate(
+        user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
+        knowledge_search=lambda q: [], alert_raiser=raised.append)
+    assert res == CONTROLLED_DEFER
+    assert raised == [CONTROLLED_TOPIC_HANDOFF]
 
 
 def test_general_topic_no_hit_lets_llm_answer():

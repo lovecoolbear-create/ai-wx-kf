@@ -614,6 +614,12 @@ def test_advisor_symptom_hold_and_model_failure(monkeypatch):
     down = failed._reply(["这两天有点头晕"], KF, USER, "sym-down")
     assert down == QA_HOLD_ACK
     assert sm.LLM_TEMP_UNAVAILABLE not in down
+    s = db.get_session()
+    try:
+        fail_drafts = AdviceDraftRepository(s).list_for_client(USER)
+    finally:
+        s.close()
+    assert any("头晕" in (row.draft_text or "") for row in fail_drafts)
 
     plain, _stub = _pipe(monkeypatch, fail=True)
     self_down = plain._reply(["这两天有点头晕"], KF, USER, "sym-self-down")
