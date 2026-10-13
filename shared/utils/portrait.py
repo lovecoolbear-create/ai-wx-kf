@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 
 _PROFILE_FACT_ASK = re.compile(
-    r"(年龄|几岁|岁数|性别|男女|我的档案|有(?:没有|没)档案|档案吗|我的信息|"
+    r"(年龄|几岁|岁数|多大|性别|男女|我的档案|有(?:没有|没)档案|档案吗|我的信息|"
     r"我的资料|档案里|知道我的|了解我的|完善度|授权|基本信息|填写过)"
 )
 
@@ -148,7 +148,7 @@ def render_portrait_answer(user_text: str, portrait: dict) -> str:
     recent = portrait.get("recent_records") or {}
     blob = user_text or ""
 
-    if re.search(r"年龄|几岁|岁数", blob):
+    if re.search(r"年龄|几岁|岁数|多大", blob):
         if age is not None:
             return f"知道，档案里您的年龄是 {age} 岁。"
         return "档案里年龄这一项暂无。您可以直接告诉我，比如「今年三十五」，我帮您记下。"

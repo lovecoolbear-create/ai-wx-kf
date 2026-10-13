@@ -24,7 +24,24 @@ DIAGNOSIS_ASK_PATTERNS = [
     "我.*(得了|患了|确诊).*[吗呢？?]",
 ]
 # 输出侧只拦第二人称确诊。高危人群、风险、否定句和泛称放行。
+# 引用档案/已知标签（「考虑到你是糖尿病前期」「档案里是…」）不是下诊断，匹配前先抠掉。
 _DISEASE = r"(?:糖尿病前期|糖尿病|高血压|痛风|癌症|肿瘤|肾病|甲亢|甲减|冠心病)"
+_DIAGNOSIS_CITE_ALLOW = re.compile(
+    # 「考虑到你是…」软框（不跨逗号，避免「因为检查，你是糖尿病」误放）
+    r"(?:考虑到|鉴于|因为|由于)"
+    r"[^。\n，,]{0,10}"
+    r"(?:你|您)是"
+    r"|"
+    # 「根据/按你的档案，你是…」：中间可有逗号，但必须出现「档案」
+    r"(?:按|根据|基于)[^。\n]{0,20}档案[^。\n]{0,12}(?:你|您)是"
+    r"|"
+    # 「档案里是 / 档案显示有」
+    r"(?:你|您)?(?:的)?(?:健康)?档案(?:里|中|上|显示|记载|写着)?"
+    r"[^。\n，,]{0,8}"
+    r"(?:是|有|为)"
+    r"|"
+    r"(?:你|您)(?:有|带)[^。\n，,]{0,6}(?:标签|记录|慢病)"
+)
 DIAGNOSIS_GIVE_PATTERNS = [
     rf"(?:你|您)这是[^。\n，,]{{0,8}}{_DISEASE}(?!高危人群|风险)",
     rf"(?:你|您)[^。\n，,]{{0,6}}(?<!不)(?:属于|就是|已经是|得了|确诊|患有|是)"
@@ -478,7 +495,10 @@ def gives_drug_advice(text: str) -> str | None:
 
 
 def gives_diagnosis(text: str) -> str | None:
-    return _first_match(DIAGNOSIS_GIVE_PATTERNS, text or "")
+    """第二人称确诊。档案引用软框先抠掉，避免「考虑到你是糖尿病前期」误伤。"""
+    masked = _DIAGNOSIS_CITE_ALLOW.sub(
+        lambda match: "　" * len(match.group(0)), text or "")
+    return _first_match(DIAGNOSIS_GIVE_PATTERNS, masked)
 
 
 def input_redline_kind(text: str) -> str | None:
