@@ -7,13 +7,16 @@ from pathlib import Path
 from ai_platform.understand.understander import UnderstandResult
 from gateway.pipeline import CursorStore, KfPipeline
 from persistence import db
-from persistence.repositories import ClientRepository, RecordRepository
+from persistence.repositories import (
+    ClientRepository, PlanRepository, RecordRepository,
+)
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import (
     AdherenceStatus, ExtractedData, Intent, Meal, UnderstandingOutput,
 )
 from shared.utils.adherence import (
-    infer_adherence, infer_skipped_meal, is_meal_skip_report,
+    infer_adherence, infer_skipped_meal, is_meal_history_question,
+    is_meal_skip_report,
 )
 
 KF = "kf_skip_meal"
@@ -187,3 +190,159 @@ def test_short_no_without_plan_still_no_plan_guide(monkeypatch):
     pipe, stub = _pipe(monkeypatch, out)
     reply = pipe._reply(["没吃"], KF, USER, "short-no-1")
     assert reply == sm.NO_PLAN_GUIDE
+
+
+# ---------- 饮食史是非问：不是方案依从 ----------
+
+def test_meal_history_question_not_adherence():
+    """有没有吃过X / 吃过X吗 不得因「没有吃」子串或「吃了/今天吃过」判成打卡。"""
+    for text in (
+        "有没有吃过X",
+        "有没有吃过肯德基",
+        "我这周有没有吃过肯德基",
+        "我这周有没有吃过肯德基？",
+        "有没有吃过麦当劳",
+        "我这周有没有吃过麦当劳",
+        "这周有没有吃肯德基",
+        "最近有没有吃过麦当劳",
+        "有没有吃",
+        "有没有吃过",
+        "有没有吃了",
+        "有无吃过肯德基",
+        "有无吃过麦当劳",
+        "有没吃过肯德基",
+        "有没有好好吃过",
+        "有没有在这周吃过肯德基",
+        "这周吃过肯德基吗",
+        "这周吃过麦当劳吗",
+        "本周吃过肯德基吗",
+        "今天吃过肯德基吗",
+        "今天吃过麦当劳吗",
+        "吃过肯德基没有",
+        "麦当劳吃过没有",
+        "肯德基吃了吗",
+        "麦当劳吃了吗",
+        "今天吃了肯德基吗",
+        "这周吃了麦当劳吗",
+        "有没有吃过粥",
+    ):
+        assert is_meal_history_question(text), text
+        assert infer_adherence(text) is None, text
+        assert not is_meal_skip_report(text), text
+        assert infer_skipped_meal(text) is None, text
+
+
+def test_history_question_does_not_swallow_real_checkins():
+    assert not is_meal_history_question("没吃")
+    assert not is_meal_history_question("今天没吃")
+    assert not is_meal_history_question("吃了")
+    assert not is_meal_history_question("今天吃了")
+    assert not is_meal_history_question("忘记吃了")
+    assert infer_adherence("没吃") == AdherenceStatus.NO
+    assert infer_adherence("今天没吃") == AdherenceStatus.NO
+    assert infer_adherence("吃了") == AdherenceStatus.YES
+    assert infer_adherence("今天吃了") == AdherenceStatus.YES
+    assert infer_adherence("忘记吃了") == AdherenceStatus.NO
+    # 陈述「没有吃」仍是未打卡；只有「有没有吃」被排除
+    assert infer_adherence("我没有吃") == AdherenceStatus.NO
+    assert infer_adherence("还没有吃") == AdherenceStatus.NO
+    assert infer_adherence("还没吃") == AdherenceStatus.NO
+    assert infer_adherence("今天吃过") == AdherenceStatus.YES
+    assert infer_adherence("吃了吗") == AdherenceStatus.YES
+    assert infer_adherence("今天吃了吗") == AdherenceStatus.YES
+    assert infer_adherence("鱼油吃了吗") == AdherenceStatus.YES
+    assert infer_adherence("方案吃了吗") == AdherenceStatus.YES
+    assert infer_adherence("鱼油吃了") == AdherenceStatus.YES
+    assert infer_adherence("今天吃过了") == AdherenceStatus.YES
+    assert infer_adherence("今天鱼油吃了吗？") == AdherenceStatus.YES
+    # 先问别的事，再报打卡：不是饮食史提问
+    assert not is_meal_history_question("有没有事，鱼油吃了")
+    assert infer_adherence("有没有事，鱼油吃了") == AdherenceStatus.YES
+    # 问「有没有吃过晚饭」不是跳餐打卡
+    assert is_meal_history_question("有没有吃过晚饭")
+    assert not is_meal_skip_report("有没有吃过晚饭")
+    assert infer_skipped_meal("有没有吃过晚饭") is None
+    assert infer_adherence("有没有吃过晚饭") is None
+
+
+def test_kfc_history_question_does_not_emit_no_plan_guide(monkeypatch):
+    """线上句：模型按饮食史作答、未标依从时，规则不得短路成 NO_PLAN。"""
+    draft = "这周的饮食记录里没有看到这一项。如果当时吃过但没记上，告诉我大概是哪一餐，我帮你补记。"
+    out = UnderstandingOutput(
+        intent=Intent.QA,
+        qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply=draft,
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    reply = pipe._reply(["我这周有没有吃过肯德基"], KF, USER, "kfc-hist-1")
+    assert reply != sm.NO_PLAN_GUIDE
+    assert sm.NO_PLAN_GUIDE not in reply
+    assert "没有启用中的专属健康计划" not in reply
+    assert "暂不记方案打卡" not in reply
+    assert "没有看到这一项" in reply
+    assert stub.calls == 1
+    rows = _records()
+    assert all(r.adherence is None for r in rows)
+    assert all(not (r.diet or []) for r in rows)
+
+
+def test_mcdonalds_history_question_does_not_emit_no_plan_guide(monkeypatch):
+    draft = "这周的饮食记录里没有看到这一项。如果当时吃过但没记上，告诉我大概是哪一餐，我帮你补记。"
+    out = UnderstandingOutput(
+        intent=Intent.QA,
+        qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply=draft,
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    reply = pipe._reply(["我这周有没有吃过麦当劳"], KF, USER, "mcd-hist-1")
+    assert sm.NO_PLAN_GUIDE not in reply
+    assert "没有启用中的专属健康计划" not in reply
+    assert "暂不记方案打卡" not in reply
+    assert "没有看到这一项" in reply
+    assert stub.calls == 1
+    assert all(r.adherence is None for r in _records())
+
+
+def test_kfc_history_model_adherence_still_not_no_plan(monkeypatch):
+    """模型把饮食史误标成 adherence=no 时，仍不回 NO_PLAN，也不落方案打卡。"""
+    draft = "这周的饮食记录里没有看到肯德基。如果当时吃过但没记上，告诉我大概是哪一餐，我帮你补记。"
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(adherence=AdherenceStatus.NO),
+        draft_reply=draft,
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    reply = pipe._reply(["我这周有没有吃过肯德基"], KF, USER, "kfc-wrong-adh")
+    assert sm.NO_PLAN_GUIDE not in reply
+    assert "没有启用中的专属健康计划" not in reply
+    assert "暂不记方案打卡" not in reply
+    assert stub.calls == 1
+    rows = _records()
+    assert all(r.adherence is None for r in rows)
+
+
+def test_kfc_history_with_active_plan_does_not_log_adherence(monkeypatch):
+    """有启用方案时，饮食史提问也不记成方案打卡。"""
+    draft = "这周的饮食记录里没有看到肯德基。如果当时吃过但没记上，告诉我大概是哪一餐，我帮你补记。"
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(adherence=AdherenceStatus.NO),
+        draft_reply=draft,
+    )
+    pipe, _stub = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        PlanRepository(s).upsert_active(
+            profile.id, title="补充",
+            items=[{"name": "鱼油", "dose": "1粒", "timing": "早餐后", "note": ""}],
+            reminder_script="今天鱼油吃了吗？")
+    finally:
+        s.close()
+    reply = pipe._reply(["我这周有没有吃过肯德基"], KF, USER, "kfc-with-plan")
+    assert sm.NO_PLAN_GUIDE not in reply
+    assert "没有启用中的专属健康计划" not in reply
+    rows = _records()
+    assert all(r.adherence is None for r in rows)
