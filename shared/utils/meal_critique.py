@@ -290,7 +290,10 @@ def _kcal_sentence(kcal: str) -> str:
     t = _normalize_kcal_ranges(t)
     if not re.search(r"约|大概|左右", t):
         t = "大约 " + t
-    if "大卡" not in t:
+    # 千卡和大卡是同一单位。已写出任一单位就不再补。
+    # 要补时先收掉句末标点，避免句号后面再接出孤立的「大卡。」
+    if "大卡" not in t and "千卡" not in t:
+        t = t.rstrip().rstrip("。！？…").rstrip()
         t += " 大卡"
     return _sentence(t)
 
