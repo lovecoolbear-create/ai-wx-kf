@@ -300,6 +300,50 @@ def test_bare_number_tip_is_dropped():
     assert render_critique_text(items=["鱼"], tip="3", logged=True) == "已记下这餐，有鱼。"
 
 
+def test_qianka_period_does_not_orphan_daka():
+    """线上：千卡句以句号收束后，渲染又补了「大卡。」"""
+    kcal = "这一餐大约在500–700千卡之间，按一个人吃、不是称过。"
+    raw = (
+        '{"items":["口蘑","熟虾","煎蛋","豆角","青椒炒肉片","米饭","清汤"],'
+        '"overall":"这是一顿包含多种食材的均衡餐食",'
+        '"kcal":"这一餐大约在500–700千卡之间，按一个人吃、不是称过。",'
+        '"tip":"可以考虑增加一些蔬菜来进一步丰富膳食纤维"}'
+    )
+    text = critique_text_from_model(raw, logged=True)
+    assert kcal in text.splitlines()
+    flat = text.replace(" ", "").replace("\n", "")
+    assert "不是称过。大卡" not in flat
+    assert "大卡" not in text
+    direct = render_critique_text(items=["鱼"], kcal=kcal, logged=True)
+    assert kcal in direct.splitlines()
+    assert "大卡" not in direct
+
+    # 有千卡、没有大卡、句末也没有句号：只补句号，不补第二单位
+    qian = render_critique_text(items=["鱼"], kcal="大约 400 千卡", logged=True)
+    assert "大约 400 千卡。" in qian
+    assert "大卡" not in qian
+
+    # 句号收束但还没有单位：单位留在同一句里，不能变成「。大卡。」
+    ended = render_critique_text(items=["鱼"], kcal="大约 500。", logged=True)
+    assert "大约 500 大卡。" in ended
+    assert "。大卡" not in ended.replace(" ", "")
+    assert ended.count("大卡") == 1
+
+    # 结构化区间仍是大约 a–b 大卡，只出现一次
+    pair = critique_text_from_model(
+        '{"items":["鱼"],"overall":"","kcal":{"min":500,"max":700},"tip":""}',
+        logged=True,
+    )
+    assert "大约 500–700 大卡" in pair
+    assert pair.count("大卡") == 1
+    assert "千卡" not in pair
+
+    # 纯数字仍然只补一次大卡
+    bare = render_critique_text(items=["鱼"], kcal="650", logged=True)
+    assert "大约 650 大卡。" in bare
+    assert bare.count("大卡") == 1
+
+
 def test_kcal_without_a_number_is_omitted():
     text = render_critique_text(items=["鱼"], kcal="看不清", logged=True)
     assert text == "已记下这餐，有鱼。"
