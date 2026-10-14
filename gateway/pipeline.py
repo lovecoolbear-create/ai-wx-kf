@@ -33,8 +33,11 @@ from shared.config.settings import InMemoryConfigStore
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import (
-    infer_adherence, infer_skipped_meal, is_meal_history,
-    is_meal_skip_report,
+    ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY, ADH_RECEIPT_NO,
+    ADH_RECEIPT_YES, PENDING_NAMESPACE, PENDING_TTL_SECONDS,
+    adherence_for_plan_context, food_diet_item,
+    infer_skipped_meal, is_adherence_topic_change, is_meal_history,
+    is_meal_skip_report, pending_checkin, statement_checkin,
 )
 from shared.utils.clarify_followup import (
     already_critiqued_this_meal, dialog_excerpt, followup_kind,
@@ -238,6 +241,9 @@ class KfPipeline:
         # 短句（≤20 字）未选时会回写挂起并续期（见下方 report_identity 处理）。
         self._pending_report_identity = PendingStore(
             "report_identity", ttl_seconds=7 * 24 * 3600)
+        # 方案打卡窗：顾问确认催办成功后 24h。菜单点选或短确认才写依从。
+        self._pending_plan_adherence = PendingStore(
+            PENDING_NAMESPACE, ttl_seconds=PENDING_TTL_SECONDS)
         # 连发窗口内「稍等」去重：{(open_kfid, uid): last_wait_ts}
         self._recent_lab_report_wait: dict[tuple[str, str], float] = {}
         # 连发窗口内最近一页到达时间（用于安静后再发链接）
@@ -337,11 +343,17 @@ class KfPipeline:
             logger.info("客户事件: %s", msg.get("event", {}).get("event_type"))
             return
         if msgtype == "text":
-            text = msg.get("text", {}).get("content", "").strip()
+            body = msg.get("text") or {}
+            text = (body.get("content") or "").strip()
+            menu_id = str(body.get("menu_id") or "").strip()
             logger.info("客户消息: %s", text[:100])
             if self._pre_dispatch(open_kfid, external_userid, text):
                 return  # 身份披露 / 授权门已处理，不进正常链路
             self._log_incoming(open_kfid, external_userid, text)
+            if menu_id in (ADH_MENU_YES, ADH_MENU_NO):
+                self._handle_adherence_menu(
+                    open_kfid, external_userid, menu_id, text, msgid)
+                return
             await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
                 type="text", content=text, timestamp=time.time(), msg_id=msgid))
             self._track_buffered(open_kfid)  # P0-4：游标等冲刷完成再推进
@@ -928,6 +940,55 @@ class KfPipeline:
         finally:
             session.close()
 
+    def _handle_adherence_menu(self, open_kfid: str, external_userid: str,
+                               menu_id: str, text: str, msgid: str) -> None:
+        """菜单点选：代码写依从，不走理解层，也不走宽关键词。"""
+        from persistence.repositories import PlanRepository
+        from shared.schemas.understanding import ExtractedData
+        yes = menu_id == ADH_MENU_YES
+        key = (open_kfid, external_userid)
+        session = get_session()
+        try:
+            records = RecordRepository(session)
+            msglog = MessageLogRepository(session)
+            profile = ClientRepository(session).get_or_create(
+                external_userid, open_kfid)
+            plan = PlanRepository(session).get_active(profile.id)
+            if plan is None:
+                reply = sm.NO_PLAN_GUIDE
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="no_plan_adh")
+                self._pending_plan_adherence.pop(key, None)
+                self._send(open_kfid, external_userid, reply)
+                logger.info("菜单打卡无方案 -> %s", external_userid[:8])
+                return
+            if ((msgid and records.already_saved(msgid))
+                    or records.today_adherence(profile.id) is not None):
+                reply = ADH_RECEIPT_ALREADY
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="adh_menu_dup")
+                self._pending_plan_adherence.pop(key, None)
+                self._send(open_kfid, external_userid, reply)
+                logger.info("菜单打卡当日已记下 -> %s", external_userid[:8])
+                return
+            status = AdherenceStatus.YES if yes else AdherenceStatus.NO
+            records.save_input(
+                client_id=profile.id,
+                raw_text=text or ("已吃" if yes else "未吃"),
+                extracted=ExtractedData(adherence=status),
+                normalized_metrics=[],
+                confidence=1.0,
+                msgid=msgid or None,
+            )
+            reply = ADH_RECEIPT_YES if yes else ADH_RECEIPT_NO
+            msglog.log(open_kfid, external_userid, "out", reply,
+                       gate_action="adh_menu")
+            self._pending_plan_adherence.pop(key, None)
+            self._send(open_kfid, external_userid, reply)
+            logger.info("菜单打卡 %s -> %s", status.value, external_userid[:8])
+        finally:
+            session.close()
+
     # ---------- 原文硬闸：危急 / 家人读数 / 报告对比 / 虚假声称 ----------
 
     def _recent_record_kinds(self, records, client_id: int) -> set[str]:
@@ -1453,6 +1514,100 @@ class KfPipeline:
             self._maybe_persist_cursor(batch.open_kfid)
 
     # ---------- 回复生成：档案读取 → 理解层 → 安全闸门 → 落库 ----------
+
+    def _apply_adherence_window(
+            self, result, src: str, open_kfid: str, external_userid: str,
+            plan, plan_names, redline_now: str | None) -> None:
+        """按打卡窗收紧依从。红线句不动，避免把用药/危急吞进打卡。"""
+        from shared.constants.redlines import (
+            asks_about_drug, is_medication_checkin,
+        )
+        from shared.schemas.understanding import Metric, MetricContext
+        from shared.utils.utterance_metrics import extract_explicit_metrics
+        from shared.utils.utterance_safety import subject_is_self
+
+        if result is None or result.output is None:
+            return
+        ex = result.output.extracted_data
+        key = (open_kfid, external_userid)
+        if is_meal_history(src):
+            if ex.adherence is not None:
+                ex.adherence = None
+                logger.info("饮食史非方案依从 -> %s", external_userid[:8])
+            if not redline_now:
+                self._pending_plan_adherence.pop(key, None)
+            return
+        if redline_now or asks_about_drug(src) or is_medication_checkin(src):
+            return
+
+        pending_open = self._pending_plan_adherence.get(key) is not None
+        title = (getattr(plan, "title", None) or "") if plan else ""
+        names = plan_names or []
+        if not subject_is_self(src):
+            ex.adherence = None
+            return
+        food = None if is_meal_skip_report(src) else food_diet_item(
+            src, names, title)
+        if food is not None:
+            already = any(
+                (getattr(d, "item", None) or "") == food.item
+                for d in (ex.diet or [])
+            )
+            if not already:
+                ex.diet.append(food)
+            if result.output.intent in (Intent.CHAT, Intent.QA):
+                result.output.intent = Intent.INPUT
+                result.output.qa_subtype = None
+
+        if is_meal_skip_report(src):
+            ex.adherence = None
+            if pending_open:
+                self._pending_plan_adherence.pop(key, None)
+            return
+
+        checkin = False
+        if pending_open:
+            signal = pending_checkin(src, names, title)
+            ex.adherence = signal
+            checkin = signal is not None
+            if signal is not None and result.output.intent in (
+                    Intent.CHAT, Intent.QA):
+                result.output.intent = Intent.INPUT
+                result.output.qa_subtype = None
+        elif adherence_for_plan_context(src, names, title) is not None:
+            guessed = adherence_for_plan_context(src, names, title)
+            ex.adherence = guessed
+            checkin = guessed is not None
+            if guessed is not None and result.output.intent == Intent.CHAT:
+                result.output.intent = Intent.INPUT
+        elif plan is None and statement_checkin(src) is not None and food is None:
+            # 无方案的短确认仍走 NO_PLAN，不在这里写成打卡
+            if ex.adherence is None:
+                ex.adherence = statement_checkin(src)
+            if result.output.intent == Intent.CHAT:
+                result.output.intent = Intent.INPUT
+        else:
+            # 窗外、又没有补剂/方案名：模型抽到的依从也丢掉。裸「吃了」不落库。
+            ex.adherence = None
+
+        if ex.adherence is not None and not ex.metrics:
+            ctx_map = {
+                "fasting": MetricContext.FASTING,
+                "postprandial": MetricContext.POSTPRANDIAL,
+                "random": MetricContext.RANDOM,
+            }
+            for item in extract_explicit_metrics(src):
+                ex.metrics.append(Metric(
+                    type=item.type, value=item.value, unit=item.unit,
+                    context=ctx_map.get(item.context or ""),
+                ))
+
+        if not pending_open:
+            return
+        has_log = bool(ex.metrics or ex.diet or ex.exercise or ex.symptoms)
+        if checkin or is_adherence_topic_change(
+                src, has_log=has_log, plan_names=names, plan_title=title):
+            self._pending_plan_adherence.pop(key, None)
 
     def _reply(self, texts: list[str], open_kfid: str, external_userid: str,
                msgid: str = "") -> str:
@@ -2110,22 +2265,10 @@ class KfPipeline:
                     logger.info("跳餐记饮食非方案依从 -> %s %s",
                                 external_userid[:8],
                                 skipped.item if skipped else "?")
-            # 饮食史（问吃过没有，或陈述吃过/没吃过某物）不是方案打卡。
-            # 模型若误标 adherence，清掉，避免无方案 NO_PLAN，有方案也不记打卡。
-            if (result.output is not None
-                    and is_meal_history(user_text_only(texts) or text)
-                    and result.output.extracted_data.adherence is not None):
-                result.output.extracted_data.adherence = None
-                logger.info("饮食史非方案依从 -> %s", external_userid[:8])
-            # 依从兜底：模型没抽到时，用规则从原文补 yes/no
-            # （跳餐/带餐次/饮食史在 infer_adherence 内已排除）
-            if (result.output is not None
-                    and result.output.extracted_data.adherence is None):
-                guessed = infer_adherence(user_text_only(texts) or text)
-                if guessed is not None:
-                    result.output.extracted_data.adherence = guessed
-                    if result.output.intent == Intent.CHAT:
-                        result.output.intent = Intent.INPUT
+            # 饮食史仍不是方案打卡。打卡窗、食物宾语、窗外裸「吃了」在这里收紧。
+            self._apply_adherence_window(
+                result, user_text_only(texts) or text, open_kfid,
+                external_userid, _pl, plan_names, redline_now)
             # 运动兜底：只看客户原文，不看 [图片] VL 描述（避免图里「骑车」误记）
             if result.output is not None:
                 ex_data = result.output.extracted_data
@@ -2240,6 +2383,18 @@ class KfPipeline:
                 # 别人的餐即使理解层抽成了饮食，也不进当前档案
                 if third_party_meal and ex.diet:
                     ex.diet = []
+                if (ex.adherence is not None
+                        and records.today_adherence(profile.id) is not None):
+                    only_adh = (not ex.metrics and not ex.diet
+                                and not ex.symptoms and not ex.exercise)
+                    ex.adherence = None
+                    if only_adh:
+                        reply = ADH_RECEIPT_ALREADY
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="adh_dup")
+                        logger.info("当日依从已记下，不重复写 -> %s",
+                                    external_userid[:8])
+                        return reply
                 if ex.metrics or ex.diet or ex.symptoms or ex.exercise or ex.adherence is not None:
                     # 当日同指标重复打卡拦截（危急值除外：立即落库不等确认）。
                     # 血糖/血压/心率一天多次正常，仅同测量语境（空腹/餐后）才算重复
@@ -2323,16 +2478,29 @@ class KfPipeline:
                     alerts, gate_result, result.output, profile, user_line,
                     open_kfid, external_userid, text, final_reply)
 
-            # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）
+            # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）。
+            # 依从没被算进置信度，空草稿常被闸门换成「记饮食还是运动」；
+            # 已经写下打卡时，用短回执换掉这句空问。
+            _adh_draft = ""
+            if result.output is not None:
+                _adh_draft = (result.output.draft_reply or "").strip()
+            _generic_clarify = (
+                (final_reply or "").strip()
+                == gate_templates.CLARIFICATION_FALLBACK.strip()
+            )
             if (result.output is not None
                     and result.output.intent.value == "input"
                     and result.output.extracted_data.adherence is not None
-                    and not (final_reply or "").strip()):
+                    and (
+                        not (final_reply or "").strip()
+                        or (not _adh_draft and _generic_clarify
+                            and "logged_adherence" in saved_claim_types)
+                    )):
                 adh = result.output.extracted_data.adherence
                 if adh == AdherenceStatus.YES:
-                    final_reply = "好的，已记下今天按时吃了～"
+                    final_reply = ADH_RECEIPT_YES
                 elif adh == AdherenceStatus.NO:
-                    final_reply = "已记下今天还没吃。"
+                    final_reply = ADH_RECEIPT_NO
                 else:
                     final_reply = "收到，先帮你记下，有不清楚的再告诉我。"
 

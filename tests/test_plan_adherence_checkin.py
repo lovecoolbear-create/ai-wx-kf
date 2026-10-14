@@ -1,0 +1,480 @@
+"""方案打卡：顾问确认后发微信客服 msgmenu，24h 内短确认才记依从。
+
+Alex Wang 的规则：窗外裸「吃了」不落库；食物宾语不是方案打卡；
+菜单 adh_yes/adh_no 走代码；无方案不写、回 NO_PLAN_GUIDE。
+"""
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from ai_platform.shadow.daily_tasks import beijing_today
+from ai_platform.understand.understander import UnderstandResult
+from gateway.pipeline import CursorStore, KfPipeline
+from gateway.webhook.kf_client import KfClient
+from persistence import db
+from persistence.models import MessageLog, PendingState
+from persistence.pending_store import PendingStore
+from persistence.repositories import (
+    AdvisorTaskRepository, ClientRepository, PlanRepository, RecordRepository,
+)
+from shared.constants import service_messages as sm
+from shared.schemas.understanding import (
+    AdherenceStatus, ExtractedData, Intent, UnderstandingOutput,
+)
+from shared.utils.adherence import (
+    ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY, ADH_RECEIPT_YES,
+    PENDING_NAMESPACE, PENDING_TTL_SECONDS, WINDOW_CUE,
+    adherence_menu_clicks, adherence_menu_head, ate_food_item,
+    infer_adherence, pending_checkin, statement_checkin,
+)
+from workbench.routes import create_workbench_router
+
+KF = "kf_adh_menu"
+USER = "u_adh_menu"
+TOKEN = "adh-menu-token"
+
+
+class _FakeKf:
+    def __init__(self):
+        self.sent = []
+        self.menus = []
+
+    def trans_service_state(self, *a, **k):
+        return {}
+
+    def send_text(self, external_userid, open_kfid, content):
+        self.sent.append(content)
+        return {}
+
+    def send_msgmenu(self, touser, open_kfid, *, head_content, clicks,
+                     tail_content=""):
+        self.menus.append({
+            "touser": touser,
+            "open_kfid": open_kfid,
+            "head": head_content,
+            "clicks": list(clicks),
+            "tail": tail_content,
+        })
+        return {}
+
+
+class _Stub:
+    def __init__(self, output):
+        self.output = output
+        self.calls = 0
+
+    def understand(self, message_batch, client_context, session_summary=""):
+        self.calls += 1
+        return UnderstandResult(
+            output=self.output, parse_error=False, model="stub", raw="")
+
+
+def _setup(monkeypatch, output=None, *, with_plan=True, title="控糖营",
+           reminder="今天鱼油吃了吗？", plan_item="鱼油"):
+    workdir = tempfile.mkdtemp(prefix="t_adh_menu_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+    db.reset_for_tests()
+    db.init_db()
+    kf = _FakeKf()
+    stub = _Stub(output or UnderstandingOutput(
+        intent=Intent.INPUT, extracted_data=ExtractedData(), draft_reply=""))
+    pipe = KfPipeline(
+        kf=kf, understander=stub,
+        cursor_store=CursorStore(Path(workdir) / "c.json"),
+    )
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(USER, KF, sm.CONSENT_VERSION)
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        profile.age = 45
+        profile.gender = "男"
+        profile.service_mode = "self"
+        s.commit()
+        if with_plan:
+            PlanRepository(s).upsert_active(
+                profile.id, title=title,
+                items=[{"name": plan_item, "dose": "1粒",
+                        "timing": "早餐后", "note": ""}],
+                reminder_script=reminder)
+    finally:
+        s.close()
+    return pipe, stub, kf
+
+
+def _records():
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        return RecordRepository(s).list_for_client(profile.id)
+    finally:
+        s.close()
+
+
+def _open_window(pipe, title="控糖营"):
+    pipe._pending_plan_adherence[(KF, USER)] = {
+        "kind": "plan_adherence", "plan_title": title,
+    }
+
+
+def _reply(pipe, text, msgid):
+    return pipe._reply([text], KF, USER, msgid)
+
+
+def _menu_msg(menu_id, content, msgid):
+    return {
+        "origin": 3,
+        "msgtype": "text",
+        "external_userid": USER,
+        "msgid": msgid,
+        "send_time": int(time.time()),
+        "text": {"content": content, "menu_id": menu_id},
+    }
+
+
+def _adh(rows):
+    return [r.adherence for r in rows if r.adherence]
+
+
+# ---------- 结构规则（不靠品牌词表）----------
+
+def test_food_object_is_not_short_checkin():
+    assert ate_food_item("吃了苹果") == "苹果"
+    assert ate_food_item("吃了肯德基") == "肯德基"
+    assert ate_food_item("吃了，血糖6.1") is None
+    assert ate_food_item("吃了，血糖 6.1") is None
+    assert statement_checkin("吃了") == AdherenceStatus.YES
+    assert statement_checkin("没吃") == AdherenceStatus.NO
+    assert statement_checkin("已吃") == AdherenceStatus.YES
+    assert statement_checkin("未吃") == AdherenceStatus.NO
+    assert statement_checkin("今天吃了") == AdherenceStatus.YES
+    assert statement_checkin("今天没吃") == AdherenceStatus.NO
+    assert statement_checkin("忘记吃了") == AdherenceStatus.NO
+    assert statement_checkin("还没吃") == AdherenceStatus.NO
+    assert statement_checkin("吃了，血糖6.1") == AdherenceStatus.YES
+    assert statement_checkin("吃了苹果") is None
+    assert statement_checkin("孩子吃了") is None
+    assert infer_adherence("吃了") == AdherenceStatus.YES
+    assert infer_adherence("吃了苹果") is None
+    assert infer_adherence("吃了肯德基") is None
+    assert infer_adherence("有没有吃过肯德基") is None
+    assert pending_checkin("吃了") == AdherenceStatus.YES
+    assert pending_checkin("吃了苹果") is None
+    assert pending_checkin("鱼油吃了") == AdherenceStatus.YES
+    assert pending_checkin("吃了，血糖 6.1") == AdherenceStatus.YES
+
+
+def test_menu_head_falls_back_to_plan_name():
+    assert adherence_menu_head("今天鱼油吃了吗？", "控糖营") == "今天鱼油吃了吗？"
+    head = adherence_menu_head("", "控糖营")
+    assert "控糖营" in head
+    assert adherence_menu_clicks() == [(ADH_MENU_YES, "已吃"), (ADH_MENU_NO, "未吃")]
+    assert "完成" not in WINDOW_CUE
+    assert "吃了" in WINDOW_CUE and "没吃" in WINDOW_CUE
+
+
+def test_send_msgmenu_payload_is_kf_menu_not_template_card():
+    captured = {}
+
+    class _Http:
+        def post(self, url, params=None, json=None):
+            captured["url"] = url
+            captured["json"] = json
+            return type("R", (), {"json": lambda self: {"errcode": 0}})()
+
+    class _TM:
+        def get(self):
+            return "tok"
+
+    KfClient(_TM(), client=_Http()).send_msgmenu(
+        "u1", "kf1",
+        head_content="今天鱼油吃了吗？",
+        clicks=adherence_menu_clicks(),
+        tail_content=WINDOW_CUE,
+    )
+    body = captured["json"]
+    assert body["msgtype"] == "msgmenu"
+    assert "template_card" not in body
+    menu = body["msgmenu"]
+    assert menu["head_content"] == "今天鱼油吃了吗？"
+    assert menu["tail_content"] == WINDOW_CUE
+    clicks = menu["list"]
+    assert len(clicks) == 2
+    assert clicks[0]["type"] == "click"
+    assert clicks[0]["click"] == {"id": "adh_yes", "content": "已吃"}
+    assert clicks[1]["click"] == {"id": "adh_no", "content": "未吃"}
+
+
+# ---------- 顾问确认 → msgmenu + 24h 窗 ----------
+
+def _workbench(monkeypatch, kf, *, reminder="今天鱼油吃了吗？", title="控糖营",
+               draft="今天鱼油吃了吗？"):
+    workdir = tempfile.mkdtemp(prefix="t_adh_wb_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    db.reset_for_tests()
+    db.init_db()
+    s = db.get_session()
+    try:
+        c = ClientRepository(s).get_or_create(USER, KF)
+        PlanRepository(s).upsert_active(
+            c.id, title=title,
+            items=[{"name": "鱼油", "dose": "1粒", "timing": "早餐后", "note": ""}],
+            reminder_script=reminder or "今天补充剂按时吃了吗？")
+        if not (reminder or "").strip():
+            plan = PlanRepository(s).get_active(c.id)
+            plan.reminder_script = ""
+            s.commit()
+        s.add(MessageLog(
+            open_kfid=KF, external_userid=USER, direction="in",
+            content="在的", created_at=datetime.utcnow()))
+        task = AdvisorTaskRepository(s).upsert(
+            task_date=beijing_today(), client_id=c.id,
+            external_userid=USER, open_kfid=KF,
+            kind="plan_adherence", priority=30,
+            title="方案今日未确认服用",
+            draft_text=draft, can_nudge=True)
+        tid = task.id
+    finally:
+        s.close()
+    app = FastAPI()
+    app.include_router(create_workbench_router(TOKEN, kf=kf))
+    return TestClient(app), tid
+
+
+def test_confirm_plan_task_sends_msgmenu_and_opens_24h(monkeypatch):
+    kf = _FakeKf()
+    client, tid = _workbench(monkeypatch, kf)
+    r = client.post(
+        f"/workbench/dashboard/task-confirm?t={TOKEN}",
+        data={"rid": str(tid), "draft": "今天鱼油吃了吗？"},
+        follow_redirects=False)
+    assert r.status_code == 303
+    assert kf.sent == []
+    assert len(kf.menus) == 1
+    menu = kf.menus[0]
+    assert menu["head"] == "今天鱼油吃了吗？"
+    assert menu["clicks"] == [(ADH_MENU_YES, "已吃"), (ADH_MENU_NO, "未吃")]
+    assert "现在回" in menu["tail"] and "吃了" in menu["tail"]
+    pending = PendingStore(PENDING_NAMESPACE, ttl_seconds=PENDING_TTL_SECONDS)
+    assert pending.get((KF, USER)) is not None
+    assert pending.ttl == timedelta(seconds=24 * 3600)
+
+
+def test_empty_script_head_includes_plan_name(monkeypatch):
+    kf = _FakeKf()
+    client, tid = _workbench(
+        monkeypatch, kf, reminder="", title="控糖营", draft="")
+    r = client.post(
+        f"/workbench/dashboard/task-confirm?t={TOKEN}",
+        data={"rid": str(tid), "draft": ""},
+        follow_redirects=False)
+    assert r.status_code == 303
+    assert kf.menus and "控糖营" in kf.menus[0]["head"]
+
+
+def test_after_nudge_menu_yes_writes_and_receipt(monkeypatch):
+    pipe, stub, kf = _setup(monkeypatch)
+    _open_window(pipe)
+    asyncio.run(pipe._process_msg(KF, _menu_msg(ADH_MENU_YES, "已吃", "m-yes")))
+    assert stub.calls == 0
+    rows = _records()
+    assert _adh(rows) == ["yes"]
+    assert any("已记下" in t for t in kf.sent)
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_after_nudge_menu_no(monkeypatch):
+    pipe, stub, kf = _setup(monkeypatch)
+    _open_window(pipe)
+    asyncio.run(pipe._process_msg(KF, _menu_msg(ADH_MENU_NO, "未吃", "m-no")))
+    assert stub.calls == 0
+    assert _adh(_records()) == ["no"]
+    assert any("还没吃" in t for t in kf.sent)
+
+
+def test_double_menu_same_day_is_idempotent(monkeypatch):
+    pipe, stub, kf = _setup(monkeypatch)
+    _open_window(pipe)
+    asyncio.run(pipe._process_msg(KF, _menu_msg(ADH_MENU_YES, "已吃", "m-1")))
+    asyncio.run(pipe._process_msg(KF, _menu_msg(ADH_MENU_YES, "已吃", "m-2")))
+    rows = _records()
+    assert _adh(rows) == ["yes"]
+    assert len([r for r in rows if r.adherence]) == 1
+    assert kf.sent[-1] == ADH_RECEIPT_ALREADY
+
+
+def test_menu_without_active_plan_does_not_write(monkeypatch):
+    pipe, stub, kf = _setup(monkeypatch, with_plan=False)
+    asyncio.run(pipe._process_msg(KF, _menu_msg(ADH_MENU_YES, "已吃", "m-np")))
+    assert stub.calls == 0
+    assert _records() == []
+    assert kf.sent[-1] == sm.NO_PLAN_GUIDE
+
+
+def test_pending_typed_ate_is_yes(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="",
+    )
+    pipe, stub, kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    reply = _reply(pipe, "吃了", "t-yes")
+    assert stub.calls == 1
+    assert _adh(_records()) == ["yes"]
+    assert "已记下" in reply
+    assert reply == ADH_RECEIPT_YES or "已记下" in reply
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_pending_ate_apple_is_diet_not_adherence(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(adherence=AdherenceStatus.YES),
+        draft_reply="好的。",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    reply = _reply(pipe, "吃了苹果", "t-apple")
+    assert sm.NO_PLAN_GUIDE not in reply
+    rows = _records()
+    assert _adh(rows) == []
+    assert any(
+        any("苹果" in (d.get("item") or "") for d in (r.diet or []))
+        for r in rows
+    )
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_pending_ate_and_glucose_writes_both_then_clears(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(adherence=AdherenceStatus.YES),
+        draft_reply="",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    _reply(pipe, "吃了，血糖6.1", "t-glu")
+    rows = _records()
+    assert _adh(rows) == ["yes"]
+    assert any(
+        any(m.get("type") == "blood_glucose" and abs(float(m.get("value")) - 6.1) < 0.01
+            for m in (r.metrics or []))
+        for r in rows
+    )
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_pending_glucose_phrase_with_space(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    _reply(pipe, "吃了，血糖 6.1", "t-glu-sp")
+    rows = _records()
+    assert _adh(rows) == ["yes"]
+    assert any(
+        any(m.get("type") == "blood_glucose" for m in (r.metrics or []))
+        for r in rows
+    )
+
+
+def test_no_pending_food_and_child_and_bare_ate_do_not_write(monkeypatch):
+    """模型即使抽出 adherence，窗外也不得落方案打卡。"""
+    cases = ("吃了肯德基", "吃了苹果", "孩子吃了", "吃了")
+    for i, text in enumerate(cases):
+        out = UnderstandingOutput(
+            intent=Intent.INPUT,
+            extracted_data=ExtractedData(adherence=AdherenceStatus.YES),
+            draft_reply="好的，已记下。",
+        )
+        pipe, _, _kf = _setup(monkeypatch, out)
+        reply = _reply(pipe, text, f"out-{i}")
+        assert sm.NO_PLAN_GUIDE not in reply, text
+        assert _adh(_records()) == [], text
+
+
+def test_no_plan_typed_ate_is_guide(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(adherence=AdherenceStatus.YES),
+        draft_reply="已记下。",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out, with_plan=False)
+    reply = _reply(pipe, "吃了", "np-ate")
+    assert reply == sm.NO_PLAN_GUIDE
+    assert _records() == []
+
+
+def test_kfc_history_is_not_no_plan(monkeypatch):
+    draft = "这周的饮食记录里没有看到这一项。"
+    out = UnderstandingOutput(
+        intent=Intent.QA,
+        qa_subtype="lifestyle",
+        extracted_data=ExtractedData(adherence=AdherenceStatus.NO),
+        draft_reply=draft,
+    )
+    pipe, stub, _kf = _setup(monkeypatch, out, with_plan=False)
+    reply = _reply(pipe, "有没有吃过肯德基", "kfc-q")
+    assert sm.NO_PLAN_GUIDE not in reply
+    assert "没有启用中的专属健康计划" not in reply
+    assert stub.calls == 1
+    assert _adh(_records()) == []
+
+
+def test_plan_name_outside_window_still_counts(monkeypatch):
+    """补剂/方案名语境在窗外仍可记。裸「吃了」不行，见上一条。"""
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out, plan_item="鱼油")
+    reply = _reply(pipe, "鱼油吃了", "fish")
+    assert _adh(_records()) == ["yes"]
+    assert "已记下" in reply
+
+
+def test_hmm_inside_window_does_not_clear(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="在的。",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    _reply(pipe, "嗯", "hmm")
+    assert pipe._pending_plan_adherence.get((KF, USER)) is not None
+    assert _adh(_records()) == []
+
+
+def test_expired_window_bare_ate_does_not_write(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(adherence=AdherenceStatus.YES),
+        draft_reply="好的，已记下。",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    s = db.get_session()
+    try:
+        row = s.get(PendingState, (PENDING_NAMESPACE, KF, USER))
+        assert row is not None
+        row.expires_at = datetime.utcnow() - timedelta(minutes=1)
+        s.commit()
+    finally:
+        s.close()
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+    reply = _reply(pipe, "吃了", "expired")
+    assert sm.NO_PLAN_GUIDE not in reply
+    assert _adh(_records()) == []

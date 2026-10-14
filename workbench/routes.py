@@ -24,6 +24,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 
 from persistence.db import get_session
+from persistence.pending_store import PendingStore
 from persistence.models import AlertLog, ClientProfile, MessageLog
 from persistence.repositories import (
     AdviceDraftRepository, AdvisorTaskRepository, AlertRepository, ClientRepository,
@@ -1893,23 +1894,61 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 return _redir("dashboard", t, err="该任务属于其他营养师")
             script = (draft or task.draft_text or "").strip()
             tip = "已标记完成"
-            if task.can_nudge and script:
+            plan_menu = task.kind == "plan_adherence" and task.can_nudge
+            if task.can_nudge and (script or plan_menu):
                 last = MessageLogRepository(session).last_inbound_at(
                     task.external_userid)
                 eligible, reason = _outreach_eligible(last)
                 if not eligible:
                     return _redir("dashboard", t, err=reason)
                 okfid = task.open_kfid or ""
-                MessageLogRepository(session).log(
-                    okfid, task.external_userid, "out", script,
-                    gate_action="task_nudge")
-                if kf is not None:
-                    try:
-                        kf.send_text(task.external_userid, okfid, script)
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning("任务催办失败 %s: %s",
-                                       task.external_userid[:8], e)
-                        return _redir("dashboard", t, err=f"发送失败：{e}")
+                sent_ok = kf is None
+                if plan_menu:
+                    from shared.utils.adherence import (
+                        PENDING_NAMESPACE, PENDING_TTL_SECONDS,
+                        adherence_menu_clicks, adherence_menu_head,
+                        adherence_menu_tail,
+                    )
+                    plan = PlanRepository(session).get_active(task.client_id)
+                    title = (plan.title if plan else "") or ""
+                    head = adherence_menu_head(script, title)
+                    tail = adherence_menu_tail()
+                    visible = f"{head}\n已吃 / 未吃\n{tail}"
+                    MessageLogRepository(session).log(
+                        okfid, task.external_userid, "out", visible,
+                        gate_action="task_nudge")
+                    if kf is not None:
+                        try:
+                            kf.send_msgmenu(
+                                task.external_userid, okfid,
+                                head_content=head,
+                                clicks=adherence_menu_clicks(),
+                                tail_content=tail,
+                            )
+                            sent_ok = True
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning("任务催办失败 %s: %s",
+                                           task.external_userid[:8], e)
+                            return _redir("dashboard", t, err=f"发送失败：{e}")
+                    if sent_ok and kf is not None:
+                        PendingStore(
+                            PENDING_NAMESPACE, ttl_seconds=PENDING_TTL_SECONDS,
+                        )[(okfid, task.external_userid)] = {
+                            "kind": "plan_adherence",
+                            "plan_title": title,
+                            "client_id": task.client_id,
+                        }
+                else:
+                    MessageLogRepository(session).log(
+                        okfid, task.external_userid, "out", script,
+                        gate_action="task_nudge")
+                    if kf is not None:
+                        try:
+                            kf.send_text(task.external_userid, okfid, script)
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning("任务催办失败 %s: %s",
+                                           task.external_userid[:8], e)
+                            return _redir("dashboard", t, err=f"发送失败：{e}")
                 tip = "已确认并由客服发出"
                 if task.ref_type == "alert" and task.ref_id:
                     AlertRepository(session).set_status(task.ref_id, "acked")
