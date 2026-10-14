@@ -304,6 +304,29 @@ def test_meal_history_statement_not_adherence():
     assert infer_adherence("还没吃过") == AdherenceStatus.NO
 
 
+def test_plural_pronoun_is_not_a_fake_food_object():
+    """「我们」要整词匹配。没有食物宾语时与「没吃过」一样，不是一道叫「们」的菜。"""
+    assert not is_meal_history("我们没吃过")
+    assert infer_adherence("我们没吃过") == AdherenceStatus.NO
+    assert not is_meal_history("咱们没吃过")
+    assert infer_adherence("咱们没吃过") == AdherenceStatus.NO
+    # 人称后面真有食物，仍是饮食史
+    for text in ("咱们没吃过火锅", "我们没吃过火锅"):
+        assert is_meal_history(text), text
+        assert infer_adherence(text) is None, text
+        assert not is_meal_skip_report(text), text
+    # 短确认、跳餐、补剂不跟着变
+    assert infer_adherence("没吃") == AdherenceStatus.NO
+    assert infer_adherence("今天没吃") == AdherenceStatus.NO
+    assert infer_adherence("吃了") == AdherenceStatus.YES
+    assert infer_adherence("今天吃了") == AdherenceStatus.YES
+    assert infer_adherence("忘记吃了") == AdherenceStatus.NO
+    assert infer_adherence("鱼油吃了吗") == AdherenceStatus.YES
+    assert infer_adherence("没吃过鱼油") == AdherenceStatus.NO
+    assert is_meal_skip_report("我今天没吃晚饭")
+    assert infer_adherence("我今天没吃晚饭") is None
+
+
 def test_meal_history_statement_does_not_emit_no_plan_guide(monkeypatch):
     """陈述「没吃过某物」时，规则不得短路成 NO_PLAN。"""
     draft = "这周的饮食记录里没有看到这一项。如果当时吃过但没记上，告诉我大概是哪一餐，我帮你补记。"
