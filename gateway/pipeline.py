@@ -55,7 +55,8 @@ from shared.utils.meal_critique import (
 from shared.utils.claims import handoff_backed, resolve_false_claims
 from persistence.pending_store import PendingStore
 from shared.utils.report_text import (
-    compare_report_numbers, format_lab_report_brief, is_lab_report_overall_ask,
+    compare_report_numbers, format_lab_report_brief, is_bare_lab_overall_ask,
+    is_lab_report_overall_ask,
     lab_report_overall_subject, looks_like_body_comp_compare,
     looks_like_health_report,
 )
@@ -67,7 +68,8 @@ from shared.utils.photo_intent import (
     critique_image_text, desc_suggests_diet, desc_suggests_exercise,
     description_looks_like_meal, diet_hint_from_texts,
     guess_activity_from_texts, image_lines, is_image_only_batch,
-    is_meal_log_caption, is_meal_question, is_photo_opinion_ask, meal_label_cn,
+    is_meal_log_caption, is_meal_question, is_photo_opinion_ask,
+    is_third_party_meal, meal_label_cn,
     meal_slot_from_texts, meal_vl_preferred, user_text_only, wants_explicit_log,
 )
 
@@ -86,6 +88,9 @@ logger = logging.getLogger("pipeline")
 LAB_REPORT_COALESCE_SEC = 120
 # 同一客户短时重复上传同一张图（media_id / 内容 sha1）跳过 OCR
 LAB_REPORT_IMAGE_DEDUP_SEC = 20 * 60
+# 同一次体检上传（身份已经预填过）里，后续页不再每页重发「已按亲属档预填」。
+# 比 120s 合并窗口长，盖住十几分钟的连发；间隔超过这个才当成另一份检查。
+LAB_REPORT_UPLOAD_SESSION_SEC = 20 * 60
 # 同一 metrics_fp 评估失败后的短冷却，避免连发打爆单进程
 LAB_REPORT_ASSESS_FAIL_COOLDOWN_SEC = 90
 
@@ -239,7 +244,10 @@ class KfPipeline:
         # 已发过档案链接的报告身份：
         # {(open_kfid, uid): (metrics_fp, exam_date, history_report_id)}
         # 身份未变不因新窗口重发；变了才允许再发一次。
+        # 同一次上传会话（见 LAB_REPORT_UPLOAD_SESSION_SEC）里，指纹变了也不再重发预填。
         self._lab_report_link_sent: dict[tuple[str, str], tuple[str, str, str]] = {}
+        # 最近一次体检整体分析发出时间，避免连发 OCR 与「分析下」各回一次
+        self._lab_overall_sent_at: dict[tuple[str, str], float] = {}
         # 链接发送 settle 代数，后到页会作废前一次 settle
         self._lab_report_settle_gen: dict[tuple[str, str], int] = {}
         # 图片去重缓存：key -> (expire_ts, extraction.model_dump())
@@ -594,6 +602,10 @@ class KfPipeline:
                                    f"[体检报告] {extraction.summary}", "image")
                 now = time.time()
                 last_page = self._lab_report_last_page.get(key)
+                continuing_upload = (
+                    last_page is not None
+                    and (now - last_page) <= LAB_REPORT_UPLOAD_SESSION_SEC
+                )
                 self._lab_report_last_page[key] = now
                 last_wait = self._recent_lab_report_wait.get(key)
                 # 窗口以「上一页到达」为准；COALESCE=0 时仍把极短间隔连发视为同批（测试友好）
@@ -607,6 +619,15 @@ class KfPipeline:
                 link_id = self._report_link_identity(payload)
                 sent_id = self._lab_report_link_sent.get(key)
                 same_link = bool(sent_id) and sent_id == link_id
+                # 同一次上传里身份已经预填过：后面的 OCR 页只并草稿，不再每页重发链接。
+                # 体检日变了才当成另一份检查。客户若在要整体分析，改发一次整体解读。
+                if (continuing_upload and sent_id and not same_link
+                        and not self._exam_date_changed(sent_id, payload)):
+                    logger.info(
+                        "同一上传会话已预填，跳过重复亲属/档案链接 -> %s",
+                        external_userid[:8])
+                    self._maybe_send_upload_overall(open_kfid, external_userid)
+                    return
                 if not in_window:
                     # 新窗口：先回「稍等」，链接等评估落定后再发。
                     # 报告身份未变（指标指纹 / 体检日 / 历次报告 id）时保留已发标记，
@@ -1458,11 +1479,14 @@ class KfPipeline:
 
             # 体检报告身份不符三选一（须在体成分对比闸之前，避免「整体分析」被 BMI 空回执截走）
             pending_ri = self._pending_report_identity.get(key)
+            lab_ctx = self._lab_report_ask_context(
+                session, texts, key, external_userid)
             if pending_ri is not None and not redline_now:
                 from shared.utils.report_identity import report_identity_choice
                 choice = report_identity_choice(text)
                 # 「整体分析这份体检报告」在挂起态视作只解读
-                if choice is None and is_lab_report_overall_ask(text):
+                if choice is None and is_lab_report_overall_ask(
+                        text, report_context=lab_ctx):
                     choice = "analyze_only"
                 if choice is None:
                     # 未选：保留挂起，轻提示；当前句若像普通闲聊则继续链路
@@ -1488,8 +1512,9 @@ class KfPipeline:
                                    gate_action=f"report_identity_{choice}")
                         return reply
 
-            # 化验/体检整体分析：用挂起包或草稿指标，绝不走体成分空 BMI 模板
-            if is_lab_report_overall_ask(text) and not redline_now:
+            # 化验/体检整体分析：用挂起包或草稿指标，绝不走体成分空 BMI 模板。
+            # 有报告上下文时，裸「分析下 / 分析一下 / 整体分析 / 帮我看看」也走这里。
+            if is_lab_report_overall_ask(text, report_context=lab_ctx) and not redline_now:
                 overall = self._lab_report_overall_reply(
                     session, profile, open_kfid, external_userid, text,
                     pending_ri=self._pending_report_identity.get(key))
@@ -1524,6 +1549,13 @@ class KfPipeline:
                     decision = "yes"
                 if decision == "yes":
                     kind = pending_c.get("kind")
+                    # 挂起的是别人的餐：不能落进当前客户健康本，也不能说已记下。
+                    if kind == "diet" and self._diet_confirm_blocked(
+                            pending_c, user_line):
+                        reply = sm.THIRD_PARTY_MEAL_REFUSE
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="confirm_third_party")
+                        return reply
                     self._maybe_enable_photo_auto(clients, profile, text)
                     # 点评已在发图时给出；确认后只记账，短回执
                     if kind == "exercise":
@@ -1688,6 +1720,19 @@ class KfPipeline:
                 },
                 session_summary=session_summary,
             )
+            # 朋友/家人的餐：可以点评，不挂「记下」，不写当前客户健康本。
+            third_party_meal = self._third_party_meal_turn(
+                session, texts, external_userid)
+            if (third_party_meal and not redline_now and image_lines(texts)
+                    and not desc_suggests_exercise(texts)
+                    and (desc_suggests_diet(texts)
+                         or (result.output is not None
+                             and bool(result.output.extracted_data.diet)))):
+                reply = self._third_party_meal_comment(texts, profile, health)
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action="photo_diet_third_party")
+                logger.info("他人餐食只点评不记账 -> %s", external_userid[:8])
+                return reply
             # 图片已 VL 描述成功，但理解层 JSON 偶发坏格式 →
             # 不再默认「饮食打卡」：先澄清，避免风景/运动照被乱记
             if result.parse_error and any(
@@ -2182,6 +2227,9 @@ class KfPipeline:
                 and not records.already_saved(msgid)
             ):
                 ex = result.output.extracted_data
+                # 别人的餐即使理解层抽成了饮食，也不进当前档案
+                if third_party_meal and ex.diet:
+                    ex.diet = []
                 if ex.metrics or ex.diet or ex.symptoms or ex.exercise or ex.adherence is not None:
                     # 当日同指标重复打卡拦截（危急值除外：立即落库不等确认）。
                     # 血糖/血压/心率一天多次正常，仅同测量语境（空腹/餐后）才算重复
@@ -2622,6 +2670,152 @@ class KfPipeline:
     # ---------- 发送 ----------
 
 
+    def _third_party_meal_turn(self, session, texts, external_userid: str) -> bool:
+        """本批或紧挨着的上一句在说朋友/家人的餐。本人餐次说明优先。"""
+        user_line = user_text_only(texts)
+        if is_third_party_meal(user_line):
+            return True
+        if user_line and is_meal_log_caption(texts):
+            return False
+        if not image_lines(texts):
+            return False
+        try:
+            rows = MessageLogRepository(session).recent_dialog(
+                external_userid, minutes=15, limit=8)
+        except Exception:
+            return False
+        current = {t.strip() for t in (texts or []) if (t or "").strip()}
+        checked = 0
+        for row in reversed(list(rows)):
+            if getattr(row, "direction", "") != "in":
+                continue
+            content = (getattr(row, "content", "") or "").strip()
+            if (not content or content in current
+                    or content.startswith("[图片]")
+                    or content.startswith("[报告]")
+                    or content.startswith("[体检")):
+                continue
+            checked += 1
+            if is_third_party_meal(content):
+                return True
+            if checked >= 2:
+                break
+        return False
+
+    def _diet_confirm_blocked(self, pending: dict, user_line: str) -> bool:
+        """挂起确认若是别人的餐，记下也不能写入。"""
+        if not isinstance(pending, dict) or pending.get("kind") != "diet":
+            return False
+        if pending.get("third_party"):
+            return True
+        if is_third_party_meal(user_line or ""):
+            return True
+        return is_third_party_meal(pending.get("raw_text") or "")
+
+    def _third_party_meal_comment(self, texts, profile, health) -> str:
+        """点评别人的餐，并写明不会进健康本。不说已记下。"""
+        from shared.utils.claims import NEUTRAL_ACK, without_false_claims
+        hint = diet_hint_from_texts(texts)
+        critique = self._compose_photo_critique(
+            critique_image_text(texts) or hint,
+            profile, health, logged=False, scene="meal")
+        body = without_false_claims((critique or "").strip())
+        note = sm.THIRD_PARTY_MEAL_NOTE
+        if body in ("", NEUTRAL_ACK) or note in body:
+            return note if body in ("", NEUTRAL_ACK) else body
+        return body.rstrip() + "\n\n" + note
+
+    @staticmethod
+    def _draft_saved_recently(draft, minutes: int = 30) -> bool:
+        from datetime import datetime, timedelta, timezone
+        created = getattr(draft, "created_at", None)
+        if created is None:
+            return False
+        if getattr(created, "tzinfo", None) is not None:
+            created = created.replace(tzinfo=None)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        return created >= now - timedelta(minutes=minutes)
+
+    def _lab_report_ask_context(self, session, texts, key, external_userid: str) -> bool:
+        """这一轮能不能把裸「分析下」当成体检整体分析。
+
+        合批里的 [体检报告]、身份挂起、刚保存的报告草稿，或近半小时的报告入站。
+        不凭一句「分析下」发明就诊人姓名。
+        """
+        if any("[体检报告" in (t or "") for t in (texts or [])):
+            return True
+        if self._pending_report_identity.get(key) is not None:
+            return True
+        draft = DraftRepository(session).get_draft(external_userid)
+        if draft is not None and self._draft_saved_recently(draft, minutes=30):
+            payload = draft.payload or {}
+            # 体成分草稿不是化验整体分析的上下文，避免「分析下」抢走数字对比。
+            if payload.get("doc_kind") != "body_comp" and (
+                    payload.get("metrics") or payload.get("findings")
+                    or (payload.get("summary") or "").strip()
+                    or payload.get("doc_kind") in ("lab_report", "physical_exam")):
+                return True
+        try:
+            rows = MessageLogRepository(session).recent_dialog(
+                external_userid, minutes=30, limit=40)
+        except Exception:
+            return False
+        for row in rows:
+            if (getattr(row, "direction", "") == "in"
+                    and "[体检报告" in (getattr(row, "content", "") or "")):
+                return True
+        return False
+
+    def _recent_bare_overall_ask(self, open_kfid: str, external_userid: str) -> bool:
+        key = Debouncer.make_key(open_kfid, external_userid)
+        backend = getattr(self.debouncer, "backend", None)
+        bufs = getattr(backend, "_buffers", None)
+        if isinstance(bufs, dict):
+            for msg in bufs.get(key) or []:
+                content = (getattr(msg, "content", "") or "").strip()
+                if content and is_bare_lab_overall_ask(content):
+                    return True
+        session = get_session()
+        try:
+            rows = MessageLogRepository(session).recent_dialog(
+                external_userid, minutes=20, limit=30)
+        except Exception:
+            return False
+        finally:
+            session.close()
+        for row in rows:
+            if getattr(row, "direction", "") != "in":
+                continue
+            if is_bare_lab_overall_ask(getattr(row, "content", "") or ""):
+                return True
+        return False
+
+    @staticmethod
+    def _exam_date_changed(sent_id: tuple, payload: dict | None) -> bool:
+        sent_exam = (sent_id[1] if len(sent_id) > 1 else "") or ""
+        sent_exam = str(sent_exam).strip()
+        new_exam = str((payload or {}).get("exam_date") or "").strip()
+        return bool(sent_exam and new_exam and sent_exam != new_exam)
+
+    def _maybe_send_upload_overall(self, open_kfid: str, external_userid: str) -> None:
+        """上传会话里客户已经在说「分析下」时，补一次整体分析，而不是再发一条预填。"""
+        if not self._recent_bare_overall_ask(open_kfid, external_userid):
+            return
+        key = (open_kfid, external_userid)
+        if time.time() - self._lab_overall_sent_at.get(key, 0) < 90:
+            return
+        session = get_session()
+        try:
+            profile = ClientRepository(session).get_or_create(
+                external_userid, open_kfid)
+            reply = self._lab_report_overall_reply(
+                session, profile, open_kfid, external_userid, "分析下",
+                pending_ri=self._pending_report_identity.get(key))
+        finally:
+            session.close()
+        if reply:
+            self._send(open_kfid, external_userid, reply)
+
     def _relative_lab_payload(self, session, external_userid: str,
                               text: str) -> dict | None:
         """挂起包和草稿都空时，只读 shadow_data.relatives 拼解读包。
@@ -2761,6 +2955,7 @@ class KfPipeline:
         MessageLogRepository(session).log(
             open_kfid, external_userid, "out", reply,
             gate_action="lab_report_overall")
+        self._lab_overall_sent_at[(open_kfid, external_userid)] = time.time()
         logger.info("体检报告整体分析 -> %s metrics=%d",
                     external_userid[:8], len(payload.get("metrics") or []))
         return reply

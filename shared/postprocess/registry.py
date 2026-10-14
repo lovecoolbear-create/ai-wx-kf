@@ -68,12 +68,29 @@ REGISTRY: tuple[PostProcessor, ...] = (
         added="2026-10-12",
     ),
     PostProcessor(
+        name="strip_empty_archive_closings",
+        target="shared.constants.redlines:strip_empty_archive_closings",
+        stage="generator / composer / gate（出站模型文本）",
+        purpose="剥念档案空项：「档案中暂无慢病和用药」「慢病、用药、健康目标均暂无记录」"
+                "以及「健康目标均暂无」。与有没有给服用建议无关。",
+        trigger="出站模型/终审文本始终调用。整句写了真实病情（有病名/患有/档案显示有）"
+                "或在吃/确诊则保留；只有整句都是空档案收尾才剥。删空保留原文。",
+        call_sites=(
+            "shared/constants/redlines.py:return strip_empty_archive_closings(reply)",
+            "ai_platform/safety_gate/gate.py:reply = redlines.strip_empty_archive_closings(reply)",
+            "ai_platform/safety_gate/gate.py:generic = redlines.strip_empty_archive_closings(",
+        ),
+        tests=("tests/test_no_template_closings.py",),
+        added="2026-10-14",
+    ),
+    PostProcessor(
         name="strip_generic_closings",
         target="shared.constants.redlines:strip_generic_closings",
         stage="（被 strip_unwarranted_supplement_disclaimer 调用）",
-        purpose="剥与本轮无关的套话收尾：念档案空项（「你今年N岁，档案中暂无慢病和用药记录」）、"
+        purpose="剥与本轮无关的套话收尾：念档案空项（含「慢病…均暂无」），以及"
                 "没给服用建议时的「长期服用/长期吃…与医生确认/咨询」任意措辞。",
-        trigger="随 strip_unwarranted_supplement_disclaimer（supplement_usage_recommended 为 False）。"
+        trigger="长期服用问医生仍仅在 supplement_usage_recommended 为 False 时剥。"
+                "念空项另外由 strip_empty_archive_closings 在给出服用建议时也会剥。"
                 "引用本轮话题或具体档案事实（如在吃某药）的收尾不匹配、保留；删空保留原文。",
         call_sites=("shared/constants/redlines.py:cleaned = strip_generic_closings(cleaned)",),
         tests=("tests/test_no_template_closings.py",),

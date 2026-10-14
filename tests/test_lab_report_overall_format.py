@@ -44,6 +44,26 @@ SAMPLE_PAYLOAD = {
 }
 
 
+def test_bare_analyze_needs_report_context():
+    """裸「分析下」没有报告上下文时不当成整体分析，也不发明姓名。"""
+    from shared.utils.report_text import is_bare_lab_overall_ask
+    assert is_bare_lab_overall_ask("分析下")
+    assert is_bare_lab_overall_ask("分析一下")
+    assert is_bare_lab_overall_ask("整体分析")
+    assert is_bare_lab_overall_ask("帮我看看")
+    assert not is_bare_lab_overall_ask("分析下体成分报告")
+    assert not is_lab_report_overall_ask("分析下")
+    assert not is_lab_report_overall_ask("分析一下")
+    assert not is_lab_report_overall_ask("帮我看看")
+    assert is_lab_report_overall_ask("分析下", report_context=True)
+    assert is_lab_report_overall_ask(
+        "[体检报告] 林雪松 空腹血糖 8.2\n分析下", report_context=True)
+    assert lab_report_overall_subject("分析下") is None
+    assert lab_report_overall_subject("分析一下") is None
+    assert not is_lab_report_overall_ask("分析下体成分报告", report_context=True)
+    assert not looks_like_body_comp_compare("分析下")
+
+
 def test_ask_detects_abnormality_supplement_phrasing():
     ask = "帮我整体分析下这份体检报告，异常部分是怎么回事，需要补充什么"
     assert is_lab_report_overall_ask(ask)

@@ -130,6 +130,10 @@ CONFIRM_LOG_DONE = "好的，已记下{label}～"
 CONFIRM_LOG_SKIP = "好的，先不记。有饮食、运动或指标随时发我。"
 CONFIRM_LOG_DONE_SHORT = "好的，已记进健康本～"
 
+# 朋友/家人的餐：可以点评，但没有写入就绝不能说已记下
+THIRD_PARTY_MEAL_NOTE = "这是别人的餐食，我可以帮你看，但不会记进你的健康本。"
+THIRD_PARTY_MEAL_REFUSE = "这是别人的餐食，不会记进你的健康本。"
+
 # ---- S9 画像自填入口 ----
 PROFILE_ASK_PATTERNS = [
     r"完善(资料|档案|信息)",

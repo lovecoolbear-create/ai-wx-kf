@@ -29,6 +29,15 @@ _LAB_NAME_BLOCK = (
 _LAB_NAME = (
     "(?!" + "|".join(_LAB_NAME_BLOCK) + r")[\u4e00-\u9fff]{1,8}?"
 )
+# 体检上传过程中的裸问句。没有报告上下文时不能当成整体分析，
+# 也不从这里抽姓名（「分析下」里的「下」不是人名）。
+_BARE_LAB_OVERALL = re.compile(
+    r"^(?:请|麻烦)?(?:帮我|帮忙)?\s*"
+    r"(?:整体分析一下|整体分析下|整体分析|分析一下|分析下|帮我看看|给我看看)"
+    r"(?:吧|呀|啊|呢|哈|哦|嘛)?"
+    r"[。！!？?~～\s]*$"
+)
+
 # 化验/体检报告的整体解读请求（不应走体成分数字对比）。
 # 分析/解读 与 报告 之间允许插入姓名（及可选「的」、这份/这个）。
 _LAB_OVERALL_ASK = re.compile(
@@ -94,10 +103,36 @@ def looks_like_health_report(text: str) -> bool:
     return False
 
 
-def is_lab_report_overall_ask(text: str) -> bool:
-    """用户要整体解读化验/体检报告（不是体成分读数对比）。"""
+def is_bare_lab_overall_ask(text: str) -> bool:
+    """整句就是「分析下 / 分析一下 / 整体分析 / 帮我看看」。
+
+    不抽姓名。带了报告行的合批里，只看客户原文那几行。
+    「分析下体成分报告」这类不是裸问句。
+    """
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    user = [
+        ln for ln in lines
+        if not (ln.startswith("[体检报告") or ln.startswith("[图片]")
+                or ln.startswith("[报告]"))
+    ]
+    if not user:
+        return False
+    return all(_BARE_LAB_OVERALL.match(ln) for ln in user)
+
+
+def is_lab_report_overall_ask(text: str, *, report_context: bool = False) -> bool:
+    """用户要整体解读化验/体检报告（不是体成分读数对比）。
+
+    report_context：当前合批或刚保存的体检里已经有报告。
+    这时裸「分析下 / 分析一下 / 整体分析 / 帮我看看」也算整体分析，且不发明姓名。
+    没有报告上下文时，裸问句保持原样，不当成整体分析。
+    """
     t = (text or "").strip()
-    if not t or not _LAB_OVERALL_ASK.search(t):
+    if not t:
+        return False
+    if report_context and is_bare_lab_overall_ask(t):
+        return True
+    if not _LAB_OVERALL_ASK.search(t):
         return False
     # 「分析…报告」若实际是体成分读数/对比，且没点明体检/检验/化验报告，不拦截。
     if not re.search(r"(体检|检验|化验)报告", t):

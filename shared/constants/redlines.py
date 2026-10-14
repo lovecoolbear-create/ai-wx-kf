@@ -336,11 +336,33 @@ _LONGTERM_DOCTOR_SENT_RE = re.compile(
     r"|[^。！!？?\n]*(?:请|建议|最好)?(?:先)?(?:与|和|跟|咨询)(?:您|你)?的?(?:医生|医师)"
     r"(?:确认|沟通|咨询)?是否适合(?:你|您)(?:的具体情况)?[^。！!？?\n]*[。！!.]?"
 )
-# 2) 念空项：「你今年N岁，(目前)档案(里|中)暂无慢病和用药记录」之类
+# 2) 念空项：「你今年N岁，(目前)档案(里|中)暂无慢病和用药记录」
+#    以及「档案中慢病、用药、健康目标均暂无记录」（慢病在「暂无」前面）
 _EMPTY_FIELD_SENT_RE = re.compile(
-    r"[^。！!？?\n]*(?:档案|记录)(?:里|中|上)?(?:目前)?(?:暂无|没有|暂时没有|还没有)"
-    r"(?:任何)?(?:慢病|慢性病|病史|用药|服药)[^。！!？?\n]*[。！!.]?"
-    r"|(?:你|您)(?:今年)?\s*\d{1,3}\s*岁[，,、]\s*(?=[^。！!？?\n]*(?:暂无|没有)[^。！!？?\n]*(?:慢病|用药))"
+    r"[^。！!？?\n]*"
+    r"(?:"
+    r"(?:档案|记录)(?:里|中|上)?[^。！!？?\n]{0,24}"
+    r"(?:暂无|没有|暂时没有|还没有|均暂无)"
+    r"[^。！!？?\n]{0,24}"
+    r"(?:慢病|慢性病|病史|用药|服药|健康目标)"
+    r"|"
+    r"(?:档案|记录)(?:里|中|上)?[^。！!？?\n]{0,40}"
+    r"(?:慢病|慢性病|病史|用药|服药|健康目标)"
+    r"[^。！!？?\n]{0,40}"
+    r"(?:均)?(?:暂无|没有|暂时没有|还没有)"
+    r"|"
+    r"(?:健康目标|慢病|慢性病|用药|服药)[^。！!？?\n]{0,20}均暂无(?:记录)?"
+    r"|均暂无记录"
+    r")"
+    r"[^。！!？?\n]*[。！!.]?"
+)
+
+# 句里已经写了真实病情或在吃/确诊，整句保留。
+# 「有」必须挨着病名，且前面不能是「没」，避免「没有慢病」被当成事实。
+_REAL_ARCHIVE_FACT_RE = re.compile(
+    r"在吃|正在吃|在服用|正在服用|确诊|诊断为|患有"
+    rf"|(?<!没)有{_DISEASE}"
+    r"|档案(?:里|中|上)?显示(?:你|您)?有"
 )
 
 
@@ -360,20 +382,52 @@ def _keep_longterm_doctor_sent(sent: str) -> bool:
     return bool(_GROUNDED_CUE_RE.search(sent) or _URGENCY_CUE_RE.search(sent))
 
 
+def _keep_empty_field_sent(sent: str) -> bool:
+    """整句在说真实病情（有病名 / 患有 / 档案显示有）或在吃/确诊时，不删。
+
+    只有整句都是空档案收尾（暂无慢病、均暂无记录）才剥掉。
+    """
+    return bool(_REAL_ARCHIVE_FACT_RE.search(sent or ""))
+
+
+def _tidy_closing(text: str) -> str:
+    out = re.sub(r"[ \t]+\n", "\n", text or "")
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip(" \t\n；;，,")
+
+
+def strip_empty_archive_closings(reply: str) -> str:
+    """剥「档案里暂无慢病/用药/健康目标」这类空项念读。
+
+    与有没有给出服用建议无关：整句都是空档案收尾时去掉。
+    句中写了真实病情（有病名 / 患有 / 档案显示有）或在吃/确诊的，整句保留。
+    删空则保留原文。
+    """
+    text = reply or ""
+    out = _EMPTY_FIELD_SENT_RE.sub(
+        lambda m: m.group(0) if _keep_empty_field_sent(m.group(0)) else "",
+        text)
+    if out == text:
+        return reply or ""
+    out = _tidy_closing(out)
+    return out if out.strip() else (reply or "")
+
+
 def strip_generic_closings(reply: str) -> str:
     """剥与本轮无关的套话收尾（念档案空项、无服用建议时的长期服用问医生）。
 
-    只看回复，不判断是否给了服用建议——调用方先用 supplement_usage_recommended 把关。
+    念空项不看是否给了服用建议。长期服用问医生这一段仍由调用方先用
+    supplement_usage_recommended 把关：真给了服用建议时不要走本函数去剥免责声明。
     与本轮话题或具体档案事实挂钩的收尾（如「你在吃二甲双胍，…」「你说最近睡不好，…」）不匹配，保留。
     句中含就医急症提示（就医/医院/120/急诊/立即/及时/尽快/不适/症状/出现）时也保留。
     """
     text = reply or ""
-    out = _EMPTY_FIELD_SENT_RE.sub("", text)
+    out = strip_empty_archive_closings(text)
     out = _LONGTERM_DOCTOR_SENT_RE.sub(
         lambda m: m.group(0) if _keep_longterm_doctor_sent(m.group(0)) else "", out)
-    out = re.sub(r"[ \t]+\n", "\n", out)
-    out = re.sub(r"\n{3,}", "\n\n", out)
-    out = out.strip(" \t\n；;，,")
+    if out == text:
+        return reply or ""
+    out = _tidy_closing(out)
     return out if out.strip() else text
 
 
@@ -385,8 +439,10 @@ def strip_unwarranted_supplement_disclaimer(reply: str, raw_text: str = "") -> s
     text = (reply or "").strip()
     if not text:
         return reply or ""
+    # 空项念读与有没有给服用建议无关，两条路都剥。
+    # 长期服用免责声明只在「没给服用建议」时剥，给了建议就留着。
     if supplement_usage_recommended(text, raw_text):
-        return reply
+        return strip_empty_archive_closings(reply)
     cleaned = text
     if SUPPLEMENT_DISCLAIMER in cleaned:
         cleaned = cleaned.replace(SUPPLEMENT_DISCLAIMER, "")
