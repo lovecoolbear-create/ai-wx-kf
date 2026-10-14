@@ -46,6 +46,26 @@ def test_input_passthrough():
     assert out.startswith("已记录")
 
 
+def test_chat_needs_human_is_not_offtopic():
+    from shared.constants import service_messages as sm
+    g = ReplyGenerator()
+    draft = "这件事我按您说的交给顾问看。"
+    gr = _gres("allow", draft)
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        draft_reply=draft,
+        needs_human=True,
+        needs_human_reason="要顾问看",
+    )
+    res = g.generate(
+        user_text="这个我搞不定了",
+        gate_result=gr,
+        understanding_output=out,
+    )
+    assert res == draft
+    assert res != sm.CHAT_OFFTOPIC_REPLY
+
+
 def test_chat_offtopic_redirect():
     from shared.constants import service_messages as sm
     g = ReplyGenerator()
@@ -157,43 +177,36 @@ def _bound():
     return ClientContext(client_id="c-bound", service_mode="advisor_bound")
 
 
-def test_controlled_topic_keyword_does_not_replace_reply():
-    """退费/价格这类词不再换成转接罐头。要不要顾问由 needs_human 决定。"""
-    g = ReplyGenerator()
-    gr = _gres("allow", "我们是可以退费的哦")
-    out = _out("qa")
-    res = g.generate(user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
-                     knowledge_search=lambda q: [], client=_bound())
-    assert res == "我们是可以退费的哦"
-    assert res != CONTROLLED_DEFER
-
-
-def test_controlled_topic_keyword_does_not_raise_handoff():
+def test_controlled_topic_no_hit_refuses_without_alert():
+    """退费/价格无知识命中：不能确认，不建告警。工单只看 needs_human。"""
     raised: list[str] = []
     g = ReplyGenerator()
-    gr = _gres("allow", "我们是可以退费的哦")
+    gr = _gres("allow", "7天无理由全额退费，1999元，保证有效")
     out = _out("qa")
     res = g.generate(
         user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
         knowledge_search=lambda q: [], alert_raiser=raised.append, client=_bound())
-    assert res == "我们是可以退费的哦"
+    assert res == CONTROLLED_NO_TRANSFER
+    assert "1999" not in res
+    assert "全额退费" not in res
+    assert res != CONTROLLED_DEFER
     assert raised == []
     assert CONTROLLED_TOPIC_HANDOFF not in raised
 
 
-def test_self_use_controlled_topic_keeps_the_draft():
+def test_self_use_controlled_topic_refuses_without_alert():
     raised: list[str] = []
     g = ReplyGenerator()
-    gr = _gres("allow", "我们是可以退费的哦")
+    gr = _gres("allow", "7天无理由全额退费，1999元，保证有效")
     out = _out("qa")
     for client in (None, ClientContext(client_id="c-self", service_mode="self")):
         raised.clear()
         res = g.generate(
             user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
             knowledge_search=lambda q: [], alert_raiser=raised.append, client=client)
-        assert res == "我们是可以退费的哦"
-        assert res != CONTROLLED_NO_TRANSFER
+        assert res == CONTROLLED_NO_TRANSFER
         assert "转接" not in res
+        assert "1999" not in res
         assert raised == []
 
 
@@ -231,21 +244,21 @@ def test_supplement_effect_科普_not_controlled_defer():
         assert "转接营养师" not in res
         assert "线粒体" in res or "辅酶" in res
 
-    # 「保证」仍算品牌用词，但不再因此转人工或换罐头。
+    # 「保证」仍算品牌用词。无知识命中就说不能确认，不转人工。
     res = g.generate(
         user_text="你们能保证效果吗",
         gate_result=_gres("allow", "我们保证有效"),
         understanding_output=out,
         knowledge_search=lambda q: [],
         client=_bound())
-    assert res == "我们保证有效"
+    assert res == CONTROLLED_NO_TRANSFER
     assert res != CONTROLLED_DEFER
+    assert "保证有效" not in res
     self_res = g.generate(
         user_text="你们能保证效果吗",
         gate_result=_gres("allow", "我们保证有效"),
         understanding_output=out,
         knowledge_search=lambda q: [])
-    assert self_res == "我们保证有效"
-    assert self_res != CONTROLLED_NO_TRANSFER
+    assert self_res == CONTROLLED_NO_TRANSFER
     assert "转接" not in self_res
 

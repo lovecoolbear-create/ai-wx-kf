@@ -20,7 +20,7 @@ NOTICE_ASK_PATTERNS = [
 ]
 
 # AI 身份询问（S16：授权前也必须如实回答）。
-# 「转人工 / 人工客服」不在这里短路，交给模型的 needs_human。
+# 「转人工 / 人工客服」不在这里短路。原文点名要人时，代码把 needs_human 设上。
 IDENTITY_ASK_PATTERNS = [
     r"你是真人",
     r"你是人[类吗]?$",
@@ -30,6 +30,20 @@ IDENTITY_ASK_PATTERNS = [
     r"是不是(真人|机器人|ai)",
     r"谁在.{0,4}(说话|聊天|服务|回复)",
 ]
+
+# 客户原文点名要人。身份短路不认这些；管道强制 needs_human。
+_EXPLICIT_HUMAN_REQUESTS = (
+    "转人工",
+    "人工客服",
+    "人工服务",
+    "找真人",
+)
+
+
+def explicit_human_request(text: str) -> bool:
+    """原文里是否明确要转给真人。不靠模型旗标。"""
+    blob = text or ""
+    return any(phrase in blob for phrase in _EXPLICIT_HUMAN_REQUESTS)
 
 CONSENT_NOTICE = (
     "【服务告知与授权】\n"

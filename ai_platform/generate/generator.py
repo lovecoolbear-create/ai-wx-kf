@@ -73,7 +73,9 @@ THRESHOLD_REFUSAL = (
     "如果您愿意，我也可以帮您持续记录相关数据。"
 )
 
-# 旧的关键词转人工罐头。生成层不再发出。要不要顾问由模型 needs_human 决定。
+# 受控话题、知识库没命中：只回不能确认，不建告警。
+# CONTROLLED_DEFER / CONTROLLED_TOPIC_HANDOFF 是旧的关键词转人工，生成层不再发出。
+# 要不要顾问只看 needs_human。alert_raiser 仍留给调用方，这里不再因词表调用。
 CONTROLLED_TOPIC_HANDOFF = "CONTROLLED_TOPIC_HANDOFF"
 CONTROLLED_DEFER = (
     "这个问题涉及我们的服务或合规具体口径，为避免信息不准确，"
@@ -90,7 +92,7 @@ def is_threshold_question(text: str) -> bool:
 
 
 def is_controlled_topic(text: str, keywords=None) -> bool:
-    """品牌/合规词是否出现。命中不再转人工，也不换罐头回复。"""
+    """品牌/合规词是否出现。没命中知识库时换成不能确认，不因此建告警。"""
     kws = keywords if keywords is not None else RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT
     return any(kw in text for kw in kws)
 
@@ -153,6 +155,10 @@ class ReplyGenerator:
                     understanding_output=understanding_output)
                 if composed:
                     return _dedup_encouragement(composed, history)
+            # 模型或代码已经标了要顾问：不要再挡成跑题。转交句由管道核对。
+            if (understanding_output is not None
+                    and getattr(understanding_output, "needs_human", False)):
+                return gate_result.reply or ""
             return sm.CHAT_OFFTOPIC_REPLY
 
         # 打卡回执：基于档案事实补一句情绪价值（不另调 LLM）
@@ -188,8 +194,10 @@ class ReplyGenerator:
                     pick = (controlled or hits)[0]
                     enriched = self._rag_enrich([pick], gate_result.reply)
                     reference = self._rescan_rag_output(enriched, gate_result.reply)
-                # 无命中也不按关键词转人工。要不要顾问看模型 needs_human，
-                # 告警在管道里落到 ESCALATE_HANDOFF。alert_raiser 不再因词表触发。
+                elif is_controlled_topic(user_text):
+                    # 知识库没命中：不把模型编的退费、价格、保证发出去。
+                    # 不调用 alert_raiser。工单只看 needs_human。
+                    return CONTROLLED_NO_TRANSFER
             # 3) 终审合成（灰度）：无 reply_lock 的 QA 由模型做最终措辞；
             #    失败/命中红线 → fallback 上面算好的 reference
             if composer_enabled():

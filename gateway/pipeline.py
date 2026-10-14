@@ -1093,6 +1093,18 @@ class KfPipeline:
         elif flag not in flags:
             flags.append(flag)
 
+    @staticmethod
+    def _mark_explicit_human(output, text: str) -> None:
+        """原文点名要人时，把 needs_human 设上。模型漏标也建单。
+
+        已有原因就留着。没有就写一句给告警用的短原因，不写给客户的罐头。
+        """
+        if output is None or not sm.explicit_human_request(text):
+            return
+        output.needs_human = True
+        if not (getattr(output, "needs_human_reason", "") or "").strip():
+            output.needs_human_reason = "客户明确要求人工"
+
     def _rewrite_false_claim_once(self, reply: str, user_text: str) -> str | None:
         """COMPOSER 开着时请终审改一次。关着或失败就交给剥离。"""
         from ai_platform.generate.composer import (
@@ -2439,11 +2451,14 @@ class KfPipeline:
                         return KnowledgeRepository(sess).search(q, top_k=3)
                     finally:
                         sess.close()
+                self._mark_explicit_human(result.output, user_line)
                 final_reply = self.generator.generate(
                     user_text=text, gate_result=gate_result,
                     understanding_output=result.output, client=client,
                     knowledge_search=_kb_search, health=health,
                     history=history)
+                # 终审若把旗标清掉，原文点名要人仍然算。
+                self._mark_explicit_human(result.output, user_line)
                 self._raise_model_handoff(
                     alerts, gate_result, result.output, profile,
                     open_kfid, external_userid, text)
@@ -2591,9 +2606,19 @@ class KfPipeline:
                     out_text,
                     drop_soft_contact=not advisor_bound,
                     keep_template_clauses=keep_templates)
+            # 原文点名要人：挂了顾问发升级模板并只留一条告警；没挂顾问不建空单。
+            # 危急 / 用药冲突 / 代码升级已经定了回复，这里不盖。
+            # 普通 needs_human（方案打卡、餐评、生活方式）不换成这句模板。
+            if (sm.explicit_human_request(user_line)
+                    and result.output is not None
+                    and gate_result.action.value == "allow"):
+                if advisor_bound:
+                    out_text = gate_templates.ESCALATE_HANDOFF_REPLY
+                else:
+                    out_text = gate_templates.NO_ASSIGNED_ADVISOR
             # 模型要转交、但没挂顾问：不建空单。有正文就留下，并补上没有顾问。
             # 危急 / 用药冲突 / 升级模板不经过这里。
-            if (result.output is not None
+            elif (result.output is not None
                     and getattr(result.output, "needs_human", False)
                     and not advisor_bound
                     and gate_result.action.value == "allow"
