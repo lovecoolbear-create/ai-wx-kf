@@ -78,6 +78,31 @@ class KfClient:
             "text": {"content": content},
         })
 
+    def send_msgmenu(self, touser: str, open_kfid: str, *,
+                     head_content: str,
+                     clicks: list[tuple[str, str]],
+                     tail_content: str = "") -> dict[str, Any]:
+        """发送微信客服菜单消息（msgtype=msgmenu，不是应用 template_card）。
+
+        clicks 为 (menu_id, 按钮文案)。客户点选后，同步下来的文本消息带 text.menu_id。
+        调用方仍须先过 48h 窗口。
+        """
+        menu: dict[str, Any] = {
+            "head_content": head_content,
+            "list": [
+                {"type": "click", "click": {"id": menu_id, "content": label}}
+                for menu_id, label in clicks
+            ],
+        }
+        if tail_content:
+            menu["tail_content"] = tail_content
+        return self._post("/send_msg", {
+            "touser": touser,
+            "open_kfid": open_kfid,
+            "msgtype": "msgmenu",
+            "msgmenu": menu,
+        })
+
     def trans_service_state(self, open_kfid: str, external_userid: str,
                             service_state: int = 1, servicer_userid: str = "") -> dict[str, Any]:
         """变更会话状态：1=智能助手(API)接待 3=人工接待。API 发消息前须接管为 1。"""

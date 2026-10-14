@@ -74,6 +74,10 @@ _GRAMMAR_PREFIX = re.compile(
 )
 
 _SUPPLEMENT_CTX = re.compile(r"(补|鱼油|维|胶囊|片剂|方案|营养素|辅酶|蛋白粉)")
+# 整词，用来判断「吃了」后面的宾语是不是方案本身（单字「维」会把「维生素」拆残）
+_SUPPLEMENT_WORD = re.compile(
+    r"(补充剂|补剂|鱼油|胶囊|片剂|营养素|辅酶|蛋白粉|维生素|益生菌|钙片|叶酸)"
+)
 
 _MEAL_MAP = (
     (re.compile(r"早饭|早餐"), Meal.BREAKFAST, "早餐"),
@@ -151,7 +155,11 @@ def infer_skipped_meal(text: str) -> Optional[DietItem]:
 
 
 def infer_adherence(text: str) -> Optional[AdherenceStatus]:
-    """从原文推断依从；无法判断返回 None（不等于 unknown）。"""
+    """从原文推断依从；无法判断返回 None（不等于 unknown）。
+
+    「吃了 + 非方案宾语」（吃了苹果）与饮食史一样不是方案打卡。
+    有没有启用方案、24h 打卡窗是否开着，由调用方再收紧。
+    """
     if not text or not text.strip():
         return None
     t = text.strip()
@@ -161,6 +169,14 @@ def infer_adherence(text: str) -> Optional[AdherenceStatus]:
     # 饮食史（问或陈述吃过某物）不是方案短确认
     if is_meal_history(t):
         return None
+    # 吃了某物：宾语不是补剂/方案名 → 饮食，不是依从
+    if ate_food_item(t):
+        return None
+    return _infer_markers(t)
+
+
+def _infer_markers(t: str) -> Optional[AdherenceStatus]:
+    """宽标记。只在没有饮食史、跳餐、食物宾语时调用。"""
     # 明显是日常饮食而非补剂时，不推断（留给 diet）；整句短确认除外
     if _MEAL_FOOD_CTX.search(t) and not _SUPPLEMENT_CTX.search(t):
         if not _SHORT_ADH.match(t):
@@ -170,3 +186,209 @@ def infer_adherence(text: str) -> Optional[AdherenceStatus]:
     if _YES.search(t):
         return AdherenceStatus.YES
     return None
+
+
+# ---------- 方案打卡窗（顾问催办成功后 24h）----------
+
+PENDING_NAMESPACE = "plan_adherence"
+PENDING_TTL_SECONDS = 24 * 3600
+
+ADH_MENU_YES = "adh_yes"
+ADH_MENU_NO = "adh_no"
+ADH_BTN_YES = "已吃"
+ADH_BTN_NO = "未吃"
+
+ADH_RECEIPT_YES = "好的，已记下今天按时吃了～"
+ADH_RECEIPT_NO = "已记下今天还没吃。"
+ADH_RECEIPT_ALREADY = "今天已记下。"
+
+# 客户能看见窗口开着：菜单尾注，不靠模型发挥
+WINDOW_CUE = "现在回「吃了」或「没吃」才算打卡。"
+
+_CLAUSE_SPLIT = re.compile(r"[，,。！？!?；;\n]+")
+# 「吃了」起句，后面还剩实词才是食物宾语。语气词、问号收尾仍是短确认。
+_ATE_HEAD = re.compile(
+    r"^(?:我们|咱们|我)?(?:今天|今日|昨天|前天)?(?:已经|按时)?吃了(.+)$"
+)
+_PARTICLE_ONLY = re.compile(
+    r"^[了啦啊呀哦噢哈吧呢吗么嘛！!。．?？~，,、\s]*$"
+)
+# 整句/整子句短确认。不要「吗」——「吃了吗」是在问，不是在报。
+# 长的说法放前面。人称、今天由前缀吃掉，避免「今天今天吃了」。
+_SHORT_YES_CLAUSE = re.compile(
+    r"^(?:我们|咱们|我)?(?:今天|今日)?"
+    r"(?:已经|按时)?"
+    r"(?:吃完了|吃过了|已吃|吃了|吃过)"
+    r"(?:啦|啊|呀|哦|噢)?[!！。.~…\s]*$"
+)
+_SHORT_NO_CLAUSE = re.compile(
+    r"^(?:我们|咱们|我)?(?:今天|今日)?"
+    r"(?:已经)?"
+    r"(?:我今天没吃过|还没有吃|没有吃过|还没吃过|今天没吃|忘记吃了|忘记吃|"
+    r"没有吃|忘了吃|还没吃|没吃过|没按时吃|没按时|未吃|没吃)"
+    r"(?:了|啦|啊|呀|哦|噢)?[!！。.~…\s]*$"
+)
+_METRIC_TOPIC = re.compile(r"(血糖|血压|体重|心率|体温|公斤|千克|mmol|mmHg)")
+_DOSE_NOISE = re.compile(
+    r"(?:[0-9一二两三几]+\s*)?(?:粒|片|颗|包|袋|次|勺|毫克|mg|g|克)"
+)
+
+
+def adherence_menu_head(reminder_script: str, plan_title: str = "") -> str:
+    """菜单 head_content：有催办话术用话术；空则带上方案名，避免客户不知道在打哪张卡。"""
+    script = (reminder_script or "").strip()
+    if script:
+        return script
+    title = (plan_title or "").strip() or "当前方案"
+    return f"今天「{title}」按计划吃了吗？"
+
+
+def adherence_menu_tail() -> str:
+    return WINDOW_CUE
+
+
+def adherence_menu_clicks() -> list[tuple[str, str]]:
+    """只有已吃 / 未吃。不放「完成」「稍后再说」。"""
+    return [(ADH_MENU_YES, ADH_BTN_YES), (ADH_MENU_NO, ADH_BTN_NO)]
+
+
+def _context_names(plan_names=(), plan_title: str = "") -> list[str]:
+    out: list[str] = []
+    for raw in list(plan_names or []) + [plan_title or ""]:
+        name = (raw or "").strip()
+        if len(name) >= 2 and name not in out:
+            out.append(name)
+    return out
+
+
+def _split_clauses(text: str) -> list[str]:
+    parts = _CLAUSE_SPLIT.split((text or "").strip())
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _ate_object(clause: str) -> Optional[str]:
+    m = _ATE_HEAD.match((clause or "").strip())
+    if not m:
+        return None
+    obj = m.group(1).strip()
+    if not obj or _PARTICLE_ONLY.match(obj):
+        return None
+    return obj
+
+
+def _is_plan_object(obj: str, names: list[str]) -> bool:
+    """宾语去掉方案名、补剂词和剂量后没有剩字，才是在说方案本身。"""
+    if not obj:
+        return False
+    mentioned = bool(_SUPPLEMENT_WORD.search(obj) or _SUPPLEMENT_CTX.search(obj))
+    mentioned = mentioned or any(n and n in obj for n in names)
+    if not mentioned:
+        return False
+    rest = _SUPPLEMENT_WORD.sub("", obj)
+    rest = _SUPPLEMENT_CTX.sub("", rest)
+    for name in sorted(names, key=len, reverse=True):
+        rest = rest.replace(name, "")
+    rest = _DOSE_NOISE.sub("", rest)
+    rest = re.sub(r"[的了啦啊呀哦噢哈吧呢吗么嘛\s]", "", rest)
+    return rest == ""
+
+
+def ate_food_item(text: str, plan_names=(), plan_title: str = "") -> Optional[str]:
+    """「吃了 + 实词宾语」且宾语不是补剂/方案名。按子句看，不靠品牌词表。
+
+    「吃了，血糖 6.1」的「吃了」单独成句，没有宾语。饮食史、跳餐不在这里抽食物。
+    """
+    if not text or not str(text).strip():
+        return None
+    if is_meal_history(text) or is_meal_skip_report(text):
+        return None
+    names = _context_names(plan_names, plan_title)
+    for clause in _split_clauses(text):
+        obj = _ate_object(clause)
+        if obj and not _is_plan_object(obj, names):
+            return obj.strip()
+    return None
+
+
+def food_diet_item(text: str, plan_names=(), plan_title: str = "") -> Optional[DietItem]:
+    item = ate_food_item(text, plan_names, plan_title)
+    if not item:
+        return None
+    return DietItem(item=item)
+
+
+def has_supplement_or_plan_context(
+        text: str, plan_names=(), plan_title: str = "") -> bool:
+    t = text or ""
+    if _SUPPLEMENT_CTX.search(t) or _SUPPLEMENT_WORD.search(t):
+        return True
+    return any(n in t for n in _context_names(plan_names, plan_title))
+
+
+def statement_checkin(text: str) -> Optional[AdherenceStatus]:
+    """整句或标点切开的子句是短确认。子串「吃了」不算。没吃优先。"""
+    if not text or not str(text).strip():
+        return None
+    if is_meal_history(text) or is_meal_skip_report(text):
+        return None
+    saw_yes = False
+    saw_no = False
+    for clause in _split_clauses(text):
+        if _ate_object(clause):
+            continue
+        if _SHORT_NO_CLAUSE.match(clause):
+            saw_no = True
+        elif _SHORT_YES_CLAUSE.match(clause):
+            saw_yes = True
+    if saw_no and not saw_yes:
+        return AdherenceStatus.NO
+    if saw_yes and not saw_no:
+        return AdherenceStatus.YES
+    return None
+
+
+def pending_checkin(text: str, plan_names=(), plan_title: str = "") -> Optional[AdherenceStatus]:
+    """打卡窗内只认：短确认、或补剂/方案名语境。不用宽子串。"""
+    if not text or not str(text).strip():
+        return None
+    if is_meal_history(text) or is_meal_skip_report(text):
+        return None
+    short = statement_checkin(text)
+    if short is not None:
+        return short
+    if not has_supplement_or_plan_context(text, plan_names, plan_title):
+        return None
+    if ate_food_item(text, plan_names, plan_title):
+        return None
+    return _infer_markers(text.strip())
+
+
+def adherence_for_plan_context(
+        text: str, plan_names=(), plan_title: str = "") -> Optional[AdherenceStatus]:
+    """窗外仍允许的窄规则：句子里点了补剂或方案名，且不是在吃别的食物。"""
+    if not text or not str(text).strip():
+        return None
+    if is_meal_history(text) or is_meal_skip_report(text):
+        return None
+    if not has_supplement_or_plan_context(text, plan_names, plan_title):
+        return None
+    if ate_food_item(text, plan_names, plan_title):
+        return None
+    return _infer_markers(text.strip())
+
+
+def is_adherence_topic_change(
+        text: str, *, has_log: bool = False,
+        plan_names=(), plan_title: str = "") -> bool:
+    """没有打卡信号时，这轮已经明显在说饮食、指标或另一件事。"""
+    if statement_checkin(text) is not None:
+        return False
+    if pending_checkin(text, plan_names, plan_title) is not None:
+        return False
+    if is_meal_history(text) or is_meal_skip_report(text):
+        return True
+    if ate_food_item(text, plan_names, plan_title):
+        return True
+    if _METRIC_TOPIC.search(text or ""):
+        return True
+    return bool(has_log)
