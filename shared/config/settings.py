@@ -23,9 +23,8 @@ KB_CATEGORY_LABELS: dict[str, str] = {
 }
 KB_CONTROLLED_CATEGORIES = {"brand_compliance", "faq", "high_risk_stance"}
 
-# RAG 受控话题关键词（默认）：命中且无受控知识命中 → 转人工，不让 LLM 自由答品牌/合规内容。
-# 不要放裸词「效果」：客户问补剂「有什么效果/是什么效果」是通识科普，应走 4 层 LLM，
-# 不是品牌/合规口径。功效承诺仍由「保证」「承诺」覆盖（如「保证效果吗」）。
+# 品牌/合规用词。只给检索和测试辨认，不再据此转人工。
+# 要不要顾问由理解层 needs_human 决定。不要放裸词「效果」：补剂「有什么效果」是通识科普。
 RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT: list[str] = [
     "收费", "费用", "价格", "退款", "退费", "预约", "报名", "会员", "套餐",
     "隐私", "数据", "资质", "认证", "证书", "保证", "承诺",
@@ -82,7 +81,7 @@ class RecordTypeConfig:
     critical_thresholds: dict[str, float] = field(default_factory=dict)
     # RAG 拒答相似度阈值：不设默认，上线前用真实数据校准后写入配置
     rag_reject_threshold: float | None = None
-    # RAG 受控话题关键词（覆盖默认）：命中且无受控知识命中 → 转人工
+    # 品牌/合规用词（覆盖默认）。不触发转人工。
     rag_controlled_topic_keywords: list[str] = field(
         default_factory=lambda: list(RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT))
     # 档案完备度门阈值（ADR-001，默认 0.8）

@@ -73,8 +73,7 @@ THRESHOLD_REFUSAL = (
     "如果您愿意，我也可以帮您持续记录相关数据。"
 )
 
-# 受控话题无受控知识命中时转顾问。话术里的转接必须同时写入这条告警。
-# 没挂顾问就不要说「帮您转接」——没有人接，这句是假承诺。
+# 旧的关键词转人工罐头。生成层不再发出。要不要顾问由模型 needs_human 决定。
 CONTROLLED_TOPIC_HANDOFF = "CONTROLLED_TOPIC_HANDOFF"
 CONTROLLED_DEFER = (
     "这个问题涉及我们的服务或合规具体口径，为避免信息不准确，"
@@ -91,7 +90,7 @@ def is_threshold_question(text: str) -> bool:
 
 
 def is_controlled_topic(text: str, keywords=None) -> bool:
-    """判断是否属于受控话题（品牌/合规/FAQ 类关键词命中）"""
+    """品牌/合规词是否出现。命中不再转人工，也不换罐头回复。"""
     kws = keywords if keywords is not None else RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT
     return any(kw in text for kw in kws)
 
@@ -189,15 +188,8 @@ class ReplyGenerator:
                     pick = (controlled or hits)[0]
                     enriched = self._rag_enrich([pick], gate_result.reply)
                     reference = self._rescan_rag_output(enriched, gate_result.reply)
-                # 无受控命中：属受控话题（品牌/合规/FAQ）→ 不让 LLM 自由答。
-                # 挂了顾问才转接，并请调用方把告警落库。没挂顾问就老实说不能确认。
-                elif is_controlled_topic(user_text):
-                    from shared.constants.service_mode import is_advisor_bound
-                    if is_advisor_bound(getattr(client, "service_mode", None)):
-                        if alert_raiser is not None:
-                            alert_raiser(CONTROLLED_TOPIC_HANDOFF)
-                        return CONTROLLED_DEFER
-                    return CONTROLLED_NO_TRANSFER
+                # 无命中也不按关键词转人工。要不要顾问看模型 needs_human，
+                # 告警在管道里落到 ESCALATE_HANDOFF。alert_raiser 不再因词表触发。
             # 3) 终审合成（灰度）：无 reply_lock 的 QA 由模型做最终措辞；
             #    失败/命中红线 → fallback 上面算好的 reference
             if composer_enabled():

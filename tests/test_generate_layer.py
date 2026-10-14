@@ -157,17 +157,18 @@ def _bound():
     return ClientContext(client_id="c-bound", service_mode="advisor_bound")
 
 
-def test_controlled_topic_no_hit_defers_to_human():
-    """受控话题（品牌/合规/FAQ）无受控命中 → 挂了顾问才转人工，不让 LLM 自由答"""
+def test_controlled_topic_keyword_does_not_replace_reply():
+    """退费/价格这类词不再换成转接罐头。要不要顾问由 needs_human 决定。"""
     g = ReplyGenerator()
     gr = _gres("allow", "我们是可以退费的哦")
     out = _out("qa")
     res = g.generate(user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
                      knowledge_search=lambda q: [], client=_bound())
-    assert res == CONTROLLED_DEFER
+    assert res == "我们是可以退费的哦"
+    assert res != CONTROLLED_DEFER
 
 
-def test_controlled_defer_asks_for_a_real_alert():
+def test_controlled_topic_keyword_does_not_raise_handoff():
     raised: list[str] = []
     g = ReplyGenerator()
     gr = _gres("allow", "我们是可以退费的哦")
@@ -175,11 +176,12 @@ def test_controlled_defer_asks_for_a_real_alert():
     res = g.generate(
         user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
         knowledge_search=lambda q: [], alert_raiser=raised.append, client=_bound())
-    assert res == CONTROLLED_DEFER
-    assert raised == [CONTROLLED_TOPIC_HANDOFF]
+    assert res == "我们是可以退费的哦"
+    assert raised == []
+    assert CONTROLLED_TOPIC_HANDOFF not in raised
 
 
-def test_self_use_controlled_topic_does_not_promise_transfer():
+def test_self_use_controlled_topic_keeps_the_draft():
     raised: list[str] = []
     g = ReplyGenerator()
     gr = _gres("allow", "我们是可以退费的哦")
@@ -189,9 +191,9 @@ def test_self_use_controlled_topic_does_not_promise_transfer():
         res = g.generate(
             user_text="你们退费政策怎么算", gate_result=gr, understanding_output=out,
             knowledge_search=lambda q: [], alert_raiser=raised.append, client=client)
-        assert res == CONTROLLED_NO_TRANSFER
+        assert res == "我们是可以退费的哦"
+        assert res != CONTROLLED_NO_TRANSFER
         assert "转接" not in res
-        assert "营养师" not in res
         assert raised == []
 
 
@@ -209,7 +211,7 @@ def test_general_topic_no_hit_lets_llm_answer():
 def test_supplement_effect_科普_not_controlled_defer():
     """补剂「有什么效果」不得因裸词「效果」误转人工（真机：辅酶Q10）。
 
-    「作用」本来就不在受控词表；「效果」曾误伤。品牌功效承诺仍走「保证/承诺」。
+    「作用」本来就不在受控词表；「效果」曾误伤。「保证」仍能被认成品牌用词，但不再转人工。
     """
     assert not is_controlled_topic("辅酶Q10是什么效果")
     assert not is_controlled_topic("辅酶Q10有什么效果")
@@ -229,19 +231,21 @@ def test_supplement_effect_科普_not_controlled_defer():
         assert "转接营养师" not in res
         assert "线粒体" in res or "辅酶" in res
 
-    # 品牌/合规承诺口径：挂了顾问才转人工；自用不许诺转接
+    # 「保证」仍算品牌用词，但不再因此转人工或换罐头。
     res = g.generate(
         user_text="你们能保证效果吗",
         gate_result=_gres("allow", "我们保证有效"),
         understanding_output=out,
         knowledge_search=lambda q: [],
         client=_bound())
-    assert res == CONTROLLED_DEFER
+    assert res == "我们保证有效"
+    assert res != CONTROLLED_DEFER
     self_res = g.generate(
         user_text="你们能保证效果吗",
         gate_result=_gres("allow", "我们保证有效"),
         understanding_output=out,
         knowledge_search=lambda q: [])
-    assert self_res == CONTROLLED_NO_TRANSFER
+    assert self_res == "我们保证有效"
+    assert self_res != CONTROLLED_NO_TRANSFER
     assert "转接" not in self_res
 

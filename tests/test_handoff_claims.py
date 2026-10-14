@@ -763,7 +763,7 @@ def test_self_use_identity_does_not_promise_a_nutritionist(monkeypatch):
     out = UnderstandingOutput(
         intent="chat", extracted_data=ExtractedData(), draft_reply="不该用到")
     pipe = _pipe(monkeypatch, out)
-    assert pipe._pre_dispatch(KF, USER, "能帮我转人工吗") is True
+    assert pipe._pre_dispatch(KF, USER, "你是机器人吗") is True
     sent = pipe.kf.sent[-1]
     assert sent == sm.AI_IDENTITY_REPLY_SELF
     assert "营养师会在工作时间回复您" not in sent
@@ -774,9 +774,38 @@ def test_self_use_identity_does_not_promise_a_nutritionist(monkeypatch):
         ClientRepository(s).bind_advisor(USER, KF, "adv_1")
     finally:
         s.close()
-    assert pipe._pre_dispatch(KF, USER, "能帮我转人工吗") is True
+    assert pipe._pre_dispatch(KF, USER, "你是机器人吗") is True
     assert pipe.kf.sent[-1] == sm.AI_IDENTITY_REPLY
     assert "营养师会在工作时间回复您" in pipe.kf.sent[-1]
+
+
+def test_transfer_request_reaches_the_model_flag(monkeypatch):
+    """「转人工」不再被身份关键词短路。有顾问才落升级告警。"""
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="已为您转交营养师。",
+        risk_flags=["NONE"],
+        needs_human=True,
+        needs_human_reason="客户要转人工",
+    )
+    pipe = _pipe(monkeypatch, out)
+    assert pipe._pre_dispatch(KF, USER, "能帮我转人工吗") is False
+    reply = pipe._reply(["能帮我转人工吗"], KF, USER, "ask-human-self")
+    assert reply == gate_templates.NO_ASSIGNED_ADVISOR
+    assert "转交" not in reply
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
+
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    bound = pipe._reply(["能帮我转人工吗"], KF, USER, "ask-human-bound")
+    assert bound == QA_HOLD_ACK
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
+    row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
+    assert "客户要转人工" in (row.detail or "")
 
 
 def test_hold_ack_unchanged_and_failure_still_saves_draft(monkeypatch):
@@ -843,13 +872,16 @@ def test_self_use_controlled_topic_does_not_promise_transfer(monkeypatch):
     from ai_platform.generate.generator import (
         CONTROLLED_NO_TRANSFER, CONTROLLED_TOPIC_HANDOFF,
     )
-    assert reply == CONTROLLED_NO_TRANSFER
+    assert "退费" in reply
+    assert reply != CONTROLLED_NO_TRANSFER
     assert "转接" not in reply
-    assert "营养师" not in reply
+    assert "还没有指定顾问" not in reply
     assert not any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
+    assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
 
 
-def test_advisor_bound_controlled_defer_raises_alert(monkeypatch):
+def test_advisor_bound_keyword_alone_does_not_open_handoff(monkeypatch):
+    """退费关键词不再建单。没标 needs_human 就只有顾问模式的草稿暂缓。"""
     out = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
         extracted_data=ExtractedData(),
@@ -863,15 +895,16 @@ def test_advisor_bound_controlled_defer_raises_alert(monkeypatch):
         s.close()
     reply = pipe._reply(["你们退费政策怎么算"], KF, USER, "fee-bound")
     from ai_platform.generate.generator import CONTROLLED_DEFER, CONTROLLED_TOPIC_HANDOFF
-    # 挂了顾问：客户看到的是已经落草稿的转达短回执，转接正文在顾问草稿里。
     assert reply == QA_HOLD_ACK
-    assert any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
+    assert not any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
+    assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
     s = db.get_session()
     try:
         drafts = AdviceDraftRepository(s).list_for_client(USER)
     finally:
         s.close()
-    assert any(CONTROLLED_DEFER in (row.draft_text or "") for row in drafts)
+    assert any("退费" in (row.draft_text or "") for row in drafts)
+    assert not any(CONTROLLED_DEFER in (row.draft_text or "") for row in drafts)
 
 
 def _handoff_flags():
@@ -896,14 +929,14 @@ def test_meal_critique_preserve_full_still_raises_model_handoff(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-critique")
-    assert _handoff_flags() == [MODEL_HANDOFF]
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     assert "看清楚了" in reply
     assert "转交" in reply
     assert reply != QA_HOLD_ACK
 
 
-def test_held_draft_does_not_add_model_handoff(monkeypatch):
-    """顾问暂缓已经把草稿留下，不再另开一条 MODEL_HANDOFF。"""
+def test_held_draft_and_needs_human_are_one_handoff_alert(monkeypatch):
+    """顾问暂缓草稿照旧。needs_human 再落一条 ESCALATE_HANDOFF，不另起旗标。"""
     out = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
         extracted_data=ExtractedData(),
@@ -919,7 +952,7 @@ def test_held_draft_does_not_add_model_handoff(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-hold")
-    assert MODEL_HANDOFF not in _handoff_flags()
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     assert reply == QA_HOLD_ACK
     s = db.get_session()
     try:
@@ -944,7 +977,9 @@ def test_needs_human_without_advisor_makes_no_promise(monkeypatch):
     assert "转交" not in reply
     assert "人工回复" not in reply
     assert "营养师" not in reply
+    assert "还没有指定顾问" in reply
     assert MODEL_HANDOFF not in _handoff_flags()
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
 
 
 def test_needs_human_false_strips_model_handoff_sentence(monkeypatch):
@@ -959,7 +994,9 @@ def test_needs_human_false_strips_model_handoff_sentence(monkeypatch):
     reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-false")
     assert "粗粮" in reply
     assert "转交" not in reply
+    assert "还没有指定顾问" not in reply
     assert MODEL_HANDOFF not in _handoff_flags()
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
 
 
 def test_needs_human_does_not_override_hard_gates(monkeypatch):
@@ -977,6 +1014,7 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
     assert pipe._reply(["血糖2.8"], KF, USER, "nh-crit") == (
         gate_templates.CRITICAL_HYPOGLYCEMIA_A)
     assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
     assert "CRITICAL_HYPOGLYCEMIA" in _handoff_flags()
 
     escalate = UnderstandingOutput(
@@ -993,6 +1031,7 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
     assert pipe._reply(["想问问这个情况"], KF, USER, "nh-esc") == (
         gate_templates.ESCALATE_HANDOFF_REPLY)
     assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert _handoff_flags().count("ESCALATE_HANDOFF") == 1
 
     transfer = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
@@ -1013,6 +1052,7 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
     assert pipe._reply(["能不能吃鱼油"], KF, USER, "nh-drug") == (
         gate_templates.DRUG_CONFLICT_TRANSFER_REPLY)
     assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
     assert "DRUG_CONFLICT_TRANSFER" in _handoff_flags()
 
     symptom = UnderstandingOutput(
@@ -1026,8 +1066,10 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
         ClientRepository(s).bind_advisor(USER, KF, "adv_1")
     finally:
         s.close()
-    assert pipe._reply(["这两天有点头晕"], KF, USER, "nh-sym") == QA_HOLD_ACK
+    symptom_reply = pipe._reply(["这两天有点头晕"], KF, USER, "nh-sym")
+    assert symptom_reply == QA_HOLD_ACK
     assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
 
 
 def test_controlled_topic_and_needs_human_raise_one_handoff_alert(monkeypatch):
@@ -1047,7 +1089,8 @@ def test_controlled_topic_and_needs_human_raise_one_handoff_alert(monkeypatch):
         s.close()
     pipe._reply(["你们退费政策怎么算"], KF, USER, "nh-dedupe")
     from ai_platform.generate.generator import CONTROLLED_TOPIC_HANDOFF
-    assert _handoff_flags() == [CONTROLLED_TOPIC_HANDOFF]
+    assert CONTROLLED_TOPIC_HANDOFF not in _handoff_flags()
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
 
 
 def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
@@ -1077,8 +1120,8 @@ def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(["随便聊一句"], KF, USER, "nh-composer")
-    assert _handoff_flags() == [MODEL_HANDOFF]
-    row = next(item for item in _alerts() if item.flag == MODEL_HANDOFF)
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
+    row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
     assert "终审要顾问看" in (row.detail or "")
     assert "转交" in reply
 
