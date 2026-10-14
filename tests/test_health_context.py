@@ -66,6 +66,7 @@ def test_empty_records_no_invented_metrics():
     assert h["record_count"] == 0
     assert h["metrics"] == {}
     assert h["recent_timeline"] == []
+    assert h["diet_by_day"] == []
     assert h["plan"] is None
 
 
@@ -98,3 +99,141 @@ def test_does_not_invent_missing_metric():
     h = build_health_context(SimpleNamespace(), records)
     assert "blood_glucose" not in h["metrics"]
     assert "weight" in h["metrics"]
+
+
+def _at(iso_day: str, hour_utc: int) -> datetime:
+    y, m, d = (int(x) for x in iso_day.split("-"))
+    return datetime(y, m, d, hour_utc, tzinfo=UTC)
+
+
+def test_foods_injected_and_days_grouped_without_vl_wall():
+    """食材清单进上下文；识图长描述不整段塞入；按天可扫「这两天」。"""
+    wall = (
+        "盘中菌盖深褐色油亮，汤汁挂边，旁边一碗白饭和几片青菜叶子，"
+        "看不清是哪种菌，酱汁偏深。" + "观" * 40 + "TAILTOKEN_VL_ONLY"
+    )
+    now = _at("2026-10-14", 8)
+    records = [
+        SimpleNamespace(
+            created_at=_at("2026-10-12", 1), metrics=[], adherence=None,
+            diet=[{"item": "未吃早餐", "meal": "breakfast", "amount_text": "未吃"}],
+        ),
+        SimpleNamespace(
+            created_at=_at("2026-10-12", 4), metrics=[], adherence=None,
+            diet=[{"item": wall, "meal": "lunch", "foods": ["虾仁", "西芹", "米饭"]}],
+        ),
+        SimpleNamespace(
+            created_at=_at("2026-10-12", 11), metrics=[], adherence=None,
+            diet=[{"item": "沙拉", "meal": "dinner"}],
+        ),
+        SimpleNamespace(
+            created_at=_at("2026-10-13", 1), metrics=[], adherence=None,
+            diet=[{"item": wall, "meal": "breakfast", "foods": ["牛奶", "燕麦"]}],
+        ),
+        # 朋友的餐留在时间线里，本改动不删记录。
+        SimpleNamespace(
+            created_at=_at("2026-10-13", 11), metrics=[], adherence=None,
+            diet=[{"item": "朋友的炸鸡"}],
+        ),
+        SimpleNamespace(
+            created_at=_at("2026-10-14", 1), metrics=[], adherence=None,
+            diet=[{
+                "item": wall, "meal": "breakfast",
+                "foods": ["蓝莓", "鸡蛋"],
+                "note": "客户更正：是蓝莓不是葡萄",
+            }],
+        ),
+        SimpleNamespace(
+            created_at=_at("2026-10-14", 4), metrics=[], adherence=None,
+            diet=[{"item": wall, "meal": "lunch", "foods": ["口蘑", "熟虾", "煎蛋"]}],
+        ),
+    ]
+    h = build_health_context(SimpleNamespace(), records, now=now)
+    blob = "\n".join(h["diet_by_day"] + h["recent_diet"] + h["recent_timeline"])
+    assert "TAILTOKEN_VL_ONLY" not in blob
+    assert "菌盖深褐色油亮" not in blob
+    assert h["diet_by_day"][0].startswith("2026-10-14：2餐")
+    assert "早餐：蓝莓、鸡蛋（客户更正：是蓝莓不是葡萄）" in h["diet_by_day"][0]
+    assert "午餐：口蘑、熟虾、煎蛋" in h["diet_by_day"][0]
+    assert h["diet_by_day"][1].startswith("2026-10-13：2餐")
+    assert "早餐：牛奶、燕麦" in h["diet_by_day"][1]
+    assert "朋友的炸鸡" in h["diet_by_day"][1]
+    assert h["diet_by_day"][2].startswith("2026-10-12：2餐，未吃早餐")
+    assert "午餐：虾仁、西芹、米饭" in h["diet_by_day"][2]
+    assert "晚餐：沙拉" in h["diet_by_day"][2]
+    assert h["recent_diet"][0] == "午餐：口蘑、熟虾、煎蛋"
+    assert any(x.startswith("早餐：蓝莓、鸡蛋") for x in h["recent_diet"])
+    assert all("TAILTOKEN_VL_ONLY" not in line for line in h["recent_timeline"])
+    assert "这是事实，不是建议" in h["note"]
+
+
+def test_vl_item_without_foods_is_short_label():
+    wall = "这是一段很长的识图描述" + "甲" * 80 + "尾巴标记XYZ"
+    records = [SimpleNamespace(
+        created_at=_at("2026-10-14", 2), metrics=[], adherence=None,
+        diet=[{"item": wall, "foods": []}],
+    )]
+    h = build_health_context(
+        SimpleNamespace(), records, now=_at("2026-10-14", 8))
+    assert h["recent_diet"][0].endswith("…")
+    assert len(h["recent_diet"][0]) <= 36
+    assert "尾巴标记XYZ" not in h["recent_diet"][0]
+    assert "尾巴标记XYZ" not in " ".join(h["diet_by_day"])
+    assert h["diet_by_day"][0].startswith("2026-10-14：1餐")
+
+
+def test_revoked_meal_absent_from_diet_by_day():
+    records = [
+        SimpleNamespace(
+            created_at=_at("2026-10-14", 1), metrics=[], adherence=None,
+            diet=[{"item": "燕麦", "meal": "breakfast"}], raw_text="燕麦",
+        ),
+        SimpleNamespace(
+            created_at=_at("2026-10-14", 4), metrics=[], adherence=None,
+            diet=[{"item": "火锅", "foods": ["肥牛", "毛肚"], "meal": "lunch"}],
+            raw_text="[已撤销] 火锅",
+        ),
+    ]
+    h = build_health_context(
+        SimpleNamespace(), records, now=_at("2026-10-14", 8))
+    blob = " ".join(h["diet_by_day"] + h["recent_diet"])
+    assert "燕麦" in blob
+    assert "火锅" not in blob
+    assert "肥牛" not in blob
+
+
+def test_diet_by_day_keeps_newest_fourteen_days():
+    now = _at("2026-10-14", 8)
+    records = []
+    for i in range(16):
+        records.append(SimpleNamespace(
+            created_at=_at("2026-10-14", 2) - timedelta(days=i),
+            metrics=[], adherence=None,
+            diet=[{"item": f"餐{i:02d}", "meal": "lunch"}],
+        ))
+    h = build_health_context(SimpleNamespace(), records, now=now)
+    joined = " ".join(h["diet_by_day"])
+    assert len(h["diet_by_day"]) == 14
+    assert h["diet_by_day"][0].startswith("2026-10-14")
+    assert "餐00" in h["diet_by_day"][0]
+    assert "餐13" in joined
+    assert "餐14" not in joined
+    assert "餐15" not in joined
+
+
+def test_prompt_cites_diet_days_and_drops_empty_archive_padding():
+    from pathlib import Path
+
+    prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
+    assert "v1.1.13" in prompt.splitlines()[0]
+    assert "结合慢病、用药、方案、已有指标作答" not in prompt
+    assert "diet_by_day" in prompt
+    assert "每一天" in prompt
+    assert "最新一两餐" in prompt
+    assert "不要用年龄、性别" in prompt
+    assert "目前档案中无慢病和用药记录" not in prompt
+    from ai_platform.generate.composer import COMPOSER_SYSTEM
+    assert "diet_by_day" in COMPOSER_SYSTEM
+    assert "最近一两餐" in COMPOSER_SYSTEM
+    assert "不要用年龄、性别" in COMPOSER_SYSTEM
+    assert "目前档案中无慢病和用药记录" not in COMPOSER_SYSTEM

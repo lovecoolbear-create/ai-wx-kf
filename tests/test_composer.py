@@ -217,6 +217,16 @@ def test_build_profile_card_compact():
     assert card["tags"] == ["血糖", "血压"]
     assert card["goal"] == "稳餐后血糖 90 天计划"
     assert card["recent_diet"] == ["午餐：白米饭、清汤"]
+    assert "diet_by_day" not in card
+    days = [f"2026-10-{day:02d}：1餐；午餐：菜{day}" for day in range(1, 7)]
+    days.append("x" * 240)
+    days.append("2026-10-08：更旧的一天")
+    with_days = build_profile_card(client, {**health, "diet_by_day": days})
+    assert len(with_days["diet_by_day"]) == 7
+    assert with_days["diet_by_day"][0].startswith("2026-10-01")
+    assert len(with_days["diet_by_day"][-1]) == 180
+    assert with_days["diet_by_day"][-1].endswith("…")
+    assert all("更旧的一天" not in line for line in with_days["diet_by_day"])
     assert card["portrait"]["fields"]["tags"]["status"] == "有"
     assert "慢病 血糖" in card["summary_line"]
     # 空输入不炸：仍返回带 暂无 标记的 portrait，避免终审误以为「没档案块」

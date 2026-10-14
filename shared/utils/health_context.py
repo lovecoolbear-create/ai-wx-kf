@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -64,6 +65,140 @@ def is_revoked_record(record) -> bool:
     return str(raw).startswith(REVOKED_MARK)
 
 
+_MEAL_CN = {
+    "breakfast": "早餐",
+    "lunch": "午餐",
+    "dinner": "晚餐",
+    "snack": "加餐",
+}
+_MEAL_WORD = {
+    "早餐": "早餐", "早饭": "早餐",
+    "午餐": "午餐", "午饭": "午餐",
+    "晚餐": "晚餐", "晚饭": "晚餐",
+    "加餐": "加餐", "宵夜": "加餐", "夜宵": "加餐",
+}
+# 客户自己写的菜名、短句原样留下。再长就是识图散文，只留短标签，不把整段描述塞进上下文。
+_ITEM_KEEP_MAX = 80
+_VL_LABEL_MAX = 36
+_FOODS_MAX = 80
+_NOTE_MAX = 80
+_DIET_DAY_CAP = 14
+_MEALS_PER_DAY = 8
+_BARE_SKIP = {"未吃", "没吃", "不吃", "不吃了", "跳过", "跳过了"}
+_SKIP_ITEM = re.compile(
+    r"^(?:今天|昨天|昨日)?"
+    r"(?:早餐|早饭|午餐|午饭|晚餐|晚饭|加餐|宵夜|夜宵)?"
+    r"(?:没吃|未吃|不吃了?|跳过了?)"
+    r"(?:早餐|早饭|午餐|午饭|晚餐|晚饭|加餐|宵夜|夜宵)?$"
+)
+
+
+def _clip(text: str, limit: int) -> str:
+    text = re.sub(r"\s+", " ", (text or "").strip())
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1].rstrip(" …")
+    return (cut or text[: limit - 1]) + "…"
+
+
+def _meal_cn(raw: str) -> str:
+    key = (raw or "").strip()
+    if key in _MEAL_CN:
+        return _MEAL_CN[key]
+    return _MEAL_WORD.get(key, "")
+
+
+def _meal_word_in(text: str) -> str:
+    for word, cn in _MEAL_WORD.items():
+        if word in (text or ""):
+            return cn
+    return ""
+
+
+def _is_skipped_meal(item: str, amount: str) -> bool:
+    item_compact = re.sub(r"\s+", "", (item or "").strip())
+    amount = (amount or "").strip()
+    if item_compact and _SKIP_ITEM.match(item_compact):
+        return True
+    # 「未吃」写在数量上、菜名很短或为空：记成跳餐。有实菜名时不拿数量盖掉菜。
+    return amount in _BARE_SKIP and len(item_compact) <= 4
+
+
+def _foods_label(foods) -> str:
+    if not isinstance(foods, list):
+        return ""
+    names: list[str] = []
+    for raw in foods:
+        name = str(raw).strip()
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        return ""
+    return _clip("、".join(names), _FOODS_MAX)
+
+
+def _diet_fact(entry) -> Optional[dict]:
+    """一餐的可读事实：有 foods 用食材清单；只有识图长描述时用短标签。"""
+    if not isinstance(entry, dict):
+        return None
+    foods = _foods_label(entry.get("foods"))
+    item = str(entry.get("item") or entry.get("name") or "").strip()
+    amount = str(entry.get("amount_text") or "").strip()
+    note = str(entry.get("note") or "").strip()
+    meal = _meal_cn(str(entry.get("meal") or ""))
+    skipped = (not foods) and _is_skipped_meal(item, amount)
+    if foods:
+        body = foods
+    elif item:
+        collapsed = re.sub(r"\s+", " ", item).strip()
+        body = collapsed if len(collapsed) <= _ITEM_KEEP_MAX else _clip(collapsed, _VL_LABEL_MAX)
+    elif skipped:
+        body = "未吃"
+    else:
+        return None
+    if skipped and body in _BARE_SKIP:
+        slot = meal or _meal_word_in(item)
+        if slot and slot not in body:
+            body = f"未吃{slot}"
+            meal = slot
+    elif skipped and not meal:
+        meal = _meal_word_in(item)
+    note_bit = f"（{_clip(note, _NOTE_MAX)}）" if note else ""
+    if skipped or not meal:
+        shown = body + note_bit
+    else:
+        shown = f"{meal}：{body}{note_bit}"
+    if not shown.strip():
+        return None
+    return {"meal": meal, "shown": shown, "skipped": skipped}
+
+
+def _diet_day_line(day: str, rows: list[dict]) -> str:
+    """一天一行事实：餐数、未吃、每餐食材。不写建议。"""
+    eaten = [r for r in rows if not r["skipped"]]
+    skipped = [r for r in rows if r["skipped"]]
+    head: list[str] = []
+    if eaten:
+        head.append(f"{len(eaten)}餐")
+    if skipped:
+        labels: list[str] = []
+        for row in skipped:
+            label = row["shown"].split("（", 1)[0].strip() or "未吃"
+            if label not in labels:
+                labels.append(label)
+        head.append("、".join(labels))
+    parts = [f"{day}：" + ("，".join(head) if head else "0餐")]
+    shown = eaten[:_MEALS_PER_DAY]
+    parts.extend(row["shown"] for row in shown)
+    extra = len(eaten) - len(shown)
+    if extra > 0:
+        parts.append(f"另有{extra}餐")
+    for row in skipped:
+        if "（" in row["shown"]:
+            parts.append(row["shown"])
+    return "；".join(parts)
+
+
 def _fmt(v) -> str:
     try:
         f = float(v)
@@ -103,6 +238,7 @@ def build_health_context(profile, records: list, plan=None,
     bp_pairs: list[tuple[datetime, float, float]] = []
     recent_lines: list[str] = []
     diet_items: list[str] = []
+    diet_events: list[dict] = []
     newest_diet_at = None
     adh_yes = adh_no = 0
     days_with_record: set[str] = set()
@@ -155,14 +291,13 @@ def build_health_context(profile, records: list, plan=None,
             parts.append(f"血压{int(sys_v)}")
 
         for d in (getattr(r, "diet", None) or []):
-            name = (d.get("item") or d.get("name") or "").strip()
-            note = (d.get("note") or "").strip()
-            if name and note:
-                name = f"{name}（{note}）"
-            if name:
-                diet_items.append(name)
-                newest_diet_at = created
-                parts.append(f"饮食:{name}")
+            fact = _diet_fact(d)
+            if not fact:
+                continue
+            diet_items.append(fact["shown"])
+            newest_diet_at = created
+            parts.append(f"饮食:{fact['shown']}")
+            diet_events.append({"day": day, **fact})
         for e in (getattr(r, "exercise", None) or []):
             act = (e.get("activity") or "").strip()
             feel = (e.get("feeling") or "").strip()
@@ -216,6 +351,15 @@ def build_health_context(profile, records: list, plan=None,
                     "timing": it.get("timing") or "",
                 })
 
+    by_day: dict[str, list] = defaultdict(list)
+    for ev in diet_events:
+        if ev.get("day"):
+            by_day[ev["day"]].append(ev)
+    diet_by_day = [
+        _diet_day_line(day, by_day[day])
+        for day in sorted(by_day, reverse=True)[:_DIET_DAY_CAP]
+    ]
+
     # 近 7 / 30 天打卡天数
     def _days_in(n: int) -> int:
         cutoff = (today - timedelta(days=n - 1)).isoformat()
@@ -230,6 +374,8 @@ def build_health_context(profile, records: list, plan=None,
         "today_adherence": today_adh,
         "adherence_in_window": {"yes": adh_yes, "no": adh_no},
         "metrics": metrics_out,
+        # 有饮食记录的近几天，一天一行：餐数、未吃、每餐食材。新到旧。事实，不是建议。
+        "diet_by_day": diet_by_day,
         # 最新在前、去重后最多 12 条。list_since 是升序，dict.fromkeys 会把
         # 最先出现的旧餐留在 [0]；追问「这顿」和模型都把 [0] 当最近一餐。
         "recent_diet": list(dict.fromkeys(reversed(diet_items)))[:12],
@@ -249,6 +395,8 @@ def build_health_context(profile, records: list, plan=None,
             "以上数字由系统从打卡记录统计，回答客户关于自己数据的问题时"
             "只能引用这里出现的数字；没有的指标就说尚未记录，禁止编造。"
             "recent_diet 与 recent_timeline 都按时间新到旧排列，第一条是最近一餐或最近一条记录。"
+            "diet_by_day 按日期新到旧，一天一行，写当天餐数、未吃的餐和每餐食材"
+            "（有菜名清单用清单，只有识图长描述时用短标签）。这是事实，不是建议。"
         ),
     }
     return health
