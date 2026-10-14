@@ -33,7 +33,7 @@ from shared.config.settings import InMemoryConfigStore
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import (
-    infer_adherence, infer_skipped_meal, is_meal_history_question,
+    infer_adherence, infer_skipped_meal, is_meal_history,
     is_meal_skip_report,
 )
 from shared.utils.clarify_followup import (
@@ -2110,15 +2110,15 @@ class KfPipeline:
                     logger.info("跳餐记饮食非方案依从 -> %s %s",
                                 external_userid[:8],
                                 skipped.item if skipped else "?")
-            # 饮食史是非问：不是方案打卡。模型若误标 adherence，清掉，
-            # 避免无方案时短路成 NO_PLAN（有方案也不记成打卡）。
+            # 饮食史（问吃过没有，或陈述吃过/没吃过某物）不是方案打卡。
+            # 模型若误标 adherence，清掉，避免无方案 NO_PLAN，有方案也不记打卡。
             if (result.output is not None
-                    and is_meal_history_question(user_text_only(texts) or text)
+                    and is_meal_history(user_text_only(texts) or text)
                     and result.output.extracted_data.adherence is not None):
                 result.output.extracted_data.adherence = None
-                logger.info("饮食史提问非方案依从 -> %s", external_userid[:8])
+                logger.info("饮食史非方案依从 -> %s", external_userid[:8])
             # 依从兜底：模型没抽到时，用规则从原文补 yes/no
-            # （跳餐/带餐次/饮食史提问在 infer_adherence 内已排除）
+            # （跳餐/带餐次/饮食史在 infer_adherence 内已排除）
             if (result.output is not None
                     and result.output.extracted_data.adherence is None):
                 guessed = infer_adherence(user_text_only(texts) or text)
@@ -2162,7 +2162,7 @@ class KfPipeline:
             _adh_src = user_text_only(texts) or text
             if (no_plan_adh_only and not redline_now
                     and not is_meal_skip_report(_adh_src)
-                    and not is_meal_history_question(_adh_src)):
+                    and not is_meal_history(_adh_src)):
                 reply = sm.NO_PLAN_GUIDE
                 msglog.log(open_kfid, external_userid, "out", reply,
                            gate_action="no_plan_adh")

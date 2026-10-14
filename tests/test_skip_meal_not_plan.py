@@ -15,8 +15,8 @@ from shared.schemas.understanding import (
     AdherenceStatus, ExtractedData, Intent, Meal, UnderstandingOutput,
 )
 from shared.utils.adherence import (
-    infer_adherence, infer_skipped_meal, is_meal_history_question,
-    is_meal_skip_report,
+    infer_adherence, infer_skipped_meal, is_meal_history,
+    is_meal_history_question, is_meal_skip_report,
 )
 
 KF = "kf_skip_meal"
@@ -243,18 +243,24 @@ def test_history_question_does_not_swallow_real_checkins():
     assert infer_adherence("吃了") == AdherenceStatus.YES
     assert infer_adherence("今天吃了") == AdherenceStatus.YES
     assert infer_adherence("忘记吃了") == AdherenceStatus.NO
-    # 陈述「没有吃」仍是未打卡；只有「有没有吃」被排除
+    # 没有宾语的「没有吃 / 还没吃 / 今天吃过」仍是短确认
     assert infer_adherence("我没有吃") == AdherenceStatus.NO
     assert infer_adherence("还没有吃") == AdherenceStatus.NO
     assert infer_adherence("还没吃") == AdherenceStatus.NO
+    assert infer_adherence("没吃过") == AdherenceStatus.NO
+    assert infer_adherence("没有吃过") == AdherenceStatus.NO
     assert infer_adherence("今天吃过") == AdherenceStatus.YES
+    assert infer_adherence("今天吃过了") == AdherenceStatus.YES
     assert infer_adherence("吃了吗") == AdherenceStatus.YES
     assert infer_adherence("今天吃了吗") == AdherenceStatus.YES
     assert infer_adherence("鱼油吃了吗") == AdherenceStatus.YES
     assert infer_adherence("方案吃了吗") == AdherenceStatus.YES
     assert infer_adherence("鱼油吃了") == AdherenceStatus.YES
-    assert infer_adherence("今天吃过了") == AdherenceStatus.YES
     assert infer_adherence("今天鱼油吃了吗？") == AdherenceStatus.YES
+    # 吃过后面是补剂，仍是方案打卡，不是饮食史
+    assert not is_meal_history("没吃过鱼油")
+    assert infer_adherence("没吃过鱼油") == AdherenceStatus.NO
+    assert infer_adherence("今天吃过鱼油") == AdherenceStatus.YES
     # 先问别的事，再报打卡：不是饮食史提问
     assert not is_meal_history_question("有没有事，鱼油吃了")
     assert infer_adherence("有没有事，鱼油吃了") == AdherenceStatus.YES
@@ -263,6 +269,83 @@ def test_history_question_does_not_swallow_real_checkins():
     assert not is_meal_skip_report("有没有吃过晚饭")
     assert infer_skipped_meal("有没有吃过晚饭") is None
     assert infer_adherence("有没有吃过晚饭") is None
+
+
+def test_meal_history_statement_not_adherence():
+    """「吃过 + 宾语」是饮食史陈述，不是方案未打卡。不依赖品牌词表。"""
+    for text in (
+        "没吃过肯德基",
+        "没有吃过肯德基",
+        "没吃过X",
+        "没有吃过X",
+        "这周没吃过麦当劳",
+        "我这周没有吃过麦当劳",
+        "这周没吃过炸鸡",
+        "没有吃过奶茶",
+        "从来没吃过汉堡",
+        "今天吃过肯德基",
+        "吃过麦当劳",
+        "这周吃过炸鸡",
+        "肯德基没吃过",
+        "麦当劳没吃过",
+        "这周肯德基没吃过",
+    ):
+        assert is_meal_history(text), text
+        assert infer_adherence(text) is None, text
+        assert not is_meal_skip_report(text), text
+        assert infer_skipped_meal(text) is None, text
+    assert is_meal_skip_report("我今天没吃晚饭")
+    assert infer_adherence("我今天没吃晚饭") is None
+    assert not is_meal_history("我今天没吃晚饭")
+    # 餐次在前仍是跳餐，不是「某物没吃过」
+    assert is_meal_skip_report("晚饭没吃过")
+    assert infer_adherence("晚饭没吃过") is None
+    assert infer_adherence("我今天没吃过") == AdherenceStatus.NO
+    assert infer_adherence("还没吃过") == AdherenceStatus.NO
+
+
+def test_meal_history_statement_does_not_emit_no_plan_guide(monkeypatch):
+    """陈述「没吃过某物」时，规则不得短路成 NO_PLAN。"""
+    draft = "这周的饮食记录里没有看到这一项。如果当时吃过但没记上，告诉我大概是哪一餐，我帮你补记。"
+    out = UnderstandingOutput(
+        intent=Intent.QA,
+        qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply=draft,
+    )
+    for text, msgid in (
+        ("没吃过肯德基", "stmt-kfc"),
+        ("没有吃过X", "stmt-x"),
+        ("这周没吃过麦当劳", "stmt-mcd"),
+        ("肯德基没吃过", "stmt-kfc-front"),
+    ):
+        pipe, stub = _pipe(monkeypatch, out)
+        reply = pipe._reply([text], KF, USER, msgid)
+        assert sm.NO_PLAN_GUIDE not in reply, text
+        assert "没有启用中的专属健康计划" not in reply, text
+        assert "暂不记方案打卡" not in reply, text
+        assert "没有看到这一项" in reply, text
+        assert stub.calls == 1, text
+        rows = _records()
+        assert all(r.adherence is None for r in rows), text
+        assert all(not (r.diet or []) for r in rows), text
+
+
+def test_meal_history_statement_model_adherence_still_not_no_plan(monkeypatch):
+    """模型把「没吃过某物」误标成 adherence=no 时，仍不回 NO_PLAN，也不落打卡。"""
+    draft = "这周的饮食记录里没有看到这一项。如果当时吃过但没记上，告诉我大概是哪一餐，我帮你补记。"
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(adherence=AdherenceStatus.NO),
+        draft_reply=draft,
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    reply = pipe._reply(["这周没吃过麦当劳"], KF, USER, "stmt-wrong-adh")
+    assert sm.NO_PLAN_GUIDE not in reply
+    assert "没有启用中的专属健康计划" not in reply
+    assert "暂不记方案打卡" not in reply
+    assert stub.calls == 1
+    assert all(r.adherence is None for r in _records())
 
 
 def test_kfc_history_question_does_not_emit_no_plan_guide(monkeypatch):

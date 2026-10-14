@@ -1,8 +1,9 @@
 """方案依从：从自然语言里兜底识别「吃了/没吃」（理解层优先，本模块作代码兜底）
 
-自由叙述的「今天没吃晚饭/早饭」是饮食/生活方式反馈，不是方案打卡。
-「有没有吃过肯德基」「这周吃过麦当劳吗」是在问饮食史，不是方案打卡。
-只有短确认（吃了/没吃）或明确补剂/方案语境，才推断 adherence。
+饮食史不是方案打卡。问「有没有吃过某物 / 吃过某物吗」，或陈述「吃过某物 / 某物没吃过」，
+都不推断依从。宾语看结构（吃过前后的实词），不靠品牌词表。
+自由叙述的「今天没吃晚饭/早饭」是饮食事实。只有短确认（吃了/没吃）
+或明确补剂/方案语境，才推断 adherence。
 """
 from __future__ import annotations
 
@@ -57,6 +58,19 @@ _CHECKIN_ATE_Q = re.compile(
     r"(?:方案|补剂|鱼油|营养素|胶囊|辅酶|蛋白粉|维生素?)?"
     r"吃了[吗么嘛呢？?][啊呀哦噢了啦！!。．?？~\s]*$"
 )
+# 「吃过 + 宾语」：没吃过某物 / 没有吃过某物 / 这周吃过某物。
+# 吃过收在语气词上（今天吃过、吃过了）仍是短确认，这里不匹配。
+_ATE_WITH_OBJECT = re.compile(
+    r"吃过(?!了?[啊呀哦噢啦吧呢吗么嘛！!。．?？~，,、\s]*$)"
+)
+# 宾语在前且「没吃过」收尾：「肯德基没吃过」。剥掉人称/时间后再看有没有实词。
+_NOT_EATEN_TAIL = re.compile(
+    r"没(?:有)?吃过[啊呀哦噢啦吧呢吗么嘛！!。．?？~，,、\s]*$"
+)
+_GRAMMAR_PREFIX = re.compile(
+    r"(?:我|咱们|我们|今天|今日|昨天|前天|这周|本周|上周|这个星期|这星期|"
+    r"最近|从来|一直|还|已经|按时|都)*"
+)
 
 _SUPPLEMENT_CTX = re.compile(r"(补|鱼油|维|胶囊|片剂|方案|营养素|辅酶|蛋白粉)")
 
@@ -68,26 +82,54 @@ _MEAL_MAP = (
 )
 
 
-def is_meal_history_question(text: str) -> bool:
-    """在问过去吃过没有（有没有吃过X / 吃过X吗），不是方案打卡。"""
+def _object_before_not_eaten(t: str) -> bool:
+    """「某物没吃过」：某物不是人称/时间，也不是餐次（餐次仍走跳餐）。"""
+    if _SUPPLEMENT_CTX.search(t) or not _NOT_EATEN_TAIL.search(t):
+        return False
+    head = _NOT_EATEN_TAIL.sub("", t).strip()
+    m = _GRAMMAR_PREFIX.match(head)
+    if m:
+        head = head[m.end():].strip(" ，,、的")
+    if not head:
+        return False
+    if re.fullmatch(_MEAL_NOUN, head):
+        return False
+    return True
+
+
+def is_meal_history(text: str) -> bool:
+    """饮食史：询问或陈述「吃过/没吃过某物」，不是方案打卡。
+
+    问句（有没有…吃、吃过…吗）和陈述（吃过后面还有实词，或某物在「没吃过」前）
+    同一条规则。宾语若是补剂/方案（没吃过鱼油），留给依从。
+    """
     if not text or not text.strip():
         return False
     t = text.strip()
     if _HAVE_OR_NOT_EAT.search(t) or _ATE_BEFORE_Q.search(t):
         return True
-    # 「吃了肯德基吗 / 麦当劳吃了吗」：有宾语或不是短方案问法
+    # 「吃了某物吗」：有宾语或不是短方案问法
     if re.search(r"吃了", t) and re.search(r"[吗么嘛呢？?]", t):
         if not _CHECKIN_ATE_Q.match(t):
             return True
+    if _ATE_WITH_OBJECT.search(t) and not _SUPPLEMENT_CTX.search(t):
+        return True
+    if _object_before_not_eaten(t):
+        return True
     return False
+
+
+def is_meal_history_question(text: str) -> bool:
+    """兼容旧名。饮食史包括问句，也包括「没吃过某物」这类陈述。"""
+    return is_meal_history(text)
 
 
 def is_meal_skip_report(text: str) -> bool:
     """自由叙述在说「某餐没吃」，应记饮食而非方案依从。"""
     if not text or not text.strip():
         return False
-    # 「有没有吃过晚饭」是在问，不是在报跳餐
-    if is_meal_history_question(text):
+    # 饮食史问句/「吃过某物」不是在报这一餐没吃
+    if is_meal_history(text):
         return False
     return bool(_SKIP_MEAL.search(text.strip()))
 
@@ -115,8 +157,8 @@ def infer_adherence(text: str) -> Optional[AdherenceStatus]:
     # 跳餐叙述 → 饮食路径，绝不推断方案依从
     if is_meal_skip_report(t):
         return None
-    # 饮食史是非问 → 不是「吃了/没吃」短确认（有没有吃 含 没有吃，不能当 NO）
-    if is_meal_history_question(t):
+    # 饮食史（问或陈述吃过某物）不是方案短确认
+    if is_meal_history(t):
         return None
     # 明显是日常饮食而非补剂时，不推断（留给 diet）；整句短确认除外
     if _MEAL_FOOD_CTX.search(t) and not _SUPPLEMENT_CTX.search(t):
