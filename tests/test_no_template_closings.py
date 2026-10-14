@@ -31,6 +31,64 @@ def test_prod_coq10_generic_closing_stripped():
     assert out.endswith("它不是药品，属于膳食补充成分范畴。")
 
 
+# 10-13 线上 USANA 品牌问答收尾（慢病在「暂无」前面）
+USANA_PROD = (
+    "USANA 是膳食补充剂品牌，常见产品是复合维生素和矿物质配方，具体以包装说明为准。\n\n"
+    "你今年45岁，目前档案中慢病、用药、健康目标均暂无记录。"
+    "如需长期服用，建议与医生确认是否适合你的具体情况。"
+)
+
+
+def test_prod_usana_empty_archive_closing_stripped():
+    out = strip(USANA_PROD, "USANA这个品牌怎么样")
+    assert "均暂无" not in out
+    assert "健康目标" not in out
+    assert "45岁" not in out
+    assert "长期服用" not in out
+    assert "复合维生素" in out
+
+
+def test_empty_archive_stripped_even_when_usage_recommended():
+    """给了剂量建议时仍要剥空项念读，但长期服用免责声明留着。"""
+    r = (
+        "辅酶Q10一般建议每天吃100mg，随餐服用。"
+        "你今年45岁，目前档案中慢病、用药、健康目标均暂无记录。"
+        "如需长期服用，请与您的医生确认。"
+    )
+    out = strip(r, "辅酶Q10怎么吃")
+    assert "暂无" not in out
+    assert "45岁" not in out
+    assert "100mg" in out
+    assert "请与您的医生确认" in out
+
+
+def test_empty_field_variants_slow_disease_before_zanwu():
+    for tail in (
+        "你今年45岁，目前档案中暂无慢病和用药记录。",
+        "你今年45岁，目前档案中慢病、用药、健康目标均暂无记录。",
+        "档案里健康目标均暂无。",
+        "目前档案中均暂无记录。",
+    ):
+        out = strip_generic_closings("绿茶含茶多酚。" + tail)
+        assert out == "绿茶含茶多酚。", tail
+
+
+def test_grounded_fact_with_empty_phrase_kept():
+    r = "鱼油主要含Omega-3。你在吃阿托伐他汀，档案里暂无其他慢病记录，复诊时可以问问医生。"
+    assert strip_generic_closings(r) == r
+
+
+def test_gate_strips_empty_archive_even_with_usage_advice():
+    draft = (
+        "辅酶Q10一般建议每天吃100mg，随餐服用。"
+        "你今年45岁，目前档案中慢病、用药、健康目标均暂无记录。"
+    )
+    r = _gate().run("辅酶Q10怎么吃", _out(draft), THIN)
+    assert "暂无" not in r.reply
+    assert "45岁" not in r.reply
+    assert "100mg" in r.reply
+
+
 def test_real_usage_advice_keeps_disclaimer():
     r = "辅酶Q10一般建议每天吃100mg，随餐服用。如需长期服用，请与您的医生确认。"
     assert strip(r, "辅酶Q10怎么吃") == r

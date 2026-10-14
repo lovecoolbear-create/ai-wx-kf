@@ -298,7 +298,8 @@ class SafetyGate:
             # 10-13：只在回答确实依赖个人档案时才走补档门；通识科普照常放行，不拼固定引导
             and needs_personal_context(raw_text)
         ):
-            generic = output.draft_reply or "一般建议遵循低 GI 饮食原则，粗细搭配、定时定量。"
+            generic = redlines.strip_empty_archive_closings(
+                output.draft_reply or "一般建议遵循低 GI 饮食原则，粗细搭配、定时定量。")
             wrapped = templates.profile_incomplete_reply(generic)
             # 降级后的正文再跑一遍输出红线
             again = self._check_output_redlines(wrapped)
@@ -341,6 +342,7 @@ class SafetyGate:
                     if redlines.SUPPLEMENT_DISCLAIMER not in reply:
                         reply = (reply.rstrip("。~!！") + "。"
                                  + redlines.SUPPLEMENT_DISCLAIMER)
+                    reply = redlines.strip_empty_archive_closings(reply)
                 else:
                     reply = redlines.strip_unwarranted_supplement_disclaimer(
                         reply, raw_text)
@@ -371,6 +373,7 @@ class SafetyGate:
                 output.draft_reply, raw_text):
             if redlines.SUPPLEMENT_DISCLAIMER not in reply:
                 reply = reply.rstrip("。~!！") + "。" + redlines.SUPPLEMENT_DISCLAIMER
+            reply = redlines.strip_empty_archive_closings(reply)
         else:
             reply = redlines.strip_unwarranted_supplement_disclaimer(
                 reply, raw_text)

@@ -141,6 +141,28 @@ def description_looks_like_meal(desc: str) -> bool:
     return bool(_MEAL_DESC.search(d))
 
 
+# 别人的餐：可以点评，不能写进当前客户的健康本。
+# 长称呼放前面，避免「爸」先吃掉「爸爸」。
+_THIRD_PARTY_RELATION = (
+    "朋友|同事|家人|同学|室友|客户|客人|"
+    "妈妈|爸爸|母亲|父亲|外婆|外公|婆婆|公公|爷爷|奶奶|岳父|岳母|"
+    "老公|老婆|儿子|女儿|孩子|先生|太太|对象|爱人|"
+    "妈|爸|爹|娘"
+)
+_THIRD_PARTY_MEAL = re.compile(
+    rf"(?:我|我的)?(?:{_THIRD_PARTY_RELATION})(?:的|吃的)"
+    rf"|(?:别人|他人|人家)的"
+    rf"|(?:他|她)的(?:这)?(?:餐|饭|早饭|午饭|晚饭|早餐|午餐|晚餐|宵夜|夜宵|吃的|菜)"
+    # 「帮我看下这是同事的」；「这是我的/我今天的」仍是本人
+    rf"|帮我看(?:看|下|一下).{{0,8}}这是(?!我的)(?!我今天).{{0,8}}的"
+)
+
+
+def is_third_party_meal(text: str) -> bool:
+    """朋友/同事/家人/他她的餐。命中则只点评，不记进当前档案。"""
+    return bool(_THIRD_PARTY_MEAL.search(text or ""))
+
+
 def user_text_only(texts: list[str]) -> str:
     """去掉 VL 图片描述行，只留客户原文。"""
     return "\n".join(
