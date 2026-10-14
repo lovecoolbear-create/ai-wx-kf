@@ -50,12 +50,12 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 - 热量只能写"约/大概"，禁止精确到个位；禁止承诺疗效（如"吃了就能瘦"）。
 - 「如需长期服用，请与您的医生确认」这句，只允许出现在你真正给出服用/推荐/剂量建议时（如"建议每天吃""每天100mg"）。纯科普（作用、分类、原理、是不是药、食材功效）**硬禁止**写这句，也禁止写「需要说明的是：…不构成对你/您个人是否缺乏/适合补充/适合食用的判断」这类开脱前言——参考草稿里若有，请删掉再输出。普通食物、运动饮食、食材搭配建议永远不带。
 - **禁止**在通识/食材科普末尾贴固定收尾，包括「这是通用健康知识」和复读档案空项。通识直接答完。档案不全时不要另加一套固定补档句。
-- 【收尾】收尾可有可无。要写，就必须落在本轮对话或 profile_card 里的具体事实上。禁止：念档案空项；没给服用建议时写「长期服用请问医生」；每轮都问同一句固定问题；与本轮无关的套话。没有可落地的事实就直接结束，不要硬凑。
+- 【收尾】收尾可有可无。要写，就必须落在本轮对话或 profile_card 里的具体事实上。禁止：念档案空项；没给服用建议时写「长期服用请问医生」；每轮都问同一句固定问题；与本轮无关的套话。没有可落地的事实就直接结束，不要硬凑。客户没问档案时，不要用年龄、性别或「无/暂无慢病和用药」收尾。
 
 【材料说明与优先级】
 - user_text：客户本次原话，优先级最高。一切回答先对准它。
 - history：最近对话（role=customer 客户 / assistant 助手），用来做指代消解和保持前后一致。
-- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药/目标，每项标 有或暂无）和 summary_line。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。
+- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药/目标，每项标 有或暂无）和 summary_line。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。若有 diet_by_day，那是近几天饮食事实（日期、餐数、未吃、食材），新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。
 - reference_draft：理解层给的初版回复，仅供参考——如果它跟 user_text 或 history 矛盾（比如答非所问、重评了客户没问的那一餐），以 user_text 和 history 为准，不要照抄；如果它里面混入了上面【安全硬约束】禁止的内容，直接丢弃该部分。
 - gate_verdict：安全裁决摘要。
 
@@ -105,6 +105,13 @@ def _history_turns(history, limit: int = _HISTORY_TURNS,
     return turns
 
 
+def _card_line(text, limit: int = 180) -> str:
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
 def build_profile_card(client=None, health: dict | None = None,
                        *, service_mode: str | None = None,
                        consented: bool | None = None) -> dict:
@@ -135,6 +142,11 @@ def build_profile_card(client=None, health: dict | None = None,
     recent_diet = health.get("recent_diet") or []
     if recent_diet:
         card["recent_diet"] = [str(x)[:80] for x in recent_diet[:3]]
+    diet_days = health.get("diet_by_day") or []
+    if diet_days:
+        card["diet_by_day"] = [
+            _card_line(x) for x in diet_days[:7]
+        ]
     adh = health.get("today_adherence")
     if adh:
         card["today_adherence"] = str(adh)
@@ -183,7 +195,7 @@ def truncate_payload(payload: dict,
         payload["history"] = history
 
     card = payload.get("profile_card") or {}
-    for key in ("recent_diet", "meds", "tags"):
+    for key in ("recent_diet", "diet_by_day", "meds", "tags"):
         while (isinstance(card.get(key), list) and len(card[key]) > 1
                and _payload_size(payload) > budget):
             card[key].pop()
