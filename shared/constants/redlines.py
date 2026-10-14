@@ -357,9 +357,12 @@ _EMPTY_FIELD_SENT_RE = re.compile(
     r"[^。！!？?\n]*[。！!.]?"
 )
 
-# 句里已经引用了真实在吃/确诊，整句保留（空项念读不能把事实一起删掉）
+# 句里已经写了真实病情或在吃/确诊，整句保留。
+# 「有」必须挨着病名，且前面不能是「没」，避免「没有慢病」被当成事实。
 _REAL_ARCHIVE_FACT_RE = re.compile(
-    r"在吃|正在吃|在服用|正在服用|确诊|诊断为"
+    r"在吃|正在吃|在服用|正在服用|确诊|诊断为|患有"
+    rf"|(?<!没)有{_DISEASE}"
+    r"|档案(?:里|中|上)?显示(?:你|您)?有"
 )
 
 
@@ -380,7 +383,10 @@ def _keep_longterm_doctor_sent(sent: str) -> bool:
 
 
 def _keep_empty_field_sent(sent: str) -> bool:
-    """句里已经写了在吃/确诊等真实档案事实时，不把整句当空项念读删掉。"""
+    """整句在说真实病情（有病名 / 患有 / 档案显示有）或在吃/确诊时，不删。
+
+    只有整句都是空档案收尾（暂无慢病、均暂无记录）才剥掉。
+    """
     return bool(_REAL_ARCHIVE_FACT_RE.search(sent or ""))
 
 
@@ -393,8 +399,9 @@ def _tidy_closing(text: str) -> str:
 def strip_empty_archive_closings(reply: str) -> str:
     """剥「档案里暂无慢病/用药/健康目标」这类空项念读。
 
-    与有没有给出服用建议无关：空档案收尾始终去掉。
-    句中引用了真实在吃/确诊的，整句保留。删空则保留原文。
+    与有没有给出服用建议无关：整句都是空档案收尾时去掉。
+    句中写了真实病情（有病名 / 患有 / 档案显示有）或在吃/确诊的，整句保留。
+    删空则保留原文。
     """
     text = reply or ""
     out = _EMPTY_FIELD_SENT_RE.sub(

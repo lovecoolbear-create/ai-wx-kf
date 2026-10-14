@@ -73,7 +73,8 @@ REGISTRY: tuple[PostProcessor, ...] = (
         stage="generator / composer / gate（出站模型文本）",
         purpose="剥念档案空项：「档案中暂无慢病和用药」「慢病、用药、健康目标均暂无记录」"
                 "以及「健康目标均暂无」。与有没有给服用建议无关。",
-        trigger="出站模型/终审文本始终调用。句中已有在吃/确诊等真实档案事实则整句保留；删空保留原文。",
+        trigger="出站模型/终审文本始终调用。整句写了真实病情（有病名/患有/档案显示有）"
+                "或在吃/确诊则保留；只有整句都是空档案收尾才剥。删空保留原文。",
         call_sites=(
             "shared/constants/redlines.py:return strip_empty_archive_closings(reply)",
             "ai_platform/safety_gate/gate.py:reply = redlines.strip_empty_archive_closings(reply)",

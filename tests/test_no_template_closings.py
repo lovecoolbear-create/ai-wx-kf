@@ -68,6 +68,7 @@ def test_empty_field_variants_slow_disease_before_zanwu():
         "你今年45岁，目前档案中慢病、用药、健康目标均暂无记录。",
         "档案里健康目标均暂无。",
         "目前档案中均暂无记录。",
+        "档案中没有糖尿病，用药暂无记录。",
     ):
         out = strip_generic_closings("绿茶含茶多酚。" + tail)
         assert out == "绿茶含茶多酚。", tail
@@ -76,6 +77,31 @@ def test_empty_field_variants_slow_disease_before_zanwu():
 def test_grounded_fact_with_empty_phrase_kept():
     r = "鱼油主要含Omega-3。你在吃阿托伐他汀，档案里暂无其他慢病记录，复诊时可以问问医生。"
     assert strip_generic_closings(r) == r
+
+
+def test_real_condition_kept_when_meds_empty():
+    """病情是事实：有病名 / 患有 / 档案显示有 的整句留下，不能连病一起删。"""
+    body = "辅酶Q10参与细胞能量产生。"
+    for fact in (
+        "档案中慢病有糖尿病，用药暂无记录。",
+        "档案显示你有高血压，暂无用药记录。",
+        "你患有痛风，档案里用药暂无记录。",
+    ):
+        out = strip_generic_closings(body + fact)
+        assert out == body + fact, fact
+        assert strip(body + fact, "辅酶Q10有什么作用") == body + fact
+
+
+def test_pure_empty_closing_still_stripped_beside_real_condition():
+    body = "辅酶Q10参与细胞能量产生。"
+    fact = "档案显示你有高血压，暂无用药记录。"
+    empty = "你今年45岁，目前档案中暂无慢病和用药记录。"
+    out = strip_generic_closings(body + fact + empty)
+    assert fact in out
+    assert "45岁" not in out
+    assert "暂无慢病和用药" not in out
+    assert strip(COQ10_PROD, "辅酶Q10有什么作用").endswith("它不是药品，属于膳食补充成分范畴。")
+    assert "均暂无" not in strip(USANA_PROD, "USANA这个品牌怎么样")
 
 
 def test_gate_strips_empty_archive_even_with_usage_advice():
