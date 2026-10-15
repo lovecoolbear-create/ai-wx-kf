@@ -146,17 +146,15 @@ class Understander:
         "体检写能看清的指标和数值。运动写场景和动作，不要猜时长、组数或重量。"
         "看不清就写看不清。只输出描述文本。"
     )
-    # 餐食图：宁可写外观，也不要为了凑菜名去套常见馆子。篇幅给点评留细节。
+    # 餐食图：只要日常叫法。叫不准就保留「像」，不要改成确定的菜名。
     MEAL_VL_PROMPT = (
         "如果画面其实不是饭菜，只输出「不是饭菜：」再加一句看得见的内容，不要编菜。"
-        "如果是饭菜，请按看得见的样子逐盘、逐碗描述，供营养点评认菜。"
-        "篇幅大约 150～250 个汉字；菜很多时可以写到约 400 字，不要为了短而漏掉某一盘。"
-        "每道写外观：汤汁或酱的颜色、是否整条鱼、五花肉的肥瘦层次、有没有叶子垫底、"
-        "菌菇、辣椒、蛋羹表面、面条、豆皮、主食的颜色和形状。"
-        "能确定的日常叫法可以写；不确定就写「像…」，并带上你依据的外观，不要改口成另一种菜。"
-        "禁止为了把清单填满而套用常见馆子的默认菜名。照片里没有的配菜、调料、重量不要编。"
-        "不要按固定菜系或「荤素主食汤」清单来填空，不要给建议，不要评价健不健康。"
-        "只输出描述文本。"
+        "如果是饭菜，只写认得出的菜名或食物名，每行一道，用日常会说的叫法。"
+        "能确定才写确定的叫法；叫不准就在这一行用「像」接最接近的叫法，"
+        "不要写成外观长句，也不要改口成另一种菜。"
+        "不要为了把清单填满而套用常见馆子的默认菜名。照片里没有的不要写。"
+        "不要按固定菜系或荤素主食汤的清单来填空，不要给建议，不要评价健不健康。"
+        "只输出菜名。"
     )
 
     def describe_image(self, image_bytes: bytes,
@@ -248,7 +246,9 @@ class Understander:
                 continue
             from shared.utils.meal_critique import critique_text_from_model
             text = critique_text_from_model(
-                raw, logged=logged, followup=followup, scene=scene)
+                raw, logged=logged, followup=followup, scene=scene,
+                meal_desc=image_desc,
+            )
             if text:
                 return text
         logger.warning("图片点评全部失败 scene=%s: %s", scene, last_err)

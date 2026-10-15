@@ -382,25 +382,84 @@ def _parse_critique_json(raw: str) -> dict | None:
     return data
 
 
+def vl_food_lines(text: str) -> list[str]:
+    """餐食细描述里的菜名，按原文保留。
+
+    「像红烧肉」整段留下，不删掉「像」，也不改成确定的菜名。
+    没有餐食细描述标记的短分诊（饭菜：大约两盘）不是菜名清单。
+    """
+    from shared.utils.photo_intent import MEAL_VL_MARK, strip_meal_vl_mark
+
+    raw = text or ""
+    named = re.search(r"客户更正后的这餐[:：]\s*([^。\n]+)", raw)
+    if named:
+        source = named.group(1)
+    elif MEAL_VL_MARK not in raw:
+        return []
+    else:
+        source = strip_meal_vl_mark(raw).replace("[图片]", " ")
+    source = (source or "").strip()
+    if not source or source.startswith("不是饭菜"):
+        return []
+    out: list[str] = []
+    for part in re.split(r"[\n、，,；;]+", source):
+        piece = part.strip().strip("。")
+        if not piece or piece in out:
+            continue
+        out.append(piece)
+    return out
+
+
+def meal_record_from_texts(texts: list[str]) -> tuple[str | None, list[str] | None]:
+    """走过餐食细描述时，健康本用 VL 原文做菜名。没走过则交给原来的短标签。"""
+    from shared.utils.photo_intent import MEAL_VL_MARK, image_lines
+
+    marked = [line for line in image_lines(texts) if MEAL_VL_MARK in (line or "")]
+    if not marked:
+        return None, None
+    names = vl_food_lines("\n".join(marked))
+    if not names:
+        return None, None
+    return "、".join(names), names
+
+
+def diet_item_for_record(texts: list[str], hint: str) -> tuple[str, list[str] | None]:
+    label, names = meal_record_from_texts(texts)
+    if names:
+        return label, names
+    return hint, None
+
+
 def critique_text_from_model(
     raw: str,
     *,
     logged: bool = True,
     followup: bool = False,
     scene: Scene = "meal",
+    meal_desc: str = "",
 ) -> str:
-    """模型 JSON → 客户正文。不是 JSON 就返回空，调用方走薄兜底，不把旧分段原文发出去。"""
+    """模型 JSON → 客户正文。不是 JSON 就返回空，调用方走薄兜底，不把旧分段原文发出去。
+
+    餐食细描述已经写出的菜名原样进回执，模型 items 不能把它改成确定的叫法。
+    overall 和 tip 照模型所写拼上；有没有依据只由提示词约束，这里不删句子。
+    """
     data = _parse_critique_json(raw)
     if not data:
         return ""
+    scene_name = scene if scene in ("meal", "exercise", "other") else "meal"
+    items = list(data.get("items") or [])
+    if scene_name == "meal":
+        named = vl_food_lines(meal_desc)
+        if named:
+            items = named
     text = render_critique_text(
-        items=data.get("items") or [],
+        items=items,
         overall=_scalar_item(data.get("overall")),
         kcal=_kcal_field(data.get("kcal")),
         tip=_scalar_item(data.get("tip")),
         logged=logged,
         followup=followup,
-        scene=scene if scene in ("meal", "exercise", "other") else "meal",
+        scene=scene_name,
     )
     if len(text) > 640:
         text = text[:637] + "…"
@@ -448,7 +507,8 @@ def rule_fallback_critique(
     if scene == "other":
         return render_critique_text(logged=logged, scene="other")
     desc = (meal_desc or "").strip()
-    items = _recognized_dishes(desc)
+    # 细描述已经给出的叫法优先，避免「像红烧肉」被收成字表里的「肉」。
+    items = vl_food_lines(desc) or _recognized_dishes(desc)
     # 认得出菜才给一个量级；没有菜名就不编一个总热量。
     kcal = "大约 500–800 大卡，按一个人吃来估，不是称过" if items else ""
     return render_critique_text(
@@ -513,12 +573,18 @@ def build_critique_user_payload(
     else:
         focus = profile_focus_lines(tags=tags, meds=meds, health=health)
     frameworks = {
-        "meal": "只填 JSON 的 items、overall、kcal、tip。kcal 用约或区间。",
+        "meal": (
+            "只填 JSON 的 items、overall、kcal、tip。kcal 用约或区间。"
+            "overall 和 tip 没有依据就留空，默认空字符串。"
+            "只有离开这餐认出来的食物或 profile_focus 里的事实这句话就站不住，才各写一句。"
+        ),
         "exercise": "items 写看得见的活动。不要编组数或重量。",
         "other": "overall 一句。items 与 kcal 可空。",
     }
-    # 餐图细描述大约 150～400 字；多图拼在一起后仍要留给点评，不能卡在 400
-    desc = (meal_desc or "").strip()[:1200]
+    # 餐图细描述大约 150～400 字；多图拼在一起后仍要留给点评，不能卡在 400。
+    # 内部标记不进模型，避免它把标记抄进菜名。
+    from shared.utils.photo_intent import strip_meal_vl_mark
+    desc = strip_meal_vl_mark((meal_desc or "").strip())[:1200]
     return {
         "scene": scene,
         "image_description": desc,
@@ -554,10 +620,10 @@ PHOTO_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的图片点�
 只输出一个 JSON 对象，不要 markdown，不要其它文字：
 {"items":[],"overall":"","kcal":"","tip":""}
 
-- items：这张图里认得出的食物，或看得见的活动。没有就 []。不要编没看到的菜、重量、组数或时长。
-- overall：可空。有内容也只是一句，不要加小标题。
+- items：这张图里认得出的食物，或看得见的活动。没有就 []。不要编没看到的菜、重量、组数或时长。描述里的叫法原样写，叫不准时保留「像」，不要改成确定的菜名。
+- overall：默认空字符串。没有依据就留空。只有离开这餐认出来的食物或 profile_focus 里的事实这句话就站不住，才写一句，不要加小标题。
 - kcal：meal 时写这一餐的大约总区间，必须含「约」或数字区间，并写明按一个人吃、不是称过。看不清或不是餐就 ""。
-- tip：可空。有就一句，只针对这一餐或这一次。不要列清单。
+- tip：默认空字符串。没有依据就留空。有依据才写一句，只针对这一餐或这一次。不要列清单。
 
 禁止诊断、改药、承诺疗效，禁止把指标说成正常、危险或达标。
 profile_focus、recent_metrics_hint 里的日期是记录日，对照 as_of 判断新旧；不要把较早的读数说成近期。

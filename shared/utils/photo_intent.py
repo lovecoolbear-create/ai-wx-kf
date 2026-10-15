@@ -36,6 +36,9 @@ _DIET_IN_DESC = re.compile(
     r"(吃|餐|饭|面|菜|肉|水果|沙拉|牛奶|面包|食物|食品)"
 )
 
+# 餐食细描述的结果。短描述分诊仍靠上面的字；走过餐食 VL 的图不再靠这些字认食物。
+MEAL_VL_MARK = "[餐食图]"
+
 _ACTIVITY_FROM_DESC: list[tuple[str, str]] = [
     (r"骑车|骑行|自行车|公路车", "骑车"),
     (r"跑步|慢跑|夜跑", "跑步"),
@@ -58,16 +61,34 @@ def guess_activity_from_texts(texts: list[str]) -> str:
     return "运动"
 
 
+def mark_meal_vl(desc: str | None) -> str | None:
+    """餐食细描述打上标记。不是饭菜的否认句不标，后面不当饮食。"""
+    if desc is None:
+        return None
+    text = desc.strip()
+    if not text or text.startswith("不是饭菜") or text.startswith(MEAL_VL_MARK):
+        return text or desc
+    return MEAL_VL_MARK + text
+
+
+def strip_meal_vl_mark(text: str) -> str:
+    return (text or "").replace(MEAL_VL_MARK, "").strip()
+
+
 def diet_hint_from_texts(texts: list[str]) -> str:
     for line in image_lines(texts):
-        desc = line.replace("[图片]", "").strip()
+        desc = strip_meal_vl_mark(line.replace("[图片]", ""))
         if desc:
             return desc[:40] + ("…" if len(desc) > 40 else "")
     return "饮食"
 
 
 def image_descriptions(texts: list[str]) -> str:
-    """完整识图文本（不截成记账短标签），供餐图/运动图点评。"""
+    """完整识图文本（不截成记账短标签），供餐图/运动图点评。
+
+    餐食细描述上的标记留在这里。点评才能把这串字当成菜名原样使用，
+    而不是再靠饭/面/菜/肉认一次。给模型的载荷里再去掉标记。
+    """
     parts: list[str] = []
     for line in image_lines(texts):
         desc = line.replace("[图片]", "", 1).strip()
@@ -231,9 +252,39 @@ def desc_suggests_exercise(texts: list[str]) -> bool:
     return bool(_EXERCISE_IN_DESC.search(blob))
 
 
+def image_went_through_meal_vl(texts: list[str]) -> bool:
+    """这张图跑过餐食细描述，而且没有被说成不是饭菜。"""
+    for line in image_lines(texts):
+        if MEAL_VL_MARK not in line:
+            continue
+        body = line.split(MEAL_VL_MARK, 1)[-1].lstrip()
+        if body.startswith("不是饭菜"):
+            continue
+        return True
+    return False
+
+
+def _meal_vl_denies_food(texts: list[str]) -> bool:
+    """标了餐食细描述，但正文是「不是饭菜」。否认句里的饭/菜不当成饮食。"""
+    saw = False
+    for line in image_lines(texts):
+        if MEAL_VL_MARK not in line:
+            continue
+        body = line.split(MEAL_VL_MARK, 1)[-1].lstrip()
+        if not body.startswith("不是饭菜"):
+            return False
+        saw = True
+    return saw
+
+
 def desc_suggests_diet(texts: list[str]) -> bool:
     from shared.utils.report_text import looks_like_health_report
     blob = "\n".join(image_lines(texts))
     if looks_like_health_report(blob):
+        return False
+    # 餐食 VL 已经认过这张图。菜名里没有饭/面/菜/肉也仍然是饮食。
+    if image_went_through_meal_vl(texts):
+        return True
+    if _meal_vl_denies_food(texts):
         return False
     return bool(_DIET_IN_DESC.search(blob))

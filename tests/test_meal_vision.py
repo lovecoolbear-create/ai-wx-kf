@@ -27,20 +27,24 @@ USER = "u_meal_vision"
 KF = "kf_meal"
 
 
-def test_meal_vl_prompt_prefers_appearance_over_stock_names():
+def test_meal_vl_prompt_asks_for_everyday_names():
     meal = Understander.MEAL_VL_PROMPT
     short = Understander.VL_PROMPT
     assert meal != short
-    assert "150" in meal and "250" in meal
-    assert "像…" in meal
-    assert "外观" in meal
-    assert "常见" in meal
+    assert "叫法" in meal
+    assert "不是饭菜" in meal
+    assert "像" in meal
+    assert "不要写成外观长句" in meal
     assert "不要按固定" in meal or "不要按固定菜系" in meal
+    for banned in ("150", "250", "红烧肉", "膳食纤维", "均衡餐食"):
+        assert banned not in meal
     assert "60" in short
     assert "饭菜：" in short
     assert "有没有汤或主食" not in short
-    for field in ("items", "kcal", "tip"):
+    for field in ("items", "overall", "kcal", "tip"):
         assert field in PHOTO_CRITIQUE_SYSTEM
+    assert "留空" in PHOTO_CRITIQUE_SYSTEM
+    assert "默认空" in PHOTO_CRITIQUE_SYSTEM
     for heading in ("这顿我看清楚了", "整体评价", "热量估算"):
         assert heading not in PHOTO_CRITIQUE_SYSTEM
 
