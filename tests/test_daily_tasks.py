@@ -11,10 +11,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from ai_platform.shadow.daily_tasks import (
-    beijing_today, run_daily_advisor_tasks, _flag_title, _human_detail,
+    beijing_today, draft_summary_text, run_daily_advisor_tasks,
+    _flag_title, _human_detail,
 )
 from persistence import db, models
-from persistence.models import AlertLog, MessageLog, ProfilePending
+from persistence.models import (
+    AlertLog, MessageLog, MonthlyReportDraft, ProfilePending,
+)
 from persistence.repositories import (
     AdvisorTaskRepository, ClientRepository,
 )
@@ -99,6 +102,80 @@ def test_resolved_task_not_recreated():
     open2 = AdvisorTaskRepository(s).list_open(day)
     assert not any(t.kind == "safety_pending" for t in open2)
     s.close()
+
+
+def test_draft_summary_missing_is_empty():
+    class _NoSummary:
+        content = None
+
+    class _Boom:
+        @property
+        def summary(self):
+            raise RuntimeError("summary column missing")
+
+        @property
+        def content(self):
+            raise RuntimeError("content missing")
+
+    assert draft_summary_text(_NoSummary()) == ""
+    assert draft_summary_text(_Boom()) == ""
+    assert draft_summary_text(type("M", (), {
+        "content": {"summary_text": "九月打卡 10 天。"},
+    })()) == "九月打卡 10 天。"
+    assert draft_summary_text(type("W", (), {"summary": "本周 3 次"})()) == "本周 3 次"
+
+
+def test_monthly_draft_without_summary_still_creates_plan_tasks():
+    """月报没有 summary 列。刷新不能 500，后面的客户仍要生成方案打卡任务。"""
+    engine = create_engine("sqlite:///:memory:")
+    models.Base.metadata.create_all(engine)
+    s = sessionmaker(bind=engine)()
+    a = ClientRepository(s).get_or_create("u_month", "kf")
+    b = ClientRepository(s).get_or_create("u_later", "kf")
+    s.add(AlertLog(
+        open_kfid="kf", external_userid="u_month",
+        flag="PLAN_MISS", detail="未吃", status="open"))
+    s.add(AlertLog(
+        open_kfid="kf", external_userid="u_later",
+        flag="PLAN_MISS", detail="未吃", status="open"))
+    s.add(MonthlyReportDraft(
+        client_id=a.id, period="2026-09", status="draft",
+        content={"summary_text": "九月打卡 10 天。"}))
+    s.commit()
+    rep = run_daily_advisor_tasks(s)
+    tasks = AdvisorTaskRepository(s).list_open(rep["task_date"])
+    by = {(t.client_id, t.kind): t for t in tasks}
+    assert (a.id, "plan_adherence") in by
+    assert (b.id, "plan_adherence") in by
+    review = by[(a.id, "draft_review")]
+    assert "九月打卡" in (review.draft_text or "")
+    assert "月报 2026-09" in review.title
+    s.close()
+
+
+def test_dashboard_refresh_survives_monthly_draft(env):
+    client, cid = env
+    s = db.get_session()
+    try:
+        s.add(AlertLog(
+            open_kfid="kf1", external_userid=UID,
+            flag="PLAN_MISS", detail="未吃", status="open"))
+        s.add(MonthlyReportDraft(
+            client_id=cid, period="2026-09", status="draft", content={}))
+        s.commit()
+    finally:
+        s.close()
+    r = client.post(
+        f"/workbench/dashboard/refresh?t={TOKEN}",
+        follow_redirects=False)
+    assert r.status_code == 303
+    s = db.get_session()
+    try:
+        tasks = AdvisorTaskRepository(s).list_open(beijing_today())
+        assert any(t.kind == "plan_adherence" for t in tasks)
+        assert any(t.kind == "draft_review" for t in tasks)
+    finally:
+        s.close()
 
 
 def test_dashboard_shows_today_tasks(env):

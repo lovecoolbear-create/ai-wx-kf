@@ -198,9 +198,10 @@ ADH_MENU_NO = "adh_no"
 ADH_BTN_YES = "已吃"
 ADH_BTN_NO = "未吃"
 
-ADH_RECEIPT_YES = "好的，已记下今天按时吃了～"
-ADH_RECEIPT_NO = "已记下今天还没吃。"
+# 当日已经记过：不是新的成功回执，不带品名。
 ADH_RECEIPT_ALREADY = "今天已记下。"
+# 条目和方案名都拿不到时的回执主语。菜单空话术也用这个，避免客户不知道在打哪张卡。
+_RECEIPT_NAME_FALLBACK = "当前方案"
 
 # 客户能看见窗口开着：菜单尾注，不靠模型发挥
 WINDOW_CUE = "现在回「吃了」或「没吃」才算打卡。"
@@ -250,6 +251,78 @@ def adherence_menu_tail() -> str:
 def adherence_menu_clicks() -> list[tuple[str, str]]:
     """只有已吃 / 未吃。不放「完成」「稍后再说」。"""
     return [(ADH_MENU_YES, ADH_BTN_YES), (ADH_MENU_NO, ADH_BTN_NO)]
+
+
+def _source_title(source) -> str:
+    if source is None:
+        return ""
+    if isinstance(source, dict):
+        return str(source.get("plan_title") or source.get("title") or "").strip()
+    return str(getattr(source, "title", "") or "").strip()
+
+
+def _names_from_items(raw) -> list[str]:
+    names: list[str] = []
+    for it in raw or []:
+        if isinstance(it, str):
+            name = it.strip()
+        elif isinstance(it, dict):
+            name = str(it.get("name") or it.get("product_name") or "").strip()
+        else:
+            name = str(getattr(it, "name", "") or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _source_names(source) -> list[str]:
+    """挂起载荷或方案上的产品/条目名。显式单名优先于列表。"""
+    if source is None:
+        return []
+    if isinstance(source, dict):
+        for key in ("item_name", "product_name"):
+            one = str(source.get(key) or "").strip()
+            if one:
+                return [one]
+        raw = source.get("item_names")
+        if raw is None:
+            raw = source.get("items")
+        return _names_from_items(raw)
+    return _names_from_items(getattr(source, "items", None))
+
+
+def adherence_subject_name(pending=None, plan=None) -> str:
+    """回执主语：恰好一个产品/条目名优先，否则方案标题。
+
+    先看打卡窗载荷（菜单问的就是这份），没有条目名再看当前方案。
+    多个条目不挑其中一个，用方案标题。
+    """
+    for source in (pending, plan):
+        names = _source_names(source)
+        if len(names) == 1:
+            return names[0]
+        if len(names) > 1:
+            return _source_title(pending) or _source_title(plan)
+    return _source_title(pending) or _source_title(plan)
+
+
+def adherence_receipt(taken: bool, name: str = "") -> str:
+    """写入成功之后才发的短回执。只报记下了哪一项，不夸奖，不追问。"""
+    label = (name or "").strip() or _RECEIPT_NAME_FALLBACK
+    state = "已吃" if taken else "未吃"
+    return f"已记下：今天{label}{state}"
+
+
+def adherence_window_payload(plan, *, client_id: int | None = None) -> dict:
+    """打开打卡窗时记下问的是哪一项，回执不依赖之后方案是否被改过。"""
+    payload = {
+        "kind": PENDING_NAMESPACE,
+        "plan_title": _source_title(plan),
+        "item_names": _source_names(plan),
+    }
+    if client_id is not None:
+        payload["client_id"] = client_id
+    return payload
 
 
 def _context_names(plan_names=(), plan_title: str = "") -> list[str]:

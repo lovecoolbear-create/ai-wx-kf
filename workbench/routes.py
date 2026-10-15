@@ -1907,7 +1907,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                     from shared.utils.adherence import (
                         PENDING_NAMESPACE, PENDING_TTL_SECONDS,
                         adherence_menu_clicks, adherence_menu_head,
-                        adherence_menu_tail,
+                        adherence_menu_tail, adherence_window_payload,
                     )
                     plan = PlanRepository(session).get_active(task.client_id)
                     title = (plan.title if plan else "") or ""
@@ -1933,11 +1933,9 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                     if sent_ok and kf is not None:
                         PendingStore(
                             PENDING_NAMESPACE, ttl_seconds=PENDING_TTL_SECONDS,
-                        )[(okfid, task.external_userid)] = {
-                            "kind": "plan_adherence",
-                            "plan_title": title,
-                            "client_id": task.client_id,
-                        }
+                        )[(okfid, task.external_userid)] = (
+                            adherence_window_payload(
+                                plan, client_id=task.client_id))
                 else:
                     MessageLogRepository(session).log(
                         okfid, task.external_userid, "out", script,

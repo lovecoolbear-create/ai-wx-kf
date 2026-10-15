@@ -29,9 +29,10 @@ from shared.schemas.understanding import (
     AdherenceStatus, ExtractedData, Intent, UnderstandingOutput,
 )
 from shared.utils.adherence import (
-    ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY, ADH_RECEIPT_YES,
+    ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY,
     PENDING_NAMESPACE, PENDING_TTL_SECONDS, WINDOW_CUE,
-    adherence_menu_clicks, adherence_menu_head, ate_food_item,
+    adherence_menu_clicks, adherence_menu_head, adherence_receipt,
+    adherence_subject_name, ate_food_item,
     infer_adherence, pending_checkin, statement_checkin,
 )
 from workbench.routes import create_workbench_router
@@ -77,7 +78,7 @@ class _Stub:
 
 
 def _setup(monkeypatch, output=None, *, with_plan=True, title="控糖营",
-           reminder="今天鱼油吃了吗？", plan_item="鱼油"):
+           reminder="今天鱼油吃了吗？", plan_item="鱼油", items=None):
     workdir = tempfile.mkdtemp(prefix="t_adh_menu_", dir="/tmp")
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
     monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
@@ -99,10 +100,11 @@ def _setup(monkeypatch, output=None, *, with_plan=True, title="控糖营",
         profile.service_mode = "self"
         s.commit()
         if with_plan:
+            plan_items = items if items is not None else [{
+                "name": plan_item, "dose": "1粒",
+                "timing": "早餐后", "note": ""}]
             PlanRepository(s).upsert_active(
-                profile.id, title=title,
-                items=[{"name": plan_item, "dose": "1粒",
-                        "timing": "早餐后", "note": ""}],
+                profile.id, title=title, items=plan_items,
                 reminder_script=reminder)
     finally:
         s.close()
@@ -169,6 +171,30 @@ def test_food_object_is_not_short_checkin():
     assert pending_checkin("吃了苹果") is None
     assert pending_checkin("鱼油吃了") == AdherenceStatus.YES
     assert pending_checkin("吃了，血糖 6.1") == AdherenceStatus.YES
+
+
+def test_receipt_names_single_item_else_plan_title():
+    """恰好一个产品名用产品名；多个用方案标题。不夸奖、不追问。"""
+    plan = type("P", (), {
+        "title": "控糖营",
+        "items": [{"name": "鱼油", "dose": "1粒"}],
+    })()
+    assert adherence_subject_name(
+        {"plan_title": "控糖营"}, plan) == "鱼油"
+    assert adherence_receipt(True, "鱼油") == "已记下：今天鱼油已吃"
+    assert adherence_receipt(False, "鱼油") == "已记下：今天鱼油未吃"
+    several = {"plan_title": "控糖营", "item_names": ["鱼油", "维D"]}
+    assert adherence_subject_name(several, plan) == "控糖营"
+    assert adherence_receipt(False, "控糖营") == "已记下：今天控糖营未吃"
+    # 窗里点名的那一项，优先于后来改过的方案
+    assert adherence_subject_name(
+        {"item_name": "鱼油", "plan_title": "控糖营"},
+        type("P", (), {"title": "别的", "items": [
+            {"name": "钙片"}, {"name": "维D"}]})(),
+    ) == "鱼油"
+    bare = adherence_receipt(True, "")
+    assert bare == "已记下：今天当前方案已吃"
+    assert "好的" not in bare and "～" not in bare and "还没吃" not in bare
 
 
 def test_menu_head_falls_back_to_plan_name():
@@ -263,7 +289,10 @@ def test_confirm_plan_task_sends_msgmenu_and_opens_24h(monkeypatch):
     assert menu["clicks"] == [(ADH_MENU_YES, "已吃"), (ADH_MENU_NO, "未吃")]
     assert "现在回" in menu["tail"] and "吃了" in menu["tail"]
     pending = PendingStore(PENDING_NAMESPACE, ttl_seconds=PENDING_TTL_SECONDS)
-    assert pending.get((KF, USER)) is not None
+    payload = pending.get((KF, USER))
+    assert payload is not None
+    assert payload.get("plan_title") == "控糖营"
+    assert payload.get("item_names") == ["鱼油"]
     assert pending.ttl == timedelta(seconds=24 * 3600)
 
 
@@ -286,8 +315,33 @@ def test_after_nudge_menu_yes_writes_and_receipt(monkeypatch):
     assert stub.calls == 0
     rows = _records()
     assert _adh(rows) == ["yes"]
-    assert any("已记下" in t for t in kf.sent)
+    assert kf.sent[-1] == "已记下：今天鱼油已吃"
+    assert "好的" not in kf.sent[-1]
+    assert "～" not in kf.sent[-1]
     assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_menu_several_items_receipt_uses_plan_title(monkeypatch):
+    pipe, stub, kf = _setup(monkeypatch, items=[
+        {"name": "鱼油", "dose": "1粒", "timing": "早餐后", "note": ""},
+        {"name": "维D", "dose": "1粒", "timing": "早餐后", "note": ""},
+    ])
+    _open_window(pipe)
+    asyncio.run(pipe._process_msg(KF, _menu_msg(ADH_MENU_NO, "未吃", "m-multi")))
+    assert stub.calls == 0
+    assert _adh(_records()) == ["no"]
+    assert kf.sent[-1] == "已记下：今天控糖营未吃"
+
+
+def test_menu_receipt_prefers_pending_item_name(monkeypatch):
+    pipe, _stub, kf = _setup(monkeypatch, title="控糖营", plan_item="钙片")
+    pipe._pending_plan_adherence[(KF, USER)] = {
+        "kind": "plan_adherence",
+        "plan_title": "控糖营",
+        "item_names": ["鱼油"],
+    }
+    asyncio.run(pipe._process_msg(KF, _menu_msg(ADH_MENU_YES, "已吃", "m-pend")))
+    assert kf.sent[-1] == "已记下：今天鱼油已吃"
 
 
 def test_after_nudge_menu_no(monkeypatch):
@@ -296,7 +350,8 @@ def test_after_nudge_menu_no(monkeypatch):
     asyncio.run(pipe._process_msg(KF, _menu_msg(ADH_MENU_NO, "未吃", "m-no")))
     assert stub.calls == 0
     assert _adh(_records()) == ["no"]
-    assert any("还没吃" in t for t in kf.sent)
+    assert kf.sent[-1] == "已记下：今天鱼油未吃"
+    assert "还没吃" not in kf.sent[-1]
 
 
 def test_double_menu_same_day_is_idempotent(monkeypatch):
@@ -329,9 +384,23 @@ def test_pending_typed_ate_is_yes(monkeypatch):
     reply = _reply(pipe, "吃了", "t-yes")
     assert stub.calls == 1
     assert _adh(_records()) == ["yes"]
-    assert "已记下" in reply
-    assert reply == ADH_RECEIPT_YES or "已记下" in reply
+    assert reply == "已记下：今天鱼油已吃"
     assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_pending_typed_missed_names_item(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    reply = _reply(pipe, "没吃", "t-no")
+    assert _adh(_records()) == ["no"]
+    assert reply == "已记下：今天鱼油未吃"
+    assert "还没吃" not in reply
+    assert "好的" not in reply
 
 
 def test_pending_ate_apple_is_diet_not_adherence(monkeypatch):
@@ -442,7 +511,7 @@ def test_plan_name_outside_window_still_counts(monkeypatch):
     pipe, _, _kf = _setup(monkeypatch, out, plan_item="鱼油")
     reply = _reply(pipe, "鱼油吃了", "fish")
     assert _adh(_records()) == ["yes"]
-    assert "已记下" in reply
+    assert reply == "已记下：今天鱼油已吃"
 
 
 def test_hmm_inside_window_does_not_clear(monkeypatch):

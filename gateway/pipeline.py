@@ -34,9 +34,10 @@ from shared.config.settings import InMemoryConfigStore
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import (
-    ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY, ADH_RECEIPT_NO,
-    ADH_RECEIPT_YES, PENDING_NAMESPACE, PENDING_TTL_SECONDS,
-    adherence_for_plan_context, food_diet_item,
+    ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY,
+    PENDING_NAMESPACE, PENDING_TTL_SECONDS,
+    adherence_for_plan_context, adherence_receipt, adherence_subject_name,
+    food_diet_item,
     infer_skipped_meal, is_adherence_topic_change, is_meal_history,
     is_meal_skip_report, pending_checkin, statement_checkin,
 )
@@ -1253,7 +1254,10 @@ class KfPipeline:
                 confidence=1.0,
                 msgid=msgid or None,
             )
-            reply = ADH_RECEIPT_YES if yes else ADH_RECEIPT_NO
+            # 回执只在落库成功之后发。名字取打卡窗载荷，缺条目名再用当前方案。
+            reply = adherence_receipt(
+                yes, adherence_subject_name(
+                    self._pending_plan_adherence.get(key), plan))
             msglog.log(open_kfid, external_userid, "out", reply,
                        gate_action="adh_menu")
             self._pending_plan_adherence.pop(key, None)
@@ -1789,8 +1793,12 @@ class KfPipeline:
 
     def _apply_adherence_window(
             self, result, src: str, open_kfid: str, external_userid: str,
-            plan, plan_names, redline_now: str | None) -> None:
-        """按打卡窗收紧依从。红线句不动，避免把用药/危急吞进打卡。"""
+            plan, plan_names, redline_now: str | None) -> str:
+        """按打卡窗收紧依从。红线句不动，避免把用药/危急吞进打卡。
+
+        这一轮若仍是方案打卡，返回回执主语（关掉窗口之前先从载荷取名）。
+        不是打卡则返回空串。
+        """
         from shared.constants.redlines import (
             asks_about_drug, is_medication_checkin,
         )
@@ -1799,7 +1807,7 @@ class KfPipeline:
         from shared.utils.utterance_safety import subject_is_self
 
         if result is None or result.output is None:
-            return
+            return ""
         ex = result.output.extracted_data
         key = (open_kfid, external_userid)
         if is_meal_history(src):
@@ -1808,16 +1816,16 @@ class KfPipeline:
                 logger.info("饮食史非方案依从 -> %s", external_userid[:8])
             if not redline_now:
                 self._pending_plan_adherence.pop(key, None)
-            return
+            return ""
         if redline_now or asks_about_drug(src) or is_medication_checkin(src):
-            return
+            return ""
 
         pending_open = self._pending_plan_adherence.get(key) is not None
         title = (getattr(plan, "title", None) or "") if plan else ""
         names = plan_names or []
         if not subject_is_self(src):
             ex.adherence = None
-            return
+            return ""
         food = None if is_meal_skip_report(src) else food_diet_item(
             src, names, title)
         if food is not None:
@@ -1835,7 +1843,7 @@ class KfPipeline:
             ex.adherence = None
             if pending_open:
                 self._pending_plan_adherence.pop(key, None)
-            return
+            return ""
 
         checkin = False
         if pending_open:
@@ -1874,12 +1882,18 @@ class KfPipeline:
                     context=ctx_map.get(item.context or ""),
                 ))
 
+        subject = ""
+        if ex.adherence is not None:
+            pending_payload = (
+                self._pending_plan_adherence.get(key) if pending_open else None)
+            subject = adherence_subject_name(pending_payload, plan)
         if not pending_open:
-            return
+            return subject
         has_log = bool(ex.metrics or ex.diet or ex.exercise or ex.symptoms)
         if checkin or is_adherence_topic_change(
                 src, has_log=has_log, plan_names=names, plan_title=title):
             self._pending_plan_adherence.pop(key, None)
+        return subject
 
     def _reply(self, texts: list[str], open_kfid: str, external_userid: str,
                msgid: str = "") -> str:
@@ -2552,9 +2566,12 @@ class KfPipeline:
                                 external_userid[:8],
                                 skipped.item if skipped else "?")
             # 饮食史仍不是方案打卡。打卡窗、食物宾语、窗外裸「吃了」在这里收紧。
-            self._apply_adherence_window(
+            # 回执主语在关窗前取好；窗口已关或这轮不是打卡时，再向当前方案补一次。
+            adh_subject = self._apply_adherence_window(
                 result, user_text_only(texts) or text, open_kfid,
                 external_userid, _pl, plan_names, redline_now)
+            if not adh_subject:
+                adh_subject = adherence_subject_name(None, _pl)
             # 运动兜底：只看客户原文，不看 [图片] VL 描述（避免图里「骑车」误记）
             if result.output is not None:
                 ex_data = result.output.extracted_data
@@ -2762,7 +2779,7 @@ class KfPipeline:
 
             # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）。
             # 依从没被算进置信度，空草稿常被闸门换成「记饮食还是运动」；
-            # 已经写下打卡时，用短回执换掉这句空问。
+            # 已经写下打卡时，用短回执换掉这句空问。没写入就不说已记下。
             _adh_draft = ""
             if result.output is not None:
                 _adh_draft = (result.output.draft_reply or "").strip()
@@ -2773,16 +2790,16 @@ class KfPipeline:
             if (result.output is not None
                     and result.output.intent.value == "input"
                     and result.output.extracted_data.adherence is not None
+                    and "logged_adherence" in saved_claim_types
                     and (
                         not (final_reply or "").strip()
-                        or (not _adh_draft and _generic_clarify
-                            and "logged_adherence" in saved_claim_types)
+                        or (not _adh_draft and _generic_clarify)
                     )):
                 adh = result.output.extracted_data.adherence
                 if adh == AdherenceStatus.YES:
-                    final_reply = ADH_RECEIPT_YES
+                    final_reply = adherence_receipt(True, adh_subject)
                 elif adh == AdherenceStatus.NO:
-                    final_reply = ADH_RECEIPT_NO
+                    final_reply = adherence_receipt(False, adh_subject)
                 else:
                     final_reply = "收到，先帮你记下，有不清楚的再告诉我。"
 
