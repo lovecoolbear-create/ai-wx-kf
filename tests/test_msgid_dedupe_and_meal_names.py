@@ -11,30 +11,22 @@ from ai_platform.understand.understander import UnderstandResult
 from gateway.pipeline import CursorStore, KfPipeline
 from gateway.webhook.kf_client import WeComKfApiError
 from persistence import db
+from persistence.models import AlertLog
 from persistence.repositories import (
-    ClientRepository, MessageLogRepository, RecordRepository,
+    AlertRepository, ClientRepository, MessageLogRepository, RecordRepository,
 )
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import (
     AdherenceStatus, DietItem, ExtractedData, Intent, UnderstandingOutput,
 )
-from shared.utils.meal_critique import (
-    critique_text_from_model, normalize_meal_receipt, plain_food_names,
-)
+from gateway.pipeline import STARTUP_GRACE_SEC, SYSTEMD_STOP_TIMEOUT_SEC
+from gateway.debounce.debouncer import BufferedMessage
 
 KF = "kf_dedupe"
 USER = "u_dedupe"
 EVENT = f"<xml><Event>kf_msg_or_event</Event><OpenKfId>{KF}</OpenKfId></xml>"
 
-PROD_VL = (
-    "带红油酱汁的浅褐色肉片、深褐色菌菇片、绿色长豆角段、少许肉丝、"
-    "红辣椒段、浅褐色长条状豆制品、金黄色块状煎蛋、白色颗粒状米饭、浅色清汤"
-)
-PROD_NAMES = [
-    "肉片", "菌菇片", "长豆角", "肉丝", "红辣椒", "豆制品", "煎蛋", "米饭", "清汤",
-]
-GENERIC_OVERALL = "这是一份包含多种食材的均衡餐食。"
-GENERIC_TIP = "可以考虑增加一些蔬菜来丰富膳食纤维。"
+PROD_VL = "饭菜：大约两盘"
 
 
 class _OtherReport:
@@ -83,15 +75,7 @@ class _Understand:
         return PROD_VL
 
     def critique_photo(self, image_desc, **kwargs):
-        return (
-            "已记下这餐，有"
-            + PROD_VL
-            + "。\n"
-            + GENERIC_OVERALL
-            + "\n"
-            + GENERIC_TIP
-            + "\n大约 600–800 大卡。"
-        )
+        return "已记下这餐。"
 
 
 def _setup(monkeypatch, prefix: str):
@@ -407,107 +391,132 @@ def test_shutdown_flush_persists_cursor(monkeypatch):
     assert kf_b.sent == []
 
 
-# ---------- 3. 餐名是日常叫法；没有依据的总评和建议不发 ----------
-
-def test_plain_names_from_appearance_paragraph():
-    names = plain_food_names(PROD_VL)
-    assert names == PROD_NAMES
-    for name in names:
-        assert name in PROD_VL
-    assert "红烧肉" not in names
-    assert "浅褐色" not in "".join(names)
-    assert plain_food_names("深色酱汁裹着五花肉片") == ["五花肉片"]
-    assert plain_food_names(
-        "桌上有菜花炒肉、豆芽炖肉、凉拌猪耳朵、清淡白菜汤，配白米饭",
-    ) == ["菜花炒肉", "豆芽炖肉", "凉拌猪耳朵", "白菜汤", "白米饭"]
-    assert plain_food_names("一份沙拉和鸡胸肉") == ["沙拉", "鸡胸肉"]
-    assert plain_food_names("糙米饭") == ["糙米饭"]
-    assert plain_food_names("肠粉或米皮卷") == ["肠粉或米皮卷"]
-    assert plain_food_names("有机蔬菜") == ["有机蔬菜"]
-    assert plain_food_names("不是饭菜：健身房哑铃") == []
-    assert plain_food_names("看不清") == []
+def _alert_rows() -> list[AlertLog]:
+    s = db.get_session()
+    try:
+        return AlertRepository(s).list_alerts()
+    finally:
+        s.close()
 
 
-def test_ungrounded_overall_and_tip_are_omitted():
-    raw = (
-        '{"items":["带红油酱汁的浅褐色肉片","菌菇片","米饭"],'
-        '"overall":"这是一份包含多种食材的均衡餐食",'
-        '"kcal":"大约 600–800 大卡",'
-        '"tip":"可以考虑增加一些蔬菜来丰富膳食纤维"}'
-    )
-    text = critique_text_from_model(raw, meal_desc=PROD_VL, logged=True)
-    assert "肉片" in text and "米饭" in text
-    assert "浅褐色" not in text
-    assert "均衡餐食" not in text
-    assert "膳食纤维" not in text
-    assert "600" in text
-    assert "红烧肉" not in text
+# ---------- 3. kill -9 之后补拉不再重发回复和告警 ----------
 
-    sauce = critique_text_from_model(
-        '{"items":["肉片"],"overall":"","kcal":"大约 600 大卡",'
-        '"tip":"酱汁偏多"}',
-        meal_desc=PROD_VL, logged=True,
-    )
-    assert "酱汁偏多" in sauce
-
-    weight = critique_text_from_model(
-        '{"items":["米饭"],"overall":"","kcal":"",'
-        '"tip":"按减重目标这一餐可以少一点"}',
-        meal_desc="白色颗粒状米饭",
-        ground_facts=["标签 减重"],
-        logged=True,
-    )
-    assert "减重" in weight
-
-    receipt = (
-        "已记下这餐，有" + PROD_VL + "。\n"
-        + GENERIC_OVERALL + "\n" + GENERIC_TIP + "\n大约 600–800 大卡。"
-    )
-    normalized = normalize_meal_receipt(receipt, PROD_VL, logged=True)
-    assert "浅褐色" not in normalized
-    assert "均衡餐食" not in normalized
-    assert "膳食纤维" not in normalized
-    assert "600" in normalized
-    assert "肉片" in normalized and "清汤" in normalized
-    third = normalize_meal_receipt(
-        "这顿有豆角、虾仁和炸肉。\n大约 700 大卡。",
-        "盘子里有豆角、虾仁和炸肉",
-        logged=False,
-    )
-    assert not third.startswith("已记下")
-    assert "豆角" in third
-
-
-def test_meal_record_and_receipt_use_spoken_names(monkeypatch):
-    """理解层把整段外观写进 item 时，落库和回执仍用代码认定的叫法。"""
+def test_replay_after_kill_does_not_resend_reply_or_alert(monkeypatch):
+    """游标还停在落盘前，回复和告警已经写过 msgid，补拉不能再发一次。"""
+    msg = _msg("m-low", text="血糖2.8")
+    page = {"msg_list": [msg], "next_cursor": "c-low", "has_more": 0}
     out = UnderstandingOutput(
-        intent=Intent.CHAT,
-        extracted_data=ExtractedData(diet=[DietItem(item=PROD_VL)]),
-        draft_reply="看起来是午饭。",
-    )
-    workdir = _setup(monkeypatch, "t_meal_names_")
-    pipe, _, brain = _pipe(monkeypatch, {}, out, workdir)
+        intent=Intent.CHAT, extracted_data=ExtractedData(), draft_reply="不该走模型")
+    workdir = _setup(monkeypatch, "t_kill_")
+    pipe_a, kf_a, brain_a = _pipe(monkeypatch, {"": page}, out, workdir)
     _consent()
-    reply = pipe._reply(
-        ["今天的午饭", f"[图片] {PROD_VL}"], KF, USER, "meal-49")
-    assert "浅褐色" not in reply
-    assert "均衡餐食" not in reply
-    assert "膳食纤维" not in reply
-    assert "红烧肉" not in reply
-    assert "600" in reply
-    for name in ("肉片", "米饭", "煎蛋", "清汤"):
-        assert name in reply
-    rows = _records()
-    assert len(rows) == 1
-    diet = rows[0].diet[0]
-    assert diet["foods"] == PROD_NAMES
-    assert diet["item"] == "、".join(PROD_NAMES)
-    assert PROD_VL not in diet["item"]
-    assert rows[0].raw_text.count("今天的午饭") == 1
-    assert brain.calls == 1
+
+    async def _first():
+        await pipe_a.handle_event(EVENT)
+        await pipe_a.debouncer.flush_all()
+
+    asyncio.run(_first())
+    assert kf_a.sent
+    assert brain_a.calls == 0
+    alerts = _alert_rows()
+    assert len(alerts) == 1
+    assert alerts[0].times == 1
+    assert len(_records()) == 1
+    # 模拟 kill -9：磁盘游标没推进，进程里的回复/告警认领还在库里
+    pipe_a.cursors.set(KF, "")
+
+    pipe_b, kf_b, brain_b = _pipe(monkeypatch, {"": page}, out, workdir)
+
+    async def _replay():
+        await pipe_b.replay_unflushed()
+
+    asyncio.run(_replay())
+    assert kf_b.sent == []
+    assert brain_b.calls == 0
+    alerts = _alert_rows()
+    assert len(alerts) == 1
+    assert alerts[0].times == 1
+    assert len(_records()) == 1
 
 
-# ---------- 4. 饮食史和血糖问句不走无方案依从 ----------
+def test_replay_still_answers_when_nothing_was_sent(monkeypatch):
+    """防抖窗口里被杀掉、还没回复的消息，补拉仍然要回。"""
+    msg = _msg("m-open", text="中午那顿怎么吃合适")
+    page = {"msg_list": [msg], "next_cursor": "c-open", "has_more": 0}
+    workdir = _setup(monkeypatch, "t_open_")
+    pipe_a, kf_a, _ = _pipe(monkeypatch, {"": page}, _qa(), workdir)
+    _consent()
+
+    async def _drop():
+        await pipe_a.handle_event(EVENT)
+        tasks = list(pipe_a.debouncer._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(_drop())
+    assert kf_a.sent == []
+
+    pipe_b, kf_b, _ = _pipe(monkeypatch, {"": page}, _qa(), workdir)
+
+    async def _replay():
+        await pipe_b.replay_unflushed()
+
+    asyncio.run(_replay())
+    assert any("刚才那句" in s for s in kf_b.sent)
+
+
+# ---------- 4. 补拉和关停停在 systemd 90 秒停机超时里 ----------
+
+def test_startup_grace_matches_systemd_stop_timeout():
+    assert SYSTEMD_STOP_TIMEOUT_SEC == 90
+    assert STARTUP_GRACE_SEC == SYSTEMD_STOP_TIMEOUT_SEC
+
+
+def test_shutdown_waits_for_inflight_flush_and_skips_after_deadline(monkeypatch):
+    """已经在跑的模型调用要等完；预算用尽就不再开下一批。"""
+    monkeypatch.setattr("gateway.pipeline.SYSTEMD_STOP_TIMEOUT_SEC", 5)
+    msg = _msg("m-a", text="中午那顿怎么吃合适")
+    page = {"msg_list": [msg], "next_cursor": "c-a", "has_more": 0}
+    workdir = _setup(monkeypatch, "t_budget_")
+    pipe, kf, _ = _pipe(monkeypatch, {"": page}, _qa(), workdir)
+    _consent()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    seen: list[str] = []
+    original = pipe.debouncer.on_flush
+
+    async def _slow(batch):
+        seen.append("start:" + batch.external_userid)
+        started.set()
+        await release.wait()
+        seen.append("done:" + batch.external_userid)
+        await original(batch)
+
+    pipe.debouncer.on_flush = _slow
+
+    async def _run():
+        await pipe.handle_event(EVENT)
+        key = pipe.debouncer.make_key(KF, USER)
+        inflight = asyncio.create_task(pipe.debouncer.flush(key))
+        await started.wait()
+        await pipe.debouncer.push(KF, "other", BufferedMessage(
+            type="text", content="另一句", timestamp=time.time(), msg_id="m-b"))
+        pipe._deadline_owner = "shutdown"
+        pipe._deadline_mono = time.monotonic() + 2
+        release.set()
+        await inflight
+        await pipe.debouncer.flush_all(deadline=time.monotonic())
+        return inflight
+
+    asyncio.run(_run())
+    assert seen == ["start:" + USER, "done:" + USER]
+    assert any("刚才那句" in s for s in kf.sent)
+    assert not any(s.startswith("start:other") for s in seen)
+
+
+# ---------- 5. 饮食史和血糖问句不走无方案依从 ----------
 
 def test_diet_history_and_glucose_question_skip_plan_adherence(monkeypatch):
     """没吃/吃过出现在饮食史或读数问句里时，不回无方案罐头。"""

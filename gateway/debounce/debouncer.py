@@ -106,6 +106,8 @@ class Debouncer:
         self.on_flush = on_flush
         self.window = window_seconds
         self._tasks: dict[str, asyncio.Task] = {}
+        # 已经进入 on_flush 的 key。关停只取消还在睡觉的窗口，不砍正在跑的模型调用。
+        self._flushing: set[str] = set()
 
     @staticmethod
     def make_key(open_kfid: str, external_userid: str) -> str:
@@ -129,30 +131,49 @@ class Debouncer:
             pass  # 窗口被新消息重置
 
     async def flush(self, key: str) -> Optional[MessageBatch]:
-        msgs = await self.backend.pop_all(key)
-        if not msgs:
-            return None
-        open_kfid, external_userid = key.split(":", 1)
-        batch = MessageBatch(open_kfid=open_kfid, external_userid=external_userid, messages=msgs)
-        await self.on_flush(batch)
-        return batch
+        self._flushing.add(key)
+        try:
+            msgs = await self.backend.pop_all(key)
+            if not msgs:
+                return None
+            open_kfid, external_userid = key.split(":", 1)
+            batch = MessageBatch(
+                open_kfid=open_kfid, external_userid=external_userid, messages=msgs)
+            await self.on_flush(batch)
+            return batch
+        finally:
+            self._flushing.discard(key)
 
-    async def flush_all(self) -> int:
-        """立刻冲刷还在窗口里的批次。启动补拉和关停用，不等 5 秒静默。"""
+    async def flush_all(self, deadline: float | None = None) -> int:
+        """立刻冲刷还在窗口里的批次。启动补拉和关停用，不等 5 秒静默。
+
+        已经在 on_flush 里的批次等到模型调用结束，不取消。
+        过了 deadline 就不再开新的批次，留给下次启动。
+        """
         keys = set(self._tasks)
         buffers = getattr(self.backend, "_buffers", None)
         if isinstance(buffers, dict):
             keys.update(buffers)
-        pending = []
-        for key in list(keys):
+        waiting: list[asyncio.Task] = []
+        for key in list(self._tasks):
             task = self._tasks.pop(key, None)
-            if task is not None and not task.done():
+            if task is None or task.done():
+                continue
+            if key not in self._flushing:
                 task.cancel()
-                pending.append(task)
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            waiting.append(task)
+        if waiting:
+            timeout = None
+            if deadline is not None:
+                timeout = max(0.0, deadline - time.monotonic())
+            if timeout != 0:
+                await asyncio.wait(waiting, timeout=timeout)
         n = 0
         for key in list(keys):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            if key in self._flushing:
+                continue
             if await self.flush(key):
                 n += 1
         return n

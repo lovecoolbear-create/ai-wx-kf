@@ -9,6 +9,7 @@ import logging
 import os
 
 import uvicorn
+from fastapi.responses import JSONResponse
 
 from shared.config.settings import WeComKfConfig, load_dotenv
 
@@ -63,6 +64,20 @@ def build_app():
 
     app.include_router(create_archive_router(crypt, on_archive_event))
 
+    from gateway.pipeline import STARTUP_GRACE_SEC
+
+    @app.get("/health")
+    async def health():
+        """探活。启动补拉没完成时 503，宽限秒数与 systemd 停机超时相同。"""
+        grace = STARTUP_GRACE_SEC
+        if not pipeline.startup_complete:
+            return JSONResponse(
+                {"status": "starting", "grace_seconds": grace},
+                status_code=503,
+                headers={"Retry-After": str(grace)},
+            )
+        return {"status": "ok", "grace_seconds": grace}
+
     # 营养师工作台（N1/N2/N3）：token 从 .env 读，缺省随机生成（重启即失效，仅开发期）
     from workbench.routes import create_workbench_router, new_token
     wb_token = os.environ.get("WORKBENCH_TOKEN", "") or new_token()
@@ -94,4 +109,8 @@ app = build_app()
 
 if __name__ == "__main__":
     port = int(os.environ.get("APP_PORT", "8000"))
-    uvicorn.run(app, host="127.0.0.1", port=port)
+    from gateway.pipeline import SYSTEMD_STOP_TIMEOUT_SEC
+    uvicorn.run(
+        app, host="127.0.0.1", port=port,
+        timeout_graceful_shutdown=SYSTEMD_STOP_TIMEOUT_SEC,
+    )
