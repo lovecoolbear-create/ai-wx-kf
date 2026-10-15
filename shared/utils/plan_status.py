@@ -16,6 +16,20 @@ _PLAN_ASK = re.compile(
 )
 
 
+# 要改方案本身。单餐「这顿怎么样」不是改方案。
+_PLAN_CHANGE = re.compile(
+    r"(?:调整|修改|更改|更换|换一下|换个|重做|重新定制|重新定|定制)"
+    r".{0,8}(?:饮食方案|营养方案|补充方案|方案|计划)"
+    r"|(?:饮食方案|营养方案|补充方案|方案|计划)"
+    r".{0,8}(?:调整|修改|更改|换一下|换个|重做)"
+)
+
+
+def is_plan_change_request(text: str) -> bool:
+    """客户要改方案或计划。交给顾问，不收成单餐点评。"""
+    return bool(_PLAN_CHANGE.search(text or ""))
+
+
 def is_plan_status_query(text: str) -> bool:
     t = (text or "").strip()
     if not t or len(t) > 80:

@@ -66,7 +66,8 @@ def decide_client_send(*, gate_action: str, intent: str | None,
     if gate_action == GateAction.CLARIFY.value:
         return SendDecision("send", reply, False)
 
-    # 追问餐评定稿：单餐评论可以直达客户（含已挂顾问）。
+    # 单餐评价整段直发（含已挂顾问）。短评不必带旧套话。
+    # lifestyle / medical 都不因此换成「已转达顾问」。
     if preserve_full and gate_action == GateAction.ALLOW.value and (reply or "").strip():
         return SendDecision("send", reply.strip(), True, draft_text=reply)
 
