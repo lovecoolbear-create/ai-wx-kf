@@ -58,10 +58,12 @@ DRUG_CONFLICT_TRANSFER_REPLY = (
 
 # 模型已标 escalate、但不是危急症状时的接手话术（必须告警，不能静默丢掉）
 # 只发给已经挂了顾问的客户。没挂顾问用 NO_ASSIGNED_ADVISOR。
-# 对象和回复时效见 handoff_copy：没建单的路径不要用这句。
-from shared.utils.handoff_copy import escalate_reply
+# 对象和回复时效在调用时读取。没建单的路径不要用这句。
 
-ESCALATE_HANDOFF_REPLY = escalate_reply()
+
+def escalate_handoff_reply() -> str:
+    from shared.utils.handoff_copy import escalate_text
+    return escalate_text()
 
 # 没挂顾问：不说已经转给真人。告警可以留，这句话不许诺有人接手。
 NO_ASSIGNED_ADVISOR = "您这边还没有指定顾问，我不能转给真人。"

@@ -84,6 +84,51 @@ def subject_is_self(text: str) -> bool:
     return not bool(_NOT_SELF.search((text or "").strip()))
 
 
+# 档案里的关系词和口语称呼对得上就算同一位。只服务亲属档匹配，不拿来拦记录查询。
+_RELATION_GROUPS = (
+    frozenset({"老公", "丈夫", "先生"}),
+    frozenset({"老婆", "妻子", "太太", "爱人"}),
+    frozenset({"爸爸", "父亲", "爸", "爹"}),
+    frozenset({"妈妈", "母亲", "妈", "娘"}),
+    frozenset({"爷爷", "外公"}),
+    frozenset({"奶奶", "外婆"}),
+    frozenset({"儿子", "孩子"}),
+    frozenset({"女儿", "孩子"}),
+    frozenset({"婆婆",}),
+    frozenset({"公公",}),
+    frozenset({"岳父",}),
+    frozenset({"岳母",}),
+    frozenset({"对象",}),
+    frozenset({"家人",}),
+)
+
+
+def other_person_term(text: str) -> str | None:
+    """从已有亲属词表里抽出称呼。没有就返回 None，不另做一份拒绝名单。"""
+    t = (text or "").strip()
+    matched = re.search(rf"(?:我的|我)({_KINSHIP})", t)
+    if matched:
+        return matched.group(1)
+    matched = re.search(rf"^({_KINSHIP})", t)
+    if matched:
+        return matched.group(1)
+    return None
+
+
+def same_relation(left: str, right: str) -> bool:
+    """老公和丈夫、爸爸和爸，算同一关系。对不上就 False，不猜。"""
+    a = (left or "").strip()
+    b = (right or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    for group in _RELATION_GROUPS:
+        if a in group and b in group:
+            return True
+    return False
+
+
 def symptom_topic(text: str) -> bool:
     return bool(SYMPTOM_TOPIC.search(text or ""))
 

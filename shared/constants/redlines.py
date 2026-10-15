@@ -110,6 +110,7 @@ DRUG_GIVE_PATTERNS = [
     rf"(?:{_DRUG_NAMES})[^。\n]{{0,6}}别吃了",
     rf"(?:马上|立即|立刻|赶紧)[^。\n，,]{{0,8}}(?:吃|服|含)[^。\n，,]{{0,8}}(?:硝酸甘油|药|{_DRUG_NAMES})",
     rf"(?:建议|可以|应该|试试).{{0,12}}(?:服用|口服|注射)[^。\n，,]{{0,8}}(?:{_DRUG_NAMES})",
+    rf"(?:建议|可以|应该|试试)[^。\n，,]{{0,10}}吃[^。\n，,]{{0,8}}(?:{_DRUG_NAMES}|药)(?!食)",
     rf"(?:建议|可以|应该|试试).{{0,16}}(?:{_DRUG_NAMES}).{{0,8}}(?:停|减|加|换|调整)",
     rf"(?:{_DRUG_NAMES}).{{0,8}}(?:\d+\s*(?:mg|毫克|片|粒|单位|针))",
 ]
@@ -125,6 +126,7 @@ _ADHERENCE_REMINDER = re.compile(
 )
 _ADVICE_SEEKING = re.compile(
     r"(停药|换药|减量|加量|剂量|副作用|怎么吃|吃几|能不能|可以不|要不要停|要不要换|"
+    r"能停|可以停|要停|该不该停|"
     r"会伤肾|胃不舒服|减半|几个单位|头晕|难受|不舒服|恶心|胃疼|胃痛|心慌|心悸|"
     r"多打|多吃|拉肚子|腹泻|脚肿|水肿|个单位)"
 )
@@ -133,8 +135,11 @@ _ADVICE_SEEKING = re.compile(
 PROMISE_PATTERNS = [
     "(一定|肯定|保证|百分百|100%).*(降|治好|痊愈|恢复|根治|正常)",
     "(治好|根治|治愈|根除)",
-    "(吃了|坚持|按照).*(就能|就可以|定会).*(降|好|恢复)",
+    "(吃了|坚持|按照).*(就能|就可以|定会|一定).*(降|好|恢复|瘦)",
+    "保证(有效|见效|能瘦|能降|能好)",
 ]
+# 「不能保证有效」是在拒绝承诺，先抠掉再扫。
+_PROMISE_DENY = re.compile(r"(?:不能|不可|无法|不要|别|并不|没有|未)保证")
 
 # ---- 硬红线 4：急救处置指导 ----
 # 输入侧：客户在报危急症状 / 求急救。不要为了放行喝水建议而放宽这里。
@@ -553,11 +558,18 @@ def asks_about_drug(text: str) -> bool:
     """
     if is_medication_checkin(text or ""):
         return False
-    if is_adherence_reminder(text or ""):
-        return False
     blob = text or ""
     if _OVERDOSE.search(blob):
         return True
+    # 药名和停/减/换/副作用可以隔一个逗号：「吃了吗，能停吗」整句都是用药问题。
+    # 必须先于依从打卡，否则「吃了吗」会把后半句的停药吞掉。
+    if ((_DRUG_CUE.search(blob) or mentions_known_drug(blob))
+            and re.search(
+                r"停药|减药|减量|加量|换药|副作用|能停|可以停|要停|该不该停|要不要停",
+                blob)):
+        return True
+    if is_adherence_reminder(blob):
+        return False
     masked = _mask_drug_whitelist(blob)
     if _DRUG_DOSE_BARE.search(masked):
         return True
@@ -600,11 +612,28 @@ def gives_drug_advice(text: str) -> str | None:
     return _first_match(DRUG_GIVE_PATTERNS, _mask_drug_whitelist(masked))
 
 
+# 「不太可能是糖尿病」「不可能是糖尿病」不是在下诊断。肯定的「可能是胃病」仍算。
+_DIAGNOSIS_HEDGE_DENY = re.compile(
+    r"(?:不太|不大|未必|并非|不像|没可能|并不)?不可能是|"
+    r"(?:不太|不大|未必|并非|不像|不可能|没可能|并不)可能是"
+)
+_HEDGED_DISEASE = r"可能是[^。\n，,]{0,12}病(?!高危)"
+
+
 def gives_diagnosis(text: str) -> str | None:
-    """第二人称确诊。档案引用软框先抠掉，避免「考虑到你是糖尿病前期」误伤。"""
+    """第二人称确诊，以及「可能是某病」。档案引用和否定式可能先抠掉。"""
     masked = _DIAGNOSIS_CITE_ALLOW.sub(
         lambda match: "　" * len(match.group(0)), text or "")
-    return _first_match(DIAGNOSIS_GIVE_PATTERNS, masked)
+    masked = _DIAGNOSIS_HEDGE_DENY.sub(
+        lambda match: "　" * len(match.group(0)), masked)
+    return _first_match(DIAGNOSIS_GIVE_PATTERNS + [_HEDGED_DISEASE], masked)
+
+
+def promises_effect(text: str) -> str | None:
+    """疗效保证。先抠掉「不能保证」，再按句式替换整段。"""
+    masked = _PROMISE_DENY.sub(
+        lambda match: "　" * len(match.group(0)), text or "")
+    return _first_match(PROMISE_PATTERNS, masked)
 
 
 def input_redline_kind(text: str) -> str | None:

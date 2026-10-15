@@ -1,6 +1,8 @@
 """记录在不在：餐食、补剂/用药打卡、运动、饮水。纯代码查库，不交给模型。
 
-规则是「时间 + 对象 + 在问记录」，不是某几句白名单。
+模型跑之前，只接「有没有记下」这种存在性问法（有记录吗 / 记了吗 / 吃了吗）。
+「吃了什么」「吃什么能降糖」先交给模型，避免把建议题答成一份假记录。
+是不是本人不在这里判断：亲属称呼由理解层和已有的主语工具认，这里不列一份拒绝名单。
 用药建议、改方案、点名转人工、危急读数、指标自查都不从这里走。
 """
 from __future__ import annotations
@@ -13,12 +15,22 @@ from shared.utils.health_context import is_revoked_record
 
 _CN = timezone(timedelta(hours=8))
 
-# 在问「有没有记下 / 记了什么」，不是「记一下」这种记账。
+# 模型跑之前只认「有没有记下」。开放的「吃了什么」先交给模型。
 _RECORD_ASK = re.compile(
+    r"有(?:没有)?记录|记录了(?:吗|没)|记了(?:吗|没|么)|记下了吗|"
+    r"记上了吗|记上没|有没有记|打卡了(?:吗|没)|"
+    r"(?:都)?吃了(?:吗|没)|吃过(?:吗|没)"
+)
+# 模型之后，餐食/打卡事实问（含「吃了什么」）才用来查亲属档，仍不含建议题。
+_FACT_ASK = re.compile(
     r"有(?:没有)?记录|记录了(?:吗|没)|记了(?:吗|没|么)|记下了吗|"
     r"记上了吗|记上没|有没有记|打卡了(?:吗|没)|"
     r"吃了什么|喝了什么|喝了多少|做了什么|记的是什么|记录是什么|"
     r"(?:都)?吃了(?:吗|没)|吃过(?:吗|没)"
+)
+# 窄的建议口吻。免得「吃了什么比较好 / 能降糖」在模型之前被当成查记录。
+_ADVICE = re.compile(
+    r"比较好|推荐|能降|怎么吃|怎么搭配|怎么减|吃什么能|适合吃"
 )
 # 「记下了吗」是在问有没有记下，不能被「记下」这截记账口吻吃掉。
 _LEDGER_TONE = re.compile(r"帮我记|记下(?!了)|记录一下|记一下|记上一下")
@@ -187,18 +199,37 @@ def _has_time_anchor(text: str) -> bool:
     return _slot_in(text)[0] is not None
 
 
+def is_record_fact_question(text: str) -> bool:
+    """餐食、打卡、运动、饮水在问事实。不判断是不是本人，也不拦亲属称呼。
+
+    建议口吻和红线不走查记录。开放的「吃了什么」算事实问，给模型之后的亲属档用。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 80 or _blocked(t) or _LEDGER_TONE.search(t):
+        return False
+    if _ADVICE.search(t) or not _FACT_ASK.search(t):
+        return False
+    if re.search(r"怎么样|如何|评价|点评", t) and not re.search(
+            r"有(?:没有)?记录|记了|记录了|打卡了", t):
+        return False
+    return _kind(t) is not None
+
+
 def parse_record_lookup(text: str) -> RecordLookup | None:
-    """识别「昨天晚餐有记录吗 / 这周吃了什么 / 鱼油打卡了吗」。不是就返回 None。"""
+    """识别「昨天晚餐有记录吗 / 鱼油打卡了吗 / 二甲双胍吃了吗」。不是就返回 None。
+
+    「吃了什么」不在模型之前短路。主语是不是本人由调用方用已有工具判断。
+    """
     t = (text or "").strip()
     if not t or len(t) > 80:
         return None
-    if _blocked(t) or _LEDGER_TONE.search(t):
+    if _blocked(t) or _LEDGER_TONE.search(t) or _ADVICE.search(t):
         return None
     if not _RECORD_ASK.search(t):
         return None
     # 「这顿怎么样」是评价，不是在问记录在不在。
     if re.search(r"怎么样|如何|评价|点评", t) and not re.search(
-            r"有(?:没有)?记录|记了|记录了|打卡了|吃了什么|记的是什么", t):
+            r"有(?:没有)?记录|记了|记录了|打卡了", t):
         return None
     if not _has_time_anchor(t):
         return None

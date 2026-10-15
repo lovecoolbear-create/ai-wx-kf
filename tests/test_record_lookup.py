@@ -22,12 +22,12 @@ from shared.constants.service_mode import MODE_ADVISOR_BOUND
 from shared.schemas.understanding import (
     DietItem, ExerciseItem, ExtractedData, Meal, UnderstandingOutput,
 )
-from shared.utils.handoff_copy import (
-    escalate_reply, handoff_reply_window, hold_ack, receipt_for,
+from shared.utils.handoff_copy import handoff_reply_window, receipt_for
+from shared.utils.record_lookup import (
+    is_record_fact_question, parse_record_lookup, render_record_answer,
 )
-from shared.utils.record_lookup import parse_record_lookup, render_record_answer
 from shared.utils.selfquery import parse_query
-from shared.utils.send_policy import QA_HOLD_ACK, decide_client_send
+from shared.utils.send_policy import decide_client_send, qa_hold_ack
 
 KF = "kf_record_lookup"
 USER = "u_record_lookup"
@@ -138,8 +138,8 @@ def test_parse_time_and_domain_phrases():
     meal = parse_record_lookup("我昨天晚餐有记录吗？")
     assert meal is not None and meal.kind == "meal"
     assert meal.time_label == "昨天" and meal.slot == "dinner"
-    week = parse_record_lookup("这周吃了什么")
-    assert week is not None and week.kind == "meal" and week.time_label == "本周"
+    assert parse_record_lookup("这周吃了什么") is None
+    assert is_record_fact_question("这周吃了什么") is True
     supp = parse_record_lookup("今天鱼油打卡了吗")
     assert supp is not None and supp.kind == "supplement" and supp.name_hint == "鱼油"
     med = parse_record_lookup("昨天二甲双胍吃了吗")
@@ -148,8 +148,16 @@ def test_parse_time_and_domain_phrases():
     assert run is not None and run.kind == "exercise"
     water = parse_record_lookup("今天喝水有记录吗")
     assert water is not None and water.kind == "water"
-    latest = parse_record_lookup("上一餐吃了什么")
-    assert latest is not None and latest.latest_only is True
+    assert parse_record_lookup("上一餐吃了什么") is None
+    assert is_record_fact_question("上一餐吃了什么") is True
+    assert parse_record_lookup("晚饭吃了什么比较好") is None
+    assert parse_record_lookup("早餐吃了什么能降糖") is None
+    assert is_record_fact_question("晚饭吃了什么比较好") is False
+    # 亲属称呼不在查记录里被关键词拒绝；是不是本人由管道用已有主语工具判断。
+    relative = parse_record_lookup("我老公昨天晚饭有记录吗")
+    assert relative is not None and relative.kind == "meal"
+    assert parse_record_lookup("我老公昨天晚饭吃了什么") is None
+    assert is_record_fact_question("我老公昨天晚饭吃了什么") is True
 
 
 def test_parse_rejects_eval_ledger_and_metric_queries():
@@ -206,7 +214,7 @@ def test_pipeline_answers_yesterday_meal_for_self_and_bound(monkeypatch):
         assert kf.sent and "紫米饭、肠粉或米皮卷" in kf.sent[-1]
         assert "约520大卡" in kf.sent[-1]
         assert "已转达" not in kf.sent[-1]
-        assert kf.sent[-1] != QA_HOLD_ACK
+        assert kf.sent[-1] != qa_hold_ack()
 
         reply = pipe._reply([ask], KF, USER, "mid-reply")
         assert stub.calls == 0
@@ -222,7 +230,7 @@ def test_pipeline_empty_record_invites_the_customer_to_send_it(monkeypatch):
         assert stub.calls == 0
         assert "还没有饮食记录" in reply
         assert "直接发过来" in reply
-        assert reply != QA_HOLD_ACK
+        assert reply != qa_hold_ack()
         assert "已转达" not in reply
 
 
@@ -261,7 +269,7 @@ def test_symptom_combo_answers_fact_and_still_escalates(monkeypatch):
     assert stub.calls == 0
     assert "紫米饭、肠粉或米皮卷" in reply
     assert "已转达您的顾问" in reply
-    assert "一个工作日" in reply
+    assert "一个工作日" not in reply
     assert "请稍候" not in reply
     rows = _handoffs()
     assert len(rows) == 1
@@ -293,9 +301,10 @@ def test_bound_without_advisor_userid_names_human_service(monkeypatch):
         ["昨天晚餐有记录吗，有点头晕"], KF, USER, "mid-noservice")
     assert stub.calls == 0
     assert "紫米饭" in reply
-    assert "已转达人工客服" in reply
-    assert "您的顾问" not in reply
-    assert len(_handoffs()) == 1
+    assert gate_templates.NO_ASSIGNED_ADVISOR in reply
+    assert "已转达" not in reply
+    assert "人工客服" not in reply
+    assert not _handoffs()
 
 
 def test_hard_gates_are_not_replaced_by_the_record_fact(monkeypatch):
@@ -319,9 +328,9 @@ def test_hard_gates_are_not_replaced_by_the_record_fact(monkeypatch):
     _meal(when=_yesterday_noon_naive())
     human = human_pipe._reply(
         ["昨天晚餐有记录吗，转人工"], KF, USER, "mid-human")
-    assert human == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert human == gate_templates.escalate_handoff_reply()
     assert "已转达您的顾问" in human
-    assert "一个工作日" in human
+    assert "一个工作日" not in human
     assert foods not in human
     assert _handoffs()
 
@@ -329,7 +338,7 @@ def test_hard_gates_are_not_replaced_by_the_record_fact(monkeypatch):
     _meal(when=_yesterday_noon_naive())
     plan = plan_pipe._reply(
         ["昨天晚餐有记录吗，帮我把方案调整一下"], KF, USER, "mid-plan")
-    assert plan.startswith(QA_HOLD_ACK)
+    assert plan.startswith(qa_hold_ack())
     assert "已转达您的顾问" in plan
     assert foods not in plan
     assert "还没有" not in plan
@@ -366,39 +375,113 @@ def test_meal_eval_is_not_a_record_lookup(monkeypatch):
     _meal()
     reply = pipe._reply(["这顿饭怎么样"], KF, USER, "mid-eval")
     assert "还没有饮食记录" not in reply
-    assert reply != QA_HOLD_ACK
+    assert reply != qa_hold_ack()
     assert "已转达" not in reply
 
 
 # ---------- 回执：谁、建没建单、大约何时 ----------
 
 def test_receipt_only_claims_a_verified_target_and_configured_window(monkeypatch):
-    assert handoff_reply_window() == "一个工作日"
-    ack = hold_ack()
+    assert handoff_reply_window() is None
+    ack = qa_hold_ack()
     assert "已转达您的顾问" in ack
-    assert "一个工作日" in ack
+    assert "一个工作日" not in ack
+    assert "顾问看到后会回复您" in ack
     assert "请稍候" not in ack
     assert receipt_for(advisor_userid="adv_1", alert_created=False) is None
-    assert receipt_for(advisor_userid=None, alert_created=False) is None
+    assert receipt_for(advisor_userid=None, alert_created=True) is None
+    assert receipt_for(advisor_userid="", alert_created=True) is None
     named = receipt_for(advisor_userid="adv_1", alert_created=True)
     assert "您的顾问" in named and "人工客服" not in named
-    desk = receipt_for(advisor_userid="", alert_created=True)
-    assert "已转达人工客服" in desk and "您的顾问" not in desk
-    escalated = escalate_reply()
-    assert "已转达您的顾问" in escalated and "一个工作日" in escalated
+    symptom = receipt_for(
+        advisor_userid="adv_1", alert_created=True, include_window=False)
+    assert "一个工作日" not in symptom
 
     monkeypatch.setenv("HANDOFF_REPLY_WINDOW", "两个小时")
     assert handoff_reply_window() == "两个小时"
-    live = hold_ack()
+    live = qa_hold_ack()
     assert "两个小时" in live and "一个工作日" not in live
+    still_symptom = receipt_for(
+        advisor_userid="adv_1", alert_created=True, include_window=False)
+    assert "两个小时" not in still_symptom
     decision = decide_client_send(
-        gate_action="allow", intent="qa", qa_subtype="lifestyle", alerts=[],
+        gate_action="allow", intent="qa", qa_subtype="lifestyle",
+        alerts=["ESCALATE_HANDOFF"],
         reply="这周读数一直往上走。", service_mode="advisor_bound",
-        needs_human=True)
+        needs_human=True, advisor_userid="adv_1")
     assert decision.mode == "hold"
     assert "两个小时" in decision.client_reply
     assert "您的顾问" in decision.client_reply
     assert "请稍候" not in decision.client_reply
+    critical = gate_templates.CRITICAL_HYPOGLYCEMIA_A
+    assert "两个小时" not in critical
+    assert "一个工作日" not in gate_templates.REDLINE_EMERGENCY_REPLY
+
+
+def test_stop_med_beats_the_record_half(monkeypatch):
+    """药名加能不能停：整句走用药红线，不回答打卡那一半。"""
+    from shared.constants.redlines import asks_about_drug
+    ask = "今天二甲双胍吃了吗，能停吗"
+    assert asks_about_drug(ask) is True
+    assert parse_record_lookup(ask) is None
+    assert parse_record_lookup("昨天二甲双胍吃了吗") is not None
+    pipe, stub, _kf = _pipe(monkeypatch, bound=True)
+    _save(raw="二甲双胍吃了", extracted=ExtractedData(adherence="yes"))
+    reply = pipe._reply([ask], KF, USER, "mid-stop")
+    assert reply == gate_templates.REDLINE_DRUG_REPLY
+    assert "二甲双胍吃了" not in reply
+    assert "已服" not in reply
+    assert stub.calls == 1
+
+
+def test_relative_meal_is_not_answered_from_the_customer(monkeypatch):
+    """「老公昨天晚饭」先走模型，再按亲属档。不拿客户自己的那餐来答。"""
+    foods = "紫米饭、肠粉或米皮卷"
+    pipe, stub, _kf = _pipe(monkeypatch, bound=True)
+    _meal(when=_yesterday_noon_naive())
+    ask = "我老公昨天晚饭吃了什么"
+    assert pipe._pre_dispatch(KF, USER, ask, "rel-pre") is False
+    reply = pipe._reply([ask], KF, USER, "rel-none")
+    assert stub.calls == 1
+    assert foods not in reply
+    assert "约520大卡" not in reply
+    assert "还没有「老公」的档案" in reply
+    assert "不会用您自己的饮食记录" in reply
+
+    s = db.get_session()
+    try:
+        ClientRepository(s).upsert_relative_archive(
+            USER, relation="丈夫", name="老王")
+    finally:
+        s.close()
+    matched = pipe._reply([ask], KF, USER, "rel-one")
+    assert foods not in matched
+    assert "老王" in matched
+    assert "没有饮食记录" in matched
+    assert stub.calls == 2
+
+    s = db.get_session()
+    try:
+        ClientRepository(s).upsert_relative_archive(
+            USER, relation="丈夫", name="老李")
+    finally:
+        s.close()
+    ambiguous = pipe._reply([ask], KF, USER, "rel-many")
+    assert foods not in ambiguous
+    assert "哪一位" in ambiguous
+    assert "老王" not in ambiguous or "不止一位" in ambiguous
+
+
+def test_advice_seeking_is_not_a_pre_model_lookup(monkeypatch):
+    pipe, stub, _kf = _pipe(monkeypatch, bound=True)
+    _meal(when=_yesterday_noon_naive())
+    reply = pipe._reply(["晚饭吃了什么比较好"], KF, USER, "adv-1")
+    assert stub.calls == 1
+    assert "紫米饭" not in reply
+    assert reply == "模型不该替代码回答记录在不在。"
+    sugar = pipe._reply(["早餐吃了什么能降糖"], KF, USER, "adv-2")
+    assert stub.calls == 2
+    assert "还没有饮食记录" not in sugar
 
 
 def test_needs_human_prompt_names_cases_without_canned_replies():

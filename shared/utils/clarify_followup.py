@@ -257,6 +257,21 @@ def should_recritique_recent_meal(text: str) -> bool:
     )
 
 
+# 餐评词表故意不含胃疼，避免「这顿饭怎么样」被症状词拦下。
+# 顾问暂缓这条路径单独认，纯「我胃疼」在模型漏标时仍交给有顾问的客户。
+_HOLD_STOMACH = re.compile(r"胃疼|胃痛")
+
+
+def symptom_for_advisor_hold(text: str, output=None) -> bool:
+    """要不要按症状交给顾问：症状词、胃疼，或模型抽出的症状/危急读数。"""
+    from shared.utils.utterance_safety import symptom_topic
+    if symptom_topic(text or ""):
+        return True
+    if _HOLD_STOMACH.search(text or ""):
+        return True
+    return extracted_symptom_or_critical(output)
+
+
 def extracted_symptom_or_critical(output) -> bool:
     """理解层抽出了症状，或抽出了危急指标。
 

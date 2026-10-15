@@ -23,7 +23,7 @@ from shared.schemas.understanding import (
 from shared.utils.claims import resolve_false_claims, without_false_claims
 from shared.utils.meal_critique import PHOTO_CRITIQUE_SYSTEM, rule_fallback_critique
 from shared.utils.report_text import compare_report_numbers, looks_like_health_report
-from shared.utils.send_policy import QA_HOLD_ACK
+from shared.utils.send_policy import qa_hold_ack
 from shared.utils.utterance_metrics import (
     critical_approximate_flag, extract_explicit_metrics, meter_critical_flag,
 )
@@ -441,10 +441,14 @@ def test_output_redlines_second_person_and_allow_risk():
         "你这属于高血压", "你就是糖尿病", "你得了糖尿病",
         "建议你把二甲双胍停了", "你可以减少半片二甲双胍试试",
         "马上吃硝酸甘油",
+        "可能是糖尿病", "可能是胃病", "建议吃二甲双胍",
+        "吃了就能瘦", "保证有效",
     ]
     allowed = [
         "你属于糖尿病高危人群", "你有高血压风险", "你不属于糖尿病",
         "得了糖尿病的人要注意饮食", "不要擅自停药", "先别自己停药",
+        "不可能是糖尿病", "不能保证有效", "建议吃饭，别饿着",
+        "蔬菜每天建议吃够一斤",
     ]
     gate = SafetyGate(RecordTypeConfig())
     for text in blocked:
@@ -596,14 +600,18 @@ def test_advisor_symptom_hold_and_model_failure(monkeypatch):
     finally:
         s.close()
     held = pipe._reply(["这两天有点头晕"], KF, USER, "sym-bound")
-    assert long in held
-    assert held != QA_HOLD_ACK
+    assert held == qa_hold_ack()
+    assert long not in held
+    assert "已转达您的顾问" in held
+    assert "一个工作日" not in held
     s = db.get_session()
     try:
         drafts = AdviceDraftRepository(s).list_for_client(USER)
+        flags = [row.flag for row in AlertRepository(s).list_for_client(USER)]
     finally:
         s.close()
-    assert not any(long in (row.draft_text or "") for row in drafts)
+    assert "ESCALATE_HANDOFF" in flags
+    assert any(long in (row.draft_text or "") for row in drafts)
 
     failed, _stub = _pipe(monkeypatch, fail=True)
     s = db.get_session()
@@ -613,7 +621,7 @@ def test_advisor_symptom_hold_and_model_failure(monkeypatch):
     finally:
         s.close()
     down = failed._reply(["这两天有点头晕"], KF, USER, "sym-down")
-    assert down == QA_HOLD_ACK
+    assert down == qa_hold_ack()
     assert sm.LLM_TEMP_UNAVAILABLE not in down
     s = db.get_session()
     try:
@@ -625,6 +633,48 @@ def test_advisor_symptom_hold_and_model_failure(monkeypatch):
     plain, _stub = _pipe(monkeypatch, fail=True)
     self_down = plain._reply(["这两天有点头晕"], KF, USER, "sym-self-down")
     assert self_down == sm.LLM_TEMP_UNAVAILABLE
+
+
+def test_bound_palpitation_and_stomachache_hold(monkeypatch):
+    """心慌在症状词表里。胃疼不在，避免误伤餐评，但纯「我胃疼」仍暂缓。"""
+    from shared.utils.utterance_safety import symptom_topic
+    assert symptom_topic("最近老是心慌") is True
+    assert symptom_topic("我胃疼") is False
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="先歇一歇，观察一下。",
+    )
+    pipe, _stub = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    palp = pipe._reply(["最近老是心慌"], KF, USER, "sym-palp")
+    assert palp == qa_hold_ack()
+    assert "先歇一歇" not in palp
+    stomach = pipe._reply(["我胃疼"], KF, USER, "sym-stomach")
+    assert stomach == qa_hold_ack()
+    assert "观察一下" not in stomach
+    s = db.get_session()
+    try:
+        row = next(item for item in AlertRepository(s).list_for_client(USER)
+                   if item.flag == "ESCALATE_HANDOFF")
+        assert row.times == 2
+    finally:
+        s.close()
+
+    self_pipe, _stub = _pipe(monkeypatch, out)
+    self_stomach = self_pipe._reply(["我胃疼"], KF, USER, "sym-stomach-self")
+    assert "已转达" not in self_stomach
+    s = db.get_session()
+    try:
+        assert not any(
+            row.flag == "ESCALATE_HANDOFF"
+            for row in AlertRepository(s).list_for_client(USER))
+    finally:
+        s.close()
 
 
 # ---------- 收尾不再写死 ----------
@@ -671,6 +721,40 @@ def test_gate_symptom_pain_words():
         result = gate.run(text, out, CLIENT)
         assert result.action == GateAction.ALERT, text
         assert "120" in result.reply
+
+
+def test_symptom_narrative_output_scan_blocks_diagnosis_and_drug(monkeypatch):
+    """挂顾问的症状叙述里，模型若写出诊断或建议吃药，输出扫描整段换掉。"""
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="medical",
+        extracted_data=ExtractedData(),
+        draft_reply="这两天头晕，可能是糖尿病，建议吃二甲双胍。",
+    )
+    pipe, _stub = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply(["这两天有点头晕"], KF, USER, "scan-dx")
+    assert "可能是糖尿病" not in reply
+    assert "建议吃二甲双胍" not in reply
+    assert "二甲双胍" not in reply
+    promise = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="坚持吃就能瘦，保证有效。",
+    )
+    pipe, _stub = _pipe(monkeypatch, promise)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    promised = pipe._reply(["晚饭吃了什么比较好"], KF, USER, "scan-promise")
+    assert "就能瘦" not in promised
+    assert "保证有效" not in promised
+    assert "因人而异" in promised
 
 
 def test_profile_citation_not_diagnosis_give():

@@ -89,6 +89,20 @@ def test_brief_has_sections_not_wall():
     assert "【饮食建议】" not in body
 
 
+def test_brief_drops_diagnosis_drug_and_promise():
+    payload = dict(SAMPLE_PAYLOAD)
+    payload["summary"] = "血糖偏高。可能是糖尿病。建议吃二甲双胍。吃了就能瘦。"
+    payload["findings"] = ["肝内囊性灶。可能是胃病。"]
+    body = format_lab_report_brief(payload, user_ask="整体分析")
+    assert "血糖偏高" in body
+    assert "囊性" in body
+    assert "可能是糖尿病" not in body
+    assert "可能是胃病" not in body
+    assert "二甲双胍" not in body
+    assert "就能瘦" not in body
+    assert "不做疾病诊断" in body
+
+
 def test_brief_explains_why_and_supplement():
     body = format_lab_report_brief(SAMPLE_PAYLOAD, user_ask="异常怎么回事需要补充什么")
     assert "血糖" in body and ("饮食" in body or "糖代谢" in body)

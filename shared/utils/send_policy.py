@@ -3,21 +3,25 @@
 转人工只由三件事决定：代码红线/硬闸、模型的 needs_human、客户原文点名转人工。
 挂了顾问不再因为 qa_subtype 是 lifestyle 或 medical 就整段改成「已转达」。
 记录在不在由代码查库，即使模型标成问答也不暂缓。
+症状是代码硬闸：已经建了转交告警、并且有绑定顾问时，才换成无时效回执。
+没建单就不说已经转达。回复时限在调用时读取，默认不承诺。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from ai_platform.safety_gate.gate import GateAction
-from shared.constants.service_mode import MODE_ADVISOR_BOUND, normalize_service_mode
-from shared.utils.handoff_copy import hold_ack
-
-# 已挂顾问且这一轮真的建了转交（needs_human / 点名转人工）时发给客户。
-# 谁和大约何时回复由 handoff_copy 按代码核实的事实来写。
-QA_HOLD_ACK = hold_ack()
+from shared.utils.handoff_copy import receipt_for
 
 # 通识短答直发字数上限（超出截断并提示可再问）
 _LIFESTYLE_MAX_CHARS = 280
+
+
+def qa_hold_ack(*, include_window: bool = True) -> str:
+    """普通转交回执。调用时读回复时限。没有建单的路径不要用这句。"""
+    text = receipt_for(
+        advisor_userid="bound", alert_created=True, include_window=include_window)
+    return text or ""
 
 
 @dataclass
@@ -36,6 +40,16 @@ def _shorten(text: str, limit: int = _LIFESTYLE_MAX_CHARS) -> str:
     return cut + "…若需要更细的个性化安排，可再问顾问。"
 
 
+def _handoff_receipt(alerts: list[str], advisor_userid: str | None, *,
+                     include_window: bool) -> str | None:
+    """这一轮告警里已经有转交、并且账号非空，才给出可以发给客户的回执。"""
+    if "ESCALATE_HANDOFF" not in (alerts or []):
+        return None
+    return receipt_for(
+        advisor_userid=advisor_userid, alert_created=True,
+        include_window=include_window)
+
+
 def decide_client_send(*, gate_action: str, intent: str | None,
                        alerts: list[str] | None, reply: str,
                        qa_subtype: str | None = None,
@@ -43,26 +57,26 @@ def decide_client_send(*, gate_action: str, intent: str | None,
                        preserve_full: bool = False,
                        symptom_topic: bool = False,
                        needs_human: bool = False,
-                       record_lookup: bool = False) -> SendDecision:
-    """根据闸门动作、意图与服务模式决定是否对客户直出。
+                       record_lookup: bool = False,
+                       advisor_userid: str | None = None) -> SendDecision:
+    """根据闸门动作、意图与是否真的建单决定是否对客户直出。
 
-    symptom_topic 仍由调用方传入，但不再单独暂缓。
-    顾问接手只看 needs_human（以及更早的红线/点名转人工）。
+    symptom_topic 由调用方算好（症状词、胃疼，或模型抽出的症状）。
+    服务模式本身不决定暂缓；没有顾问账号、或这一轮没落下转交告警，就不说已转达。
     """
     alerts = alerts or []
     reply = reply or ""
-    bound = normalize_service_mode(service_mode) == MODE_ADVISOR_BOUND
-    _ = symptom_topic
+    _ = service_mode
 
-    # 危急 / 转人工 → 必须直出
+    # 危急 / 转人工 → 必须直出。这些模板不附回复时限。
     if gate_action in (GateAction.ALERT.value, GateAction.TRANSFER_HUMAN.value):
         return SendDecision("send", reply, False)
     if gate_action == GateAction.REPLACE_REPLY.value:
-        # 档案不完备科普：自用可直发；已挂顾问 → 建议类 hold（补档链仍可进草稿）
+        # 档案不完备：科普直出。只有这一轮另外真的建了转交，才换成回执。
         if "PROFILE_INCOMPLETE" in alerts and not record_lookup:
-            if bound:
-                return SendDecision(
-                    "hold", hold_ack(), True, draft_text=reply)
+            handed = _handoff_receipt(alerts, advisor_userid, include_window=True)
+            if handed:
+                return SendDecision("hold", handed, True, draft_text=reply)
             return SendDecision(
                 "send", _shorten(reply), True, draft_text=reply)
         # 其余 REPLACE 为红线话术 → 直出
@@ -80,11 +94,20 @@ def decide_client_send(*, gate_action: str, intent: str | None,
     if record_lookup and gate_action == GateAction.ALLOW.value and reply.strip():
         return SendDecision("send", reply.strip(), False)
 
-    # 模型要求顾问接手，且已经挂了顾问：问答/闲聊改成转交回执，草稿留给顾问。
-    # 打卡回执（input）仍直出，告警另外落，不把「已记下」换成这句。
-    if (needs_human and bound and gate_action == GateAction.ALLOW.value
+    # 症状硬闸：回执不带回复时限。没建单就照常把模型的话发出去。
+    if (symptom_topic and gate_action == GateAction.ALLOW.value
             and intent in ("qa", "chat", "escalate")):
-        return SendDecision("hold", hold_ack(), True, draft_text=reply)
+        handed = _handoff_receipt(alerts, advisor_userid, include_window=False)
+        if handed:
+            return SendDecision("hold", handed, True, draft_text=reply)
+
+    # 模型要求顾问接手，且这一轮已经落下转交告警：问答/闲聊改成回执。
+    # 打卡回执（input）仍直出，告警另外落，不把「已记下」换成这句。
+    if (needs_human and gate_action == GateAction.ALLOW.value
+            and intent in ("qa", "chat", "escalate")):
+        handed = _handoff_receipt(alerts, advisor_userid, include_window=True)
+        if handed:
+            return SendDecision("hold", handed, True, draft_text=reply)
 
     # 放行：lifestyle / medical 都直出，不再按服务模式整段暂缓
     if intent == "qa":

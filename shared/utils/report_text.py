@@ -433,6 +433,30 @@ def _supplement_lines(payload: dict, flagged: list[dict],
     return lines[:6]
 
 
+def _drop_clinical_clauses(text: str) -> str:
+    """摘要和影像结论里的诊断、用药、疗效保证整句拿掉，不改其余读数。"""
+    from shared.constants.redlines import (
+        gives_diagnosis, gives_drug_advice, promises_effect,
+    )
+    parts = re.split(r"([。！？\n])", text or "")
+    kept: list[str] = []
+    index = 0
+    while index < len(parts):
+        body = parts[index]
+        delim = parts[index + 1] if index + 1 < len(parts) else ""
+        blob = body + delim
+        if body.strip() and (
+                gives_diagnosis(blob) or gives_drug_advice(blob)
+                or promises_effect(blob)):
+            index += 2
+            continue
+        kept.append(body)
+        if delim:
+            kept.append(delim)
+        index += 2
+    return "".join(kept).strip()
+
+
 def format_lab_report_brief(payload: dict | None, *,
                             user_ask: str = "") -> str:
     """用草稿/挂起包拼企微分段整体解读（模板路径，无 LLM）。
@@ -442,7 +466,7 @@ def format_lab_report_brief(payload: dict | None, *,
     """
     payload = payload or {}
     lines: list[str] = []
-    summary = (payload.get("summary") or "").strip()
+    summary = _drop_clinical_clauses((payload.get("summary") or "").strip())
     who_bits = [x for x in [
         str(payload.get("patient_name") or "").strip(),
         (f'{payload.get("age")}岁' if payload.get("age") is not None else ""),
@@ -485,8 +509,11 @@ def format_lab_report_brief(payload: dict | None, *,
         lines.append("")
         lines.append(f"【指标】已核对 {len(metrics)} 项（未见明确偏高/偏低标记）。")
 
-    findings = [str(f).strip() for f in (payload.get("findings") or [])
-                if str(f).strip()]
+    findings = []
+    for raw in (payload.get("findings") or []):
+        cleaned = _drop_clinical_clauses(str(raw).strip())
+        if cleaned:
+            findings.append(cleaned)
     if findings:
         lines.append("")
         lines.append("【影像】")

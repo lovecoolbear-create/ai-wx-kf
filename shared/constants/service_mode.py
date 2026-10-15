@@ -13,3 +13,17 @@ def normalize_service_mode(value: str | None) -> str:
 
 def is_advisor_bound(mode: str | None) -> bool:
     return normalize_service_mode(mode) == MODE_ADVISOR_BOUND
+
+
+def client_has_advisor(client) -> bool:
+    """有绑定顾问账号才算有人接。只标了顾问模式、账号是空的，不算。
+
+    旧的调用方没带 bound_advisor_userid（字段为 None）时，仍看服务模式。
+    管道会显式传入空串，空串就是没有顾问。
+    """
+    if client is None:
+        return False
+    userid = getattr(client, "bound_advisor_userid", None)
+    if userid is not None:
+        return bool(str(userid).strip())
+    return is_advisor_bound(getattr(client, "service_mode", None))
