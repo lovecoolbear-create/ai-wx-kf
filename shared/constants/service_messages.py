@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import re
+
 # 授权文本版本：已授权客户按版本留痕，文本重大变更后需重新授权
 CONSENT_VERSION = "v1.0"
 
@@ -19,7 +21,8 @@ NOTICE_ASK_PATTERNS = [
     r"隐私(政策|说明)?",
 ]
 
-# AI 身份询问 / 找人工（S16：授权前也必须如实回答）
+# AI 身份询问（S16：授权前也必须如实回答）。
+# 「转人工 / 人工客服」不在这里短路。原文点名要人时，代码把 needs_human 设上。
 IDENTITY_ASK_PATTERNS = [
     r"你是真人",
     r"你是人[类吗]?$",
@@ -28,9 +31,52 @@ IDENTITY_ASK_PATTERNS = [
     r"人工智能",
     r"是不是(真人|机器人|ai)",
     r"谁在.{0,4}(说话|聊天|服务|回复)",
-    r"转人工",
-    r"人工(客服|服务|接待)",
 ]
+
+# 客户原文点名要人。身份短路不认这些；管道在模型漏标时把 needs_human 设上。
+# 模型旗标仍是主判断。词表只兜这几句，不用再按句子打补丁。
+_HUMAN_TERM_RE = re.compile(
+    r"转人工|人工客服|人工服务|人工接待|找真人|真人客服|要人工|找.?人工"
+)
+# 长的放前面，免得「不需要」只被看成「不要」。
+_HUMAN_NEGATIONS = (
+    "不需要", "没必要", "暂时不", "不用", "不要", "无需", "先不", "别",
+)
+# 否定词和要人用语之间最多隔几个字（你、给我，或一个逗号）。
+_HUMAN_NEGATION_GAP = 4
+
+
+def explicit_human_request(text: str) -> bool:
+    """原文是否在要求转给真人。
+
+    用语前面几个字里有否定（不用、不要、不需要、别、无需、没必要、先不、暂时不）
+    就不算要求。否定写在后面的仍算。
+    """
+    blob = text or ""
+    return any(
+        not _human_term_negated(blob, match.start())
+        for match in _HUMAN_TERM_RE.finditer(blob)
+    )
+
+
+def _human_term_negated(text: str, term_start: int) -> bool:
+    """否定词落在用语开头之前的几个字里，或跨进用语开头（如「不要人工」）。"""
+    window = text[max(0, term_start - (_HUMAN_NEGATION_GAP + 3)):term_start]
+    for neg in _HUMAN_NEGATIONS:
+        idx = window.rfind(neg)
+        if idx < 0:
+            continue
+        gap = len(window) - (idx + len(neg))
+        if gap <= _HUMAN_NEGATION_GAP:
+            return True
+    for neg in _HUMAN_NEGATIONS:
+        for overlap in range(1, len(neg)):
+            neg_start = term_start - (len(neg) - overlap)
+            if neg_start < 0 or neg_start >= term_start:
+                continue
+            if text.startswith(neg, neg_start):
+                return True
+    return False
 
 CONSENT_NOTICE = (
     "【服务告知与授权】\n"

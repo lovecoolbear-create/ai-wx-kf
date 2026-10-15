@@ -763,7 +763,7 @@ def test_self_use_identity_does_not_promise_a_nutritionist(monkeypatch):
     out = UnderstandingOutput(
         intent="chat", extracted_data=ExtractedData(), draft_reply="不该用到")
     pipe = _pipe(monkeypatch, out)
-    assert pipe._pre_dispatch(KF, USER, "能帮我转人工吗") is True
+    assert pipe._pre_dispatch(KF, USER, "你是机器人吗") is True
     sent = pipe.kf.sent[-1]
     assert sent == sm.AI_IDENTITY_REPLY_SELF
     assert "营养师会在工作时间回复您" not in sent
@@ -774,9 +774,40 @@ def test_self_use_identity_does_not_promise_a_nutritionist(monkeypatch):
         ClientRepository(s).bind_advisor(USER, KF, "adv_1")
     finally:
         s.close()
-    assert pipe._pre_dispatch(KF, USER, "能帮我转人工吗") is True
+    assert pipe._pre_dispatch(KF, USER, "你是机器人吗") is True
     assert pipe.kf.sent[-1] == sm.AI_IDENTITY_REPLY
     assert "营养师会在工作时间回复您" in pipe.kf.sent[-1]
+
+
+def test_transfer_request_reaches_the_model_flag(monkeypatch):
+    """「转人工」不再被身份关键词短路。有顾问才落升级告警。"""
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="已为您转交营养师。",
+        risk_flags=["NONE"],
+        needs_human=True,
+        needs_human_reason="客户要转人工",
+    )
+    pipe = _pipe(monkeypatch, out)
+    assert pipe._pre_dispatch(KF, USER, "能帮我转人工吗") is False
+    reply = pipe._reply(["能帮我转人工吗"], KF, USER, "ask-human-self")
+    assert reply == gate_templates.NO_ASSIGNED_ADVISOR
+    assert "转交" not in reply
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
+
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    bound = pipe._reply(["能帮我转人工吗"], KF, USER, "ask-human-bound")
+    assert bound == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert bound != QA_HOLD_ACK
+    assert sm.CHAT_OFFTOPIC_REPLY not in bound
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
+    row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
+    assert "客户要转人工" in (row.detail or "")
 
 
 def test_hold_ack_unchanged_and_failure_still_saves_draft(monkeypatch):
@@ -844,16 +875,20 @@ def test_self_use_controlled_topic_does_not_promise_transfer(monkeypatch):
         CONTROLLED_NO_TRANSFER, CONTROLLED_TOPIC_HANDOFF,
     )
     assert reply == CONTROLLED_NO_TRANSFER
+    assert "1999" not in reply
+    assert "全额退费" not in reply
     assert "转接" not in reply
-    assert "营养师" not in reply
+    assert "还没有指定顾问" not in reply
     assert not any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
+    assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
 
 
-def test_advisor_bound_controlled_defer_raises_alert(monkeypatch):
+def test_advisor_bound_keyword_alone_does_not_open_handoff(monkeypatch):
+    """退费关键词不再建单。无知识命中只把不能确认放进草稿。"""
     out = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
         extracted_data=ExtractedData(),
-        draft_reply="我们是可以退费的哦",
+        draft_reply="7天无理由全额退费，1999元，保证有效",
         risk_flags=["NONE"])
     pipe = _pipe(monkeypatch, out)
     s = db.get_session()
@@ -863,15 +898,18 @@ def test_advisor_bound_controlled_defer_raises_alert(monkeypatch):
         s.close()
     reply = pipe._reply(["你们退费政策怎么算"], KF, USER, "fee-bound")
     from ai_platform.generate.generator import CONTROLLED_DEFER, CONTROLLED_TOPIC_HANDOFF
-    # 挂了顾问：客户看到的是已经落草稿的转达短回执，转接正文在顾问草稿里。
     assert reply == QA_HOLD_ACK
-    assert any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
+    assert not any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
+    assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
     s = db.get_session()
     try:
         drafts = AdviceDraftRepository(s).list_for_client(USER)
     finally:
         s.close()
-    assert any(CONTROLLED_DEFER in (row.draft_text or "") for row in drafts)
+    from ai_platform.generate.generator import CONTROLLED_NO_TRANSFER
+    assert any(CONTROLLED_NO_TRANSFER in (row.draft_text or "") for row in drafts)
+    assert not any("1999" in (row.draft_text or "") for row in drafts)
+    assert not any(CONTROLLED_DEFER in (row.draft_text or "") for row in drafts)
 
 
 def _handoff_flags():
@@ -896,14 +934,14 @@ def test_meal_critique_preserve_full_still_raises_model_handoff(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-critique")
-    assert _handoff_flags() == [MODEL_HANDOFF]
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     assert "看清楚了" in reply
     assert "转交" in reply
     assert reply != QA_HOLD_ACK
 
 
-def test_held_draft_does_not_add_model_handoff(monkeypatch):
-    """顾问暂缓已经把草稿留下，不再另开一条 MODEL_HANDOFF。"""
+def test_held_draft_and_needs_human_are_one_handoff_alert(monkeypatch):
+    """顾问暂缓草稿照旧。needs_human 再落一条 ESCALATE_HANDOFF，不另起旗标。"""
     out = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
         extracted_data=ExtractedData(),
@@ -919,7 +957,7 @@ def test_held_draft_does_not_add_model_handoff(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-hold")
-    assert MODEL_HANDOFF not in _handoff_flags()
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     assert reply == QA_HOLD_ACK
     s = db.get_session()
     try:
@@ -944,7 +982,9 @@ def test_needs_human_without_advisor_makes_no_promise(monkeypatch):
     assert "转交" not in reply
     assert "人工回复" not in reply
     assert "营养师" not in reply
+    assert "还没有指定顾问" in reply
     assert MODEL_HANDOFF not in _handoff_flags()
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
 
 
 def test_needs_human_false_strips_model_handoff_sentence(monkeypatch):
@@ -959,7 +999,9 @@ def test_needs_human_false_strips_model_handoff_sentence(monkeypatch):
     reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-false")
     assert "粗粮" in reply
     assert "转交" not in reply
+    assert "还没有指定顾问" not in reply
     assert MODEL_HANDOFF not in _handoff_flags()
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
 
 
 def test_needs_human_does_not_override_hard_gates(monkeypatch):
@@ -977,6 +1019,7 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
     assert pipe._reply(["血糖2.8"], KF, USER, "nh-crit") == (
         gate_templates.CRITICAL_HYPOGLYCEMIA_A)
     assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
     assert "CRITICAL_HYPOGLYCEMIA" in _handoff_flags()
 
     escalate = UnderstandingOutput(
@@ -993,6 +1036,7 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
     assert pipe._reply(["想问问这个情况"], KF, USER, "nh-esc") == (
         gate_templates.ESCALATE_HANDOFF_REPLY)
     assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert _handoff_flags().count("ESCALATE_HANDOFF") == 1
 
     transfer = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
@@ -1013,6 +1057,7 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
     assert pipe._reply(["能不能吃鱼油"], KF, USER, "nh-drug") == (
         gate_templates.DRUG_CONFLICT_TRANSFER_REPLY)
     assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
     assert "DRUG_CONFLICT_TRANSFER" in _handoff_flags()
 
     symptom = UnderstandingOutput(
@@ -1026,8 +1071,10 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
         ClientRepository(s).bind_advisor(USER, KF, "adv_1")
     finally:
         s.close()
-    assert pipe._reply(["这两天有点头晕"], KF, USER, "nh-sym") == QA_HOLD_ACK
+    symptom_reply = pipe._reply(["这两天有点头晕"], KF, USER, "nh-sym")
+    assert symptom_reply == QA_HOLD_ACK
     assert "MODEL_HANDOFF" not in _handoff_flags()
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
 
 
 def test_controlled_topic_and_needs_human_raise_one_handoff_alert(monkeypatch):
@@ -1047,7 +1094,8 @@ def test_controlled_topic_and_needs_human_raise_one_handoff_alert(monkeypatch):
         s.close()
     pipe._reply(["你们退费政策怎么算"], KF, USER, "nh-dedupe")
     from ai_platform.generate.generator import CONTROLLED_TOPIC_HANDOFF
-    assert _handoff_flags() == [CONTROLLED_TOPIC_HANDOFF]
+    assert CONTROLLED_TOPIC_HANDOFF not in _handoff_flags()
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
 
 
 def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
@@ -1077,10 +1125,250 @@ def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(["随便聊一句"], KF, USER, "nh-composer")
-    assert _handoff_flags() == [MODEL_HANDOFF]
-    row = next(item for item in _alerts() if item.flag == MODEL_HANDOFF)
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
+    row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
     assert "终审要顾问看" in (row.detail or "")
     assert "转交" in reply
+
+
+def _chat_ask(monkeypatch, *, needs_human: bool, text: str, reason: str = ""):
+    out = UnderstandingOutput(
+        intent="chat",
+        extracted_data=ExtractedData(),
+        draft_reply="已为您转交营养师。",
+        risk_flags=["NONE"],
+        needs_human=needs_human,
+        needs_human_reason=reason,
+    )
+    pipe = _pipe(monkeypatch, out)
+    assert pipe._pre_dispatch(KF, USER, text) is False
+    return pipe
+
+
+def test_chat_flagged_self_use_is_not_offtopic(monkeypatch):
+    text = "能帮我转人工吗"
+    pipe = _chat_ask(
+        monkeypatch, needs_human=True, text=text, reason="客户要转人工")
+    reply = pipe._reply([text], KF, USER, "chat-flag-self")
+    assert reply == gate_templates.NO_ASSIGNED_ADVISOR
+    assert sm.CHAT_OFFTOPIC_REPLY not in reply
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
+
+
+def test_chat_missed_self_use_still_refuses_transfer(monkeypatch):
+    text = "我想找真人"
+    pipe = _chat_ask(monkeypatch, needs_human=False, text=text)
+    reply = pipe._reply([text], KF, USER, "chat-miss-self")
+    assert reply == gate_templates.NO_ASSIGNED_ADVISOR
+    assert sm.CHAT_OFFTOPIC_REPLY not in reply
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
+
+
+def test_chat_flagged_advisor_bound_uses_escalation_template(monkeypatch):
+    text = "转人工客服"
+    pipe = _chat_ask(
+        monkeypatch, needs_human=True, text=text, reason="客户要转人工")
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply([text], KF, USER, "chat-flag-bound")
+    assert reply == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert sm.CHAT_OFFTOPIC_REPLY not in reply
+    assert reply != QA_HOLD_ACK
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
+    row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
+    assert "客户要转人工" in (row.detail or "")
+
+
+def test_explicit_human_request_ignores_nearby_negation():
+    assert sm.explicit_human_request("不用转人工，我自己看看就行") is False
+    assert sm.explicit_human_request("不需要人工客服，你帮我看看早餐") is False
+    for negated in (
+        "不要转人工",
+        "别找真人",
+        "无需人工接待",
+        "没必要转人工",
+        "先不找人工",
+        "暂时不找真人",
+        "不用找个人工",
+        "不需要真人客服",
+        "别给我转人工",
+    ):
+        assert sm.explicit_human_request(negated) is False, negated
+    for asking in (
+        "能帮我转人工吗",
+        "能找个人工吗",
+        "我要真人客服",
+        "我要人工",
+        "请转人工接待",
+        "先不用早餐。请帮我转人工",
+    ):
+        assert sm.explicit_human_request(asking) is True, asking
+
+
+def test_negated_transfer_does_not_fake_a_handoff(monkeypatch):
+    """「不用转人工」不是点名要人。已挂顾问也不建单，不说已经通知。"""
+    text = "不用转人工，我自己看看就行"
+    out = UnderstandingOutput(
+        intent="chat",
+        extracted_data=ExtractedData(),
+        draft_reply="好的，您先自己看。",
+        risk_flags=["NONE"],
+        needs_human=False,
+    )
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply([text], KF, USER, "neg-transfer")
+    assert "已通知对方" not in reply
+    assert reply != gate_templates.ESCALATE_HANDOFF_REPLY
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
+
+
+def test_negated_human_request_keeps_breakfast_answer(monkeypatch):
+    """「不需要人工客服」后面的早餐问题仍按问答走，不换成升级模板，不多开一张单。"""
+    text = "不需要人工客服，你帮我看看早餐"
+    out = UnderstandingOutput(
+        intent="qa",
+        qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="早餐可以换粗粮。",
+        risk_flags=["NONE"],
+        needs_human=False,
+    )
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply([text], KF, USER, "neg-breakfast")
+    assert reply == QA_HOLD_ACK
+    assert reply != gate_templates.ESCALATE_HANDOFF_REPLY
+    assert "已通知对方" not in reply
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
+    s = db.get_session()
+    try:
+        drafts = AdviceDraftRepository(s).list_for_client(USER)
+    finally:
+        s.close()
+    assert any("粗粮" in (row.draft_text or "") for row in drafts)
+
+
+def test_missed_find_a_human_still_opens_one_ticket(monkeypatch):
+    text = "能找个人工吗"
+    pipe = _chat_ask(monkeypatch, needs_human=False, text=text)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply([text], KF, USER, "find-human")
+    assert reply == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert _handoff_flags().count("ESCALATE_HANDOFF") == 1
+
+
+def test_chat_missed_advisor_bound_still_opens_one_ticket(monkeypatch):
+    text = "请给我人工服务"
+    pipe = _chat_ask(monkeypatch, needs_human=False, text=text)
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    reply = pipe._reply([text], KF, USER, "chat-miss-bound")
+    assert reply == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert sm.CHAT_OFFTOPIC_REPLY not in reply
+    assert _handoff_flags().count("ESCALATE_HANDOFF") == 1
+    row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
+    assert "客户明确要求人工" in (row.detail or "")
+
+
+def test_plan_checkin_and_needs_human_keeps_receipt(monkeypatch):
+    """方案打卡窗里的「吃了」仍记依从。needs_human 不换成跑题或升级模板。"""
+    from persistence.repositories import PlanRepository, RecordRepository
+    from shared.utils.adherence import ADH_RECEIPT_YES
+
+    out = UnderstandingOutput(
+        intent="chat",
+        extracted_data=ExtractedData(),
+        draft_reply="",
+        risk_flags=["NONE"],
+        needs_human=True,
+        needs_human_reason="打卡时也想让顾问看",
+    )
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        profile.age = 45
+        profile.gender = "男"
+        s.commit()
+        PlanRepository(s).upsert_active(
+            profile.id, title="控糖营",
+            items=[{"name": "鱼油", "dose": "1粒", "timing": "早餐后", "note": ""}],
+            reminder_script="今天鱼油吃了吗？")
+    finally:
+        s.close()
+    pipe._pending_plan_adherence[(KF, USER)] = {
+        "kind": "plan_adherence", "plan_title": "控糖营",
+    }
+    reply = pipe._reply(["吃了"], KF, USER, "plan-nh-self")
+    assert "已记下" in reply
+    assert ADH_RECEIPT_YES in reply or reply.startswith("好的，已记下")
+    assert sm.CHAT_OFFTOPIC_REPLY not in reply
+    assert reply != gate_templates.ESCALATE_HANDOFF_REPLY
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        rows = RecordRepository(s).list_for_client(profile.id)
+    finally:
+        s.close()
+    assert [row.adherence for row in rows if row.adherence] == ["yes"]
+
+    bound_out = UnderstandingOutput(
+        intent="chat",
+        extracted_data=ExtractedData(),
+        draft_reply="",
+        risk_flags=["NONE"],
+        needs_human=True,
+        needs_human_reason="打卡时也想让顾问看",
+    )
+    bound = _pipe(monkeypatch, bound_out)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        profile.age = 45
+        profile.gender = "男"
+        s.commit()
+        PlanRepository(s).upsert_active(
+            profile.id, title="控糖营",
+            items=[{"name": "鱼油", "dose": "1粒", "timing": "早餐后", "note": ""}],
+            reminder_script="今天鱼油吃了吗？")
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+    finally:
+        s.close()
+    bound._pending_plan_adherence[(KF, USER)] = {
+        "kind": "plan_adherence", "plan_title": "控糖营",
+    }
+    bound_reply = bound._reply(["吃了"], KF, USER, "plan-nh-bound")
+    assert "已记下" in bound_reply
+    assert sm.CHAT_OFFTOPIC_REPLY not in bound_reply
+    assert bound_reply != gate_templates.ESCALATE_HANDOFF_REPLY
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        rows = RecordRepository(s).list_for_client(profile.id)
+    finally:
+        s.close()
+    assert [row.adherence for row in rows if row.adherence] == ["yes"]
 
 
 def test_understand_needs_human_defaults_and_string_false():

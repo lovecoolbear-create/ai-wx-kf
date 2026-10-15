@@ -1059,61 +1059,51 @@ class KfPipeline:
         return reply
 
     def _raise_model_handoff(
-        self, alerts, gate_result, output, profile, user_line: str,
-        open_kfid: str, external_userid: str, text: str, final_reply: str,
+        self, alerts, gate_result, output, profile,
+        open_kfid: str, external_userid: str, text: str,
     ) -> None:
-        """模型 needs_human 且已挂顾问、这条又不会进草稿：落一条 MODEL_HANDOFF。
+        """模型 needs_human 且已挂顾问：在现有升级路径上落一条 ESCALATE_HANDOFF。
 
-        没挂顾问不落告警，转交句留给后面的声称核对删掉。
-        危急、用药冲突、升级仍由代码决定。草稿已经暂缓给顾问时不再另开一条告警。
+        没挂顾问不落告警。危急、用药冲突、代码升级已经有告警时不再另开一条。
+        顾问暂缓草稿可以同时存在，告警仍只这一条。
         """
         if output is None or not getattr(output, "needs_human", False):
             return
         from shared.constants.service_mode import is_advisor_bound
-        from shared.utils.claims import MODEL_HANDOFF, handoff_backed
-        from shared.utils.send_policy import decide_client_send
-        from shared.utils.utterance_safety import symptom_topic
+        from shared.utils.claims import handoff_backed
 
         if not is_advisor_bound(getattr(profile, "service_mode", None)):
             return
         action = getattr(getattr(gate_result, "action", None), "value", "")
-        # 危急告警和用药冲突转人工由代码定调。补档降级仍可以另请顾问接手。
+        # 危急告警和用药冲突由代码定调，模型旗标不能再加一条，也不能关掉它们。
         if action in ("alert", "transfer_human"):
-            return
-        if symptom_topic(user_line or ""):
             return
         if handoff_backed(
                 getattr(gate_result, "alerts", None), advisor_bound=True):
             return
-        qa = None
-        if getattr(output, "qa_subtype", None) is not None:
-            qa = output.qa_subtype.value
-        preserve_full = bool(
-            getattr(output, "reply_lock", None) == "meal_critique"
-            and is_meal_critique(final_reply or "")
-        )
-        held = decide_client_send(
-            gate_action=action or "allow",
-            intent=output.intent.value if getattr(output, "intent", None) else None,
-            alerts=list(getattr(gate_result, "alerts", None) or []),
-            reply=final_reply or "",
-            qa_subtype=qa,
-            service_mode=getattr(profile, "service_mode", None) or "self",
-            preserve_full=preserve_full,
-            symptom_topic=symptom_topic(user_line or ""),
-        )
-        if held.mode == "hold":
-            return
         reason = (getattr(output, "needs_human_reason", "") or "").strip()[:200]
         if not reason:
-            reason = "model_handoff"
+            reason = "needs_human"
+        flag = "ESCALATE_HANDOFF"
         alerts.raise_alerts(
-            open_kfid, external_userid, [MODEL_HANDOFF], [reason], text or "")
+            open_kfid, external_userid, [flag], [reason], text or "")
         flags = gate_result.alerts
         if flags is None:
-            gate_result.alerts = [MODEL_HANDOFF]
-        elif MODEL_HANDOFF not in flags:
-            flags.append(MODEL_HANDOFF)
+            gate_result.alerts = [flag]
+        elif flag not in flags:
+            flags.append(flag)
+
+    @staticmethod
+    def _mark_explicit_human(output, text: str) -> None:
+        """原文点名要人时，把 needs_human 设上。模型漏标也建单。
+
+        已有原因就留着。没有就写一句给告警用的短原因，不写给客户的罐头。
+        """
+        if output is None or not sm.explicit_human_request(text):
+            return
+        output.needs_human = True
+        if not (getattr(output, "needs_human_reason", "") or "").strip():
+            output.needs_human_reason = "客户明确要求人工"
 
     def _rewrite_false_claim_once(self, reply: str, user_text: str) -> str | None:
         """COMPOSER 开着时请终审改一次。关着或失败就交给剥离。"""
@@ -2461,22 +2451,17 @@ class KfPipeline:
                         return KnowledgeRepository(sess).search(q, top_k=3)
                     finally:
                         sess.close()
-                def _raise_controlled_handoff(flag: str) -> None:
-                    alerts.raise_alerts(
-                        open_kfid, external_userid, [flag],
-                        ["controlled_topic_handoff"], text)
-                    if flag not in (gate_result.alerts or []):
-                        gate_result.alerts.append(flag)
-
+                self._mark_explicit_human(result.output, user_line)
                 final_reply = self.generator.generate(
                     user_text=text, gate_result=gate_result,
                     understanding_output=result.output, client=client,
                     knowledge_search=_kb_search, health=health,
-                    history=history,
-                    alert_raiser=_raise_controlled_handoff)
+                    history=history)
+                # 终审若把旗标清掉，原文点名要人仍然算。
+                self._mark_explicit_human(result.output, user_line)
                 self._raise_model_handoff(
-                    alerts, gate_result, result.output, profile, user_line,
-                    open_kfid, external_userid, text, final_reply)
+                    alerts, gate_result, result.output, profile,
+                    open_kfid, external_userid, text)
 
             # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）。
             # 依从没被算进置信度，空草稿常被闸门换成「记饮食还是运动」；
@@ -2621,6 +2606,24 @@ class KfPipeline:
                     out_text,
                     drop_soft_contact=not advisor_bound,
                     keep_template_clauses=keep_templates)
+            # 原文点名要人：挂了顾问发升级模板并只留一条告警；没挂顾问不建空单。
+            # 危急 / 用药冲突 / 代码升级已经定了回复，这里不盖。
+            # 普通 needs_human（方案打卡、餐评、生活方式）不换成这句模板。
+            if (sm.explicit_human_request(user_line)
+                    and result.output is not None
+                    and gate_result.action.value == "allow"):
+                if advisor_bound:
+                    out_text = gate_templates.ESCALATE_HANDOFF_REPLY
+                else:
+                    out_text = gate_templates.NO_ASSIGNED_ADVISOR
+            # 模型要转交、但没挂顾问：不建空单。有正文就留下，并补上没有顾问。
+            # 危急 / 用药冲突 / 升级模板不经过这里。
+            elif (result.output is not None
+                    and getattr(result.output, "needs_human", False)
+                    and not advisor_bound
+                    and gate_result.action.value == "allow"
+                    and decision.mode == "send"):
+                out_text = self.gate._escalate_text_for_client(profile, out_text)
             msglog.log(open_kfid, external_userid, "out", out_text,
                        gate_action=gate_result.action.value,
                        confidence=gate_result.confidence, model=result.model or None)

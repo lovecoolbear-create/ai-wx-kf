@@ -138,7 +138,7 @@ def test_identity_reply_without_consent(env):
 def test_identity_reply_after_consent(env):
     pipe, kf = env
     say(pipe, "同意")
-    say(pipe, "能帮我转人工吗")
+    say(pipe, "你是机器人吗")
     assert kf.sent[-1] == sm.AI_IDENTITY_REPLY_SELF
     assert "营养师会在工作时间回复您" not in kf.sent[-1]
     assert "还没有指定顾问" in kf.sent[-1]
