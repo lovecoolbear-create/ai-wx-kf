@@ -1,7 +1,7 @@
 """客户发送策略：lifestyle 短答直发；medical 进草稿；打卡与红线直出"""
 from __future__ import annotations
 
-from shared.utils.send_policy import QA_HOLD_ACK, decide_client_send
+from shared.utils.send_policy import decide_client_send, qa_hold_ack
 
 
 def test_lifestyle_qa_sends_short_and_saves_draft():
@@ -12,18 +12,18 @@ def test_lifestyle_qa_sends_short_and_saves_draft():
     assert d.save_draft is True
     assert "维生素C" in d.client_reply
     assert "维生素C" in d.draft_text
-    assert d.client_reply != QA_HOLD_ACK
+    assert d.client_reply != qa_hold_ack()
 
 
-def test_lifestyle_held_when_advisor_bound():
+def test_lifestyle_sends_when_advisor_bound_without_needs_human():
     d = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="lifestyle", alerts=[],
         reply="维生素C有助于抗氧化。",
         service_mode="advisor_bound")
-    assert d.mode == "hold"
-    assert d.client_reply == QA_HOLD_ACK
-    assert d.save_draft is True
-    assert "维生素C" in d.draft_text
+    assert d.mode == "send"
+    assert "维生素C" in d.client_reply
+    assert d.client_reply != qa_hold_ack()
+    assert "已转达" not in d.client_reply
 
 
 def test_input_still_sends_when_advisor_bound():
@@ -35,15 +35,37 @@ def test_input_still_sends_when_advisor_bound():
     assert "6.2" in d.client_reply
 
 
-def test_medical_qa_holds():
-    d = decide_client_send(
+def test_medical_qa_sends_until_needs_human():
+    """挂顾问的 medical 不再整段暂缓。只有 needs_human 才换成转交回执。"""
+    plain = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
         reply="是否确诊需要医院检查，由医生判断。",
         service_mode="advisor_bound")
-    assert d.mode == "hold"
-    assert d.save_draft is True
-    assert d.client_reply == QA_HOLD_ACK
-    assert "确诊" in d.draft_text
+    assert plain.mode == "send"
+    assert "医院检查" in plain.client_reply
+    assert plain.client_reply != qa_hold_ack()
+
+    held = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="medical",
+        alerts=["ESCALATE_HANDOFF"],
+        reply="是否确诊需要医院检查，由医生判断。",
+        service_mode="advisor_bound", needs_human=True,
+        advisor_userid="adv_1")
+    assert held.mode == "hold"
+    assert held.save_draft is True
+    assert held.client_reply == qa_hold_ack()
+    assert "您的顾问" in held.client_reply
+    assert "请稍候" not in held.client_reply
+    assert "一个工作日" not in held.client_reply
+    assert "确诊" in held.draft_text
+    # 没建单、或没有顾问账号：不说已转达
+    open_claim = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
+        reply="是否确诊需要医院检查，由医生判断。",
+        service_mode="advisor_bound", needs_human=True,
+        advisor_userid="adv_1")
+    assert open_claim.mode == "send"
+    assert "已转达" not in open_claim.client_reply
 
 
 def test_bound_meal_critique_sends_even_when_marked_medical():
@@ -54,7 +76,7 @@ def test_bound_meal_critique_sends_even_when_marked_medical():
         reply=critique, service_mode="advisor_bound", preserve_full=True)
     assert d.mode == "send"
     assert d.client_reply == critique
-    assert d.client_reply != QA_HOLD_ACK
+    assert d.client_reply != qa_hold_ack()
     assert "已转达顾问" not in d.client_reply
 
 
@@ -95,6 +117,32 @@ def test_input_sends_ack():
     assert "6.2" in d.client_reply
 
 
+def test_profile_incomplete_bound_does_not_claim_handoff():
+    d = decide_client_send(
+        gate_action="replace_reply", intent="qa",
+        alerts=["PROFILE_INCOMPLETE"],
+        reply="一般人群可先注意清淡饮食……",
+        service_mode="advisor_bound", advisor_userid="adv_1")
+    assert d.mode == "send"
+    assert "清淡饮食" in d.client_reply
+    assert "已转达" not in d.client_reply
+
+
+def test_symptom_hold_has_no_reply_window(monkeypatch):
+    monkeypatch.setenv("HANDOFF_REPLY_WINDOW", "两个小时")
+    symptom = decide_client_send(
+        gate_action="allow", intent="chat", alerts=["ESCALATE_HANDOFF"],
+        reply="先观察。", advisor_userid="adv_1", symptom_topic=True)
+    assert symptom.mode == "hold"
+    assert "两个小时" not in symptom.client_reply
+    assert "已转达您的顾问" in symptom.client_reply
+    needs = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="lifestyle",
+        alerts=["ESCALATE_HANDOFF"], reply="这周读数一直往上走。",
+        needs_human=True, advisor_userid="adv_1")
+    assert "两个小时" in needs.client_reply
+
+
 def test_profile_incomplete_sends_degraded_edu():
     d = decide_client_send(
         gate_action="replace_reply", intent="qa",
@@ -103,6 +151,17 @@ def test_profile_incomplete_sends_degraded_edu():
     assert d.mode == "send"
     assert d.save_draft is True
     assert "清淡饮食" in d.client_reply
+
+
+def test_record_lookup_is_not_held_for_bound_qa():
+    fact = "昨天晚餐有记录：19:44 紫米饭、肠粉或米皮卷"
+    d = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="lifestyle", alerts=[],
+        reply=fact, service_mode="advisor_bound", record_lookup=True,
+        needs_human=True)
+    assert d.mode == "send"
+    assert d.client_reply == fact
+    assert "已转达" not in d.client_reply
 
 
 def test_redline_replace_sends():

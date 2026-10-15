@@ -70,6 +70,8 @@ class ClientContext:
     profile_completeness: float = 1.0
     service_mode: Optional[str] = None
     consented: Optional[bool] = None
+    # None：旧调用方没传，按 service_mode。空串：管道确认没有顾问账号。
+    bound_advisor_userid: Optional[str] = None
 
 
 def _any_match(patterns: list[str], text: str) -> Optional[str]:
@@ -86,8 +88,8 @@ from shared.utils.utterance_safety import CRITICAL_SYMPTOM as _CRITICAL_SYMPTOM
 
 
 def _drug_reply_for(client: Optional["ClientContext"]) -> str:
-    from shared.constants.service_mode import is_advisor_bound
-    if is_advisor_bound(getattr(client, "service_mode", None)):
+    from shared.constants.service_mode import client_has_advisor
+    if client_has_advisor(client):
         return templates.REDLINE_DRUG_REPLY
     return templates.REDLINE_DRUG_REPLY_SELF
 
@@ -266,7 +268,7 @@ class SafetyGate:
             # 不能再写 REDLINE_EMERGENCY，否则轻度不适会刷顾问急救队列。
             if flag == "REDLINE_EMERGENCY":
                 flag = "ESCALATE_HANDOFF"
-                reply = templates.ESCALATE_HANDOFF_REPLY
+                reply = templates.escalate_handoff_reply()
             if flag == "ESCALATE_HANDOFF":
                 reply = self._escalate_text_for_client(client, reply)
             elif flag == "REDLINE_DRUG_ADVICE":
@@ -502,15 +504,16 @@ class SafetyGate:
         正文删光了就只发那一句。已挂顾问的空承接（好的、请稍等）换成升级模板，
         其余草稿不动。危急和急救红线在更早的分支返回，不经过这里。
         """
-        from shared.constants.service_mode import is_advisor_bound
+        from shared.constants.service_mode import client_has_advisor
         text = (reply or "").strip()
-        if is_advisor_bound(getattr(client, "service_mode", None)):
-            if not text or text == templates.ESCALATE_HANDOFF_REPLY.strip():
-                return templates.ESCALATE_HANDOFF_REPLY
+        handoff = templates.escalate_handoff_reply()
+        if client_has_advisor(client):
+            if not text or text == handoff.strip():
+                return handoff
             if not _without_empty_acks(text):
-                return templates.ESCALATE_HANDOFF_REPLY
+                return handoff
             return text
-        if not text or text == templates.ESCALATE_HANDOFF_REPLY.strip():
+        if not text or text == handoff.strip():
             return templates.NO_ASSIGNED_ADVISOR
         from shared.utils.claims import NEUTRAL_ACK, without_unbacked_handoff
         stripped = without_unbacked_handoff(text, drop_soft_contact=True)
@@ -573,7 +576,7 @@ class SafetyGate:
                 return GateResult(
                     action=GateAction.ALERT,
                     reply=self._escalate_text_for_client(
-                        client, templates.ESCALATE_HANDOFF_REPLY),
+                        client, templates.escalate_handoff_reply()),
                     alerts=self._escalate_alerts(client, ["ESCALATE_HANDOFF"]),
                     normalized_metrics=normalized,
                     reasons=["intent_escalate", "unconfirmed_critical_dropped"],
@@ -584,7 +587,7 @@ class SafetyGate:
             flag, reply = violation
             if flag == "REDLINE_EMERGENCY":
                 flag = "ESCALATE_HANDOFF"
-                reply = templates.ESCALATE_HANDOFF_REPLY
+                reply = templates.escalate_handoff_reply()
             if flag == "ESCALATE_HANDOFF":
                 reply = self._escalate_text_for_client(client, reply)
             elif flag == "REDLINE_DRUG_ADVICE":
@@ -597,7 +600,7 @@ class SafetyGate:
                 reasons=["intent_escalate", "output_redline"],
             )
         flag = flags[0] if flags else "ESCALATE_HANDOFF"
-        reply = draft if len(draft) >= 8 else templates.ESCALATE_HANDOFF_REPLY
+        reply = draft if len(draft) >= 8 else templates.escalate_handoff_reply()
         reply = self._escalate_text_for_client(client, reply)
         return GateResult(
             action=GateAction.ALERT,
@@ -613,8 +616,8 @@ class SafetyGate:
 
         危急和急救旗标留着。已挂顾问的升级告警不动。
         """
-        from shared.constants.service_mode import is_advisor_bound
-        if is_advisor_bound(getattr(client, "service_mode", None)):
+        from shared.constants.service_mode import client_has_advisor
+        if client_has_advisor(client):
             return list(alerts)
         return [flag for flag in alerts if flag != "ESCALATE_HANDOFF"]
 
@@ -626,7 +629,7 @@ class SafetyGate:
             return "REDLINE_DRUG_ADVICE", templates.REDLINE_DRUG_REPLY
         if redlines.gives_diagnosis(draft):
             return "REDLINE_DIAGNOSIS", templates.REDLINE_DIAGNOSIS_REPLY
-        if _any_match(redlines.PROMISE_PATTERNS, draft):
+        if redlines.promises_effect(draft):
             return "REDLINE_PROMISE", "健康改善效果因人而异，我们会基于您的记录持续给出营养与生活方式建议。"
         return None
 

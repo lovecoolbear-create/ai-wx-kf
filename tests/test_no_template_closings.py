@@ -199,7 +199,7 @@ def test_link_tip_still_builds_with_url():
 
 
 def test_redline_templates_untouched():
-    assert gate_templates.ESCALATE_HANDOFF_REPLY
+    assert gate_templates.escalate_handoff_reply()
     assert gate_templates.REDLINE_PRODUCT_RECOMMEND_REPLY
     assert redlines.SUPPLEMENT_DISCLAIMER == "如需长期服用，请与您的医生确认。"
     from shared.utils.report_text import __file__ as f

@@ -17,7 +17,7 @@ from shared.utils.claims import (
     MODEL_HANDOFF, handoff_backed, handoff_claimed, resolve_false_claims,
     without_unbacked_handoff,
 )
-from shared.utils.send_policy import QA_HOLD_ACK
+from shared.utils.send_policy import qa_hold_ack
 
 KF = "kf_handoff"
 USER = "u_handoff"
@@ -685,7 +685,7 @@ def test_bound_escalate_empty_ack_uses_handoff_template(monkeypatch):
     finally:
         s.close()
     assert pipe._reply(["想问问这个情况"], KF, USER, "esc-bound-ack") == (
-        gate_templates.ESCALATE_HANDOFF_REPLY)
+        gate_templates.escalate_handoff_reply())
     assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
 
     phrase = UnderstandingOutput(
@@ -726,7 +726,7 @@ def test_bound_escalate_and_drug_conflict_keep_the_handoff(monkeypatch):
     finally:
         s.close()
     assert pipe._reply(["想问问这个情况"], KF, USER, "esc-bound") == (
-        gate_templates.ESCALATE_HANDOFF_REPLY)
+        gate_templates.escalate_handoff_reply())
 
     phrase = UnderstandingOutput(
         intent="escalate", extracted_data=ExtractedData(),
@@ -802,8 +802,8 @@ def test_transfer_request_reaches_the_model_flag(monkeypatch):
     finally:
         s.close()
     bound = pipe._reply(["能帮我转人工吗"], KF, USER, "ask-human-bound")
-    assert bound == gate_templates.ESCALATE_HANDOFF_REPLY
-    assert bound != QA_HOLD_ACK
+    assert bound == gate_templates.escalate_handoff_reply()
+    assert bound != qa_hold_ack()
     assert sm.CHAT_OFFTOPIC_REPLY not in bound
     assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
@@ -821,13 +821,17 @@ def test_hold_ack_unchanged_and_failure_still_saves_draft(monkeypatch):
     finally:
         s.close()
     held = pipe._reply(["这两天有点头晕"], KF, USER, "hold-1")
-    assert held == QA_HOLD_ACK
+    assert held == qa_hold_ack()
+    assert "已转达您的顾问" in held
+    assert "一个工作日" not in held
+    assert "没睡好" not in held
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     s = db.get_session()
     try:
-        drafts = AdviceDraftRepository(s).list_for_client(USER)
+        held_drafts = AdviceDraftRepository(s).list_for_client(USER)
     finally:
         s.close()
-    assert any("头晕" in (row.draft_text or "") for row in drafts)
+    assert any("没睡好" in (row.draft_text or "") for row in held_drafts)
 
     failed = _pipe(monkeypatch, out)
     failed.understander.understand = lambda *a, **k: UnderstandResult(
@@ -839,7 +843,7 @@ def test_hold_ack_unchanged_and_failure_still_saves_draft(monkeypatch):
     finally:
         s.close()
     down = failed._reply(["这两天有点头晕"], KF, USER, "hold-down")
-    assert down == QA_HOLD_ACK
+    assert down == qa_hold_ack()
     s = db.get_session()
     try:
         fail_drafts = AdviceDraftRepository(s).list_for_client(USER)
@@ -888,7 +892,7 @@ def test_advisor_bound_keyword_alone_does_not_open_handoff(monkeypatch):
     out = UnderstandingOutput(
         intent="qa", qa_subtype="lifestyle",
         extracted_data=ExtractedData(),
-        draft_reply="7天无理由全额退费，1999元，保证有效",
+        draft_reply="7天无理由全额退费，1999元",
         risk_flags=["NONE"])
     pipe = _pipe(monkeypatch, out)
     s = db.get_session()
@@ -897,8 +901,11 @@ def test_advisor_bound_keyword_alone_does_not_open_handoff(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(["你们退费政策怎么算"], KF, USER, "fee-bound")
-    from ai_platform.generate.generator import CONTROLLED_DEFER, CONTROLLED_TOPIC_HANDOFF
-    assert reply == QA_HOLD_ACK
+    from ai_platform.generate.generator import (
+        CONTROLLED_DEFER, CONTROLLED_NO_TRANSFER, CONTROLLED_TOPIC_HANDOFF,
+    )
+    assert reply == CONTROLLED_NO_TRANSFER
+    assert reply != qa_hold_ack()
     assert not any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
     assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
     s = db.get_session()
@@ -937,7 +944,7 @@ def test_meal_critique_preserve_full_still_raises_model_handoff(monkeypatch):
     assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     assert "看清楚了" in reply
     assert "转交" in reply
-    assert reply != QA_HOLD_ACK
+    assert reply != qa_hold_ack()
 
 
 def test_held_draft_and_needs_human_are_one_handoff_alert(monkeypatch):
@@ -958,7 +965,7 @@ def test_held_draft_and_needs_human_are_one_handoff_alert(monkeypatch):
         s.close()
     reply = pipe._reply(["燕麦和米饭有什么区别"], KF, USER, "nh-hold")
     assert _handoff_flags() == ["ESCALATE_HANDOFF"]
-    assert reply == QA_HOLD_ACK
+    assert reply == qa_hold_ack()
     s = db.get_session()
     try:
         drafts = AdviceDraftRepository(s).list_for_client(USER)
@@ -1034,7 +1041,7 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
     finally:
         s.close()
     assert pipe._reply(["想问问这个情况"], KF, USER, "nh-esc") == (
-        gate_templates.ESCALATE_HANDOFF_REPLY)
+        gate_templates.escalate_handoff_reply())
     assert "MODEL_HANDOFF" not in _handoff_flags()
     assert _handoff_flags().count("ESCALATE_HANDOFF") == 1
 
@@ -1072,7 +1079,7 @@ def test_needs_human_does_not_override_hard_gates(monkeypatch):
     finally:
         s.close()
     symptom_reply = pipe._reply(["这两天有点头晕"], KF, USER, "nh-sym")
-    assert symptom_reply == QA_HOLD_ACK
+    assert symptom_reply == qa_hold_ack()
     assert "MODEL_HANDOFF" not in _handoff_flags()
     assert _handoff_flags() == ["ESCALATE_HANDOFF"]
 
@@ -1128,7 +1135,9 @@ def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
     assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
     assert "终审要顾问看" in (row.detail or "")
-    assert "转交" in reply
+    assert reply == qa_hold_ack()
+    assert "您的顾问" in reply
+    assert "转交" not in reply
 
 
 def _chat_ask(monkeypatch, *, needs_human: bool, text: str, reason: str = ""):
@@ -1174,9 +1183,9 @@ def test_chat_flagged_advisor_bound_uses_escalation_template(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply([text], KF, USER, "chat-flag-bound")
-    assert reply == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert reply == gate_templates.escalate_handoff_reply()
     assert sm.CHAT_OFFTOPIC_REPLY not in reply
-    assert reply != QA_HOLD_ACK
+    assert reply != qa_hold_ack()
     assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
     assert "客户要转人工" in (row.detail or "")
@@ -1226,7 +1235,7 @@ def test_negated_transfer_does_not_fake_a_handoff(monkeypatch):
         s.close()
     reply = pipe._reply([text], KF, USER, "neg-transfer")
     assert "已通知对方" not in reply
-    assert reply != gate_templates.ESCALATE_HANDOFF_REPLY
+    assert reply != gate_templates.escalate_handoff_reply()
     assert "ESCALATE_HANDOFF" not in _handoff_flags()
 
 
@@ -1248,8 +1257,9 @@ def test_negated_human_request_keeps_breakfast_answer(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply([text], KF, USER, "neg-breakfast")
-    assert reply == QA_HOLD_ACK
-    assert reply != gate_templates.ESCALATE_HANDOFF_REPLY
+    assert "粗粮" in reply
+    assert reply != qa_hold_ack()
+    assert reply != gate_templates.escalate_handoff_reply()
     assert "已通知对方" not in reply
     assert "ESCALATE_HANDOFF" not in _handoff_flags()
     s = db.get_session()
@@ -1269,7 +1279,7 @@ def test_missed_find_a_human_still_opens_one_ticket(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply([text], KF, USER, "find-human")
-    assert reply == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert reply == gate_templates.escalate_handoff_reply()
     assert _handoff_flags().count("ESCALATE_HANDOFF") == 1
 
 
@@ -1282,7 +1292,7 @@ def test_chat_missed_advisor_bound_still_opens_one_ticket(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply([text], KF, USER, "chat-miss-bound")
-    assert reply == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert reply == gate_templates.escalate_handoff_reply()
     assert sm.CHAT_OFFTOPIC_REPLY not in reply
     assert _handoff_flags().count("ESCALATE_HANDOFF") == 1
     row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
@@ -1321,7 +1331,7 @@ def test_plan_checkin_and_needs_human_keeps_receipt(monkeypatch):
     assert "已记下：今天鱼油已吃" in reply
     assert "好的，已记下今天按时吃了" not in reply
     assert sm.CHAT_OFFTOPIC_REPLY not in reply
-    assert reply != gate_templates.ESCALATE_HANDOFF_REPLY
+    assert reply != gate_templates.escalate_handoff_reply()
     assert "ESCALATE_HANDOFF" not in _handoff_flags()
     s = db.get_session()
     try:
@@ -1359,7 +1369,7 @@ def test_plan_checkin_and_needs_human_keeps_receipt(monkeypatch):
     bound_reply = bound._reply(["吃了"], KF, USER, "plan-nh-bound")
     assert "已记下" in bound_reply
     assert sm.CHAT_OFFTOPIC_REPLY not in bound_reply
-    assert bound_reply != gate_templates.ESCALATE_HANDOFF_REPLY
+    assert bound_reply != gate_templates.escalate_handoff_reply()
     assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     s = db.get_session()
     try:

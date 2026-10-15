@@ -1,7 +1,7 @@
 """刚记下的一餐再被问「怎么样 / 评价」，挂顾问也不发「已转达顾问」。
 
 根因：advisor_bound 的 lifestyle / medical 问答会进 decide_client_send 的暂缓，
-客户看到 QA_HOLD_ACK。回执里已经有食材和热量时，追问以前被当成「已点评过」
+客户看到 qa_hold_ack()。回执里已经有食材和热量时，追问以前被当成「已点评过」
 转去普通问答；短评若对不上旧套话，reply_lock 也保不住直发。
 单餐评价改回餐评路径，整段发给客户。用药、危急、点名转人工仍走硬闸。
 """
@@ -31,7 +31,7 @@ from shared.utils.clarify_followup import (
 )
 from shared.utils.utterance_safety import symptom_topic
 from shared.utils.plan_status import is_plan_change_request
-from shared.utils.send_policy import QA_HOLD_ACK
+from shared.utils.send_policy import qa_hold_ack
 
 KF = "kf_meal_eval"
 USER = "u_meal_eval"
@@ -187,7 +187,7 @@ def test_bound_followup_sends_critique_not_hold(monkeypatch, ask, shape):
     assert understander.kwargs[-1].get("followup") is True
     assert understander.kwargs[-1].get("logged") is False
     assert reply == SHORT
-    assert reply != QA_HOLD_ACK
+    assert reply != qa_hold_ack()
     assert "已转达顾问" not in reply
     assert "转达顾问" not in reply
     assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
@@ -212,7 +212,7 @@ def test_critical_still_escalates_after_meal(monkeypatch):
     reply = pipe._reply(["血糖2.8"], KF, USER, "mid-crit")
     assert reply == gate_templates.CRITICAL_HYPOGLYCEMIA_A
     assert reply != SHORT
-    assert reply != QA_HOLD_ACK
+    assert reply != qa_hold_ack()
     assert not understander.hints
     assert any(row.flag == "CRITICAL_HYPOGLYCEMIA" for row in _alerts())
 
@@ -221,7 +221,7 @@ def test_explicit_human_still_escalates_after_meal(monkeypatch):
     pipe, understander = _pipe(monkeypatch, _model(needs_human=False))
     _record_meal()
     reply = pipe._reply(["这顿饭怎么样，转人工"], KF, USER, "mid-human")
-    assert reply == gate_templates.ESCALATE_HANDOFF_REPLY
+    assert reply == gate_templates.escalate_handoff_reply()
     assert reply != SHORT
     assert not understander.hints
     assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
@@ -246,8 +246,8 @@ def test_stomachache_with_meal_eval_stays_with_advisor(monkeypatch):
 
     reply = pipe._reply([ask], KF, USER, "mid-stomach")
 
-    assert reply.startswith(QA_HOLD_ACK)
-    assert "已转达顾问" in reply
+    assert reply.startswith(qa_hold_ack())
+    assert "已转达您的顾问" in reply
     assert SHORT not in reply
     assert not understander.hints
     assert output.extracted_data.symptoms == ["胃疼"]
@@ -282,8 +282,8 @@ def test_plan_change_still_goes_to_advisor(monkeypatch):
     _record_meal()
     reply = pipe._reply(
         ["这顿饭怎么样，帮我调整一下方案"], KF, USER, "mid-plan")
-    assert reply.startswith(QA_HOLD_ACK)
-    assert "已转达顾问" in reply
+    assert reply.startswith(qa_hold_ack())
+    assert "已转达您的顾问" in reply
     assert SHORT not in reply
     assert not understander.hints
     assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())

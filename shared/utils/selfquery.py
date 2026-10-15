@@ -81,6 +81,9 @@ def _has_query_hint(text: str) -> bool:
     # 「血糖记录 / 的记录」是在查档案；「帮我记录 / 记录一下」是记账口吻
     if "记录" in t and not re.search(r"(帮我记|记下|记录一下|记一下|记上)", t):
         return True
+    # 「血压记了没 / 记了吗」是在问有没有记下，不是「记一下」这种记账口吻
+    if re.search(r"记了(?:吗|没|么)|记下了吗|记上了吗|记上没|有没有记", t):
+        return True
     # 「看近7天血糖」「看我的血压」算查询；「看见 / 好看 / 看电影 / 看病」不算
     if re.search(r"(?<![好观病])看(?!见|病|电影|电视|剧)", t):
         return True

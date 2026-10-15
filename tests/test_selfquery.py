@@ -38,6 +38,16 @@ def test_not_query_checkin():
     assert parse_query("血糖 6.5") is None
     assert parse_query("血压有点高怎么办") is None  # 无指标+查询组合…「怎么办」不在提示词
     assert parse_query("睡眠不好怎么办") is None
+    assert parse_query("记一下血压") is None
+
+
+def test_recorded_hint_is_still_a_metric_query():
+    """「记了没 / 记录了吗」问的是指标在不在，仍走原来的查数。"""
+    bp = parse_query("血压记了没")
+    assert bp is not None and bp.metric == "blood_pressure"
+    glucose = parse_query("昨天血糖记录了吗")
+    assert glucose is not None and glucose.metric == "blood_glucose"
+    assert glucose.time_label == "昨天"
 
 
 # ---------- 统计渲染 ----------
