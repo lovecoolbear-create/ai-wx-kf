@@ -137,6 +137,26 @@ class Debouncer:
         await self.on_flush(batch)
         return batch
 
+    async def flush_all(self) -> int:
+        """立刻冲刷还在窗口里的批次。启动补拉和关停用，不等 5 秒静默。"""
+        keys = set(self._tasks)
+        buffers = getattr(self.backend, "_buffers", None)
+        if isinstance(buffers, dict):
+            keys.update(buffers)
+        pending = []
+        for key in list(keys):
+            task = self._tasks.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
+                pending.append(task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        n = 0
+        for key in list(keys):
+            if await self.flush(key):
+                n += 1
+        return n
+
     async def sweep_once(self, redis_client=None) -> int:
         """Redis 模式下的到期清扫（由周期任务每秒调用）。返回冲刷批次数。"""
         if not isinstance(self.backend, RedisBackend) or redis_client is None:

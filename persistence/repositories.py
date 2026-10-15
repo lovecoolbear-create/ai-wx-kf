@@ -1563,8 +1563,8 @@ class QualityReviewRepository:
         """回流黄金集：写 harness/golden_set/quality_feedback.jsonl（学习闭环入口）"""
         import json
         import os
-        root = os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))))
+        # persistence/repositories.py → 仓库根。再往上一层会写到仓库外面。
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         out_dir = os.path.join(root, "harness", "golden_set")
         os.makedirs(out_dir, exist_ok=True)
         out_path = os.path.join(out_dir, "quality_feedback.jsonl")

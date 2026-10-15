@@ -16,6 +16,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -53,7 +54,9 @@ from shared.utils.confirm_intent import (
 )
 from shared.utils.exercise import infer_exercise
 from shared.utils.meal_critique import (
-    photo_auto_enabled, profile_focus_lines, rule_fallback_critique,
+    meal_ground_facts, meal_record_from_texts, normalize_meal_receipt,
+    photo_auto_enabled, profile_focus_lines, record_food_names,
+    rule_fallback_critique,
     wants_photo_analysis, wants_photo_auto,
 )
 from shared.utils.claims import handoff_backed, resolve_false_claims
@@ -97,6 +100,9 @@ LAB_REPORT_IMAGE_DEDUP_SEC = 20 * 60
 LAB_REPORT_UPLOAD_SESSION_SEC = 20 * 60
 # 同一 metrics_fp 评估失败后的短冷却，避免连发打爆单进程
 LAB_REPORT_ASSESS_FAIL_COOLDOWN_SEC = 90
+# sync_msg 45009 后本进程停手，避免回调重试把频率限制打得更死。
+SYNC_MSG_BACKOFF_SEC = 60
+_SEEN_MSGID_CAP = 4096
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CURSOR_FILE = _PROJECT_ROOT / ".kf_cursor.json"
@@ -203,6 +209,44 @@ class CursorStore:
         data[open_kfid] = cursor
         self.path.write_text(json.dumps(data), encoding="utf-8")
 
+    def open_kfids(self) -> list[str]:
+        """已有游标的客服号。启动补拉只用这些，不扫全量会话。"""
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        return [k for k in data if isinstance(k, str) and k]
+
+
+def install_unflushed_lifecycle(app, pipeline) -> None:
+    """启动时按已落盘游标补拉并立刻冲刷；关停时冲刷未完成批次。
+
+    包在每日清理 lifespan 外面：补拉发生在内层启动之后，冲刷发生在内层关闭之前。
+    失败只记日志，不让启动或测试因为补拉打到企微而退出。
+    """
+    import contextlib
+
+    inner = app.router.lifespan_context
+
+    @contextlib.asynccontextmanager
+    async def lifespan(a):
+        async with inner(a) as state:
+            try:
+                await pipeline.replay_unflushed()
+            except Exception:
+                logger.exception("启动补拉未冲刷消息失败")
+            try:
+                yield state
+            finally:
+                try:
+                    await pipeline.flush_pending()
+                except Exception:
+                    logger.exception("关停冲刷未完成批次失败")
+
+    app.router.lifespan_context = lifespan
+
 
 class KfPipeline:
     def __init__(self, kf: KfClient, cursor_store: Optional[CursorStore] = None,
@@ -230,6 +274,13 @@ class KfPipeline:
         # 重启会重放未冲刷消息（打卡落库有 msgid 去重），好过静默丢消息。
         self._unflushed: dict[str, int] = {}
         self._pending_cursor: dict[str, str] = {}
+        # 本进程已处理过的 msgid。防抖窗口里回调会再打 sync_msg；
+        # 内存游标负责不回读旧页，这里兜住重叠页。重启清空，未落盘的消息仍会重放。
+        self._seen_msgids: OrderedDict[str, None] = OrderedDict()
+        self._pull_locks: dict[str, asyncio.Lock] = {}
+        self._sync_blocked_until: float = 0.0
+        self._sync_retry: asyncio.Task | None = None
+        self._sync_retry_kfids: set[str] = set()
         # 挂起态落库（pending_state 表，带 TTL）：重启 / 多 worker 不丢。
         # 接口仍是 dict 风格：{(open_kfid, external_userid): pending dict}
         # 重复打卡待确认（覆盖/新增）
@@ -287,9 +338,37 @@ class KfPipeline:
     # ---------- 拉取与分发 ----------
 
     async def _pull_and_process(self, open_kfid: str) -> None:
-        cursor = self.cursors.get(open_kfid)
+        lock = self._pull_locks.setdefault(open_kfid, asyncio.Lock())
+        async with lock:
+            await self._pull_and_process_locked(open_kfid)
+
+    async def _pull_and_process_locked(self, open_kfid: str) -> None:
+        # 频率限制未过就不要再打 sync_msg。回调仍应 200，由本进程稍后补拉。
+        if time.time() < self._sync_blocked_until:
+            logger.info("sync_msg 冷却中，跳过本轮拉取 open_kfid=%s", open_kfid)
+            self._schedule_sync_retry(open_kfid)
+            return
+        # 防抖未冲刷时游标还在内存。读盘会把同一页再拉一遍。
+        if open_kfid in self._pending_cursor:
+            cursor = self._pending_cursor[open_kfid]
+        else:
+            cursor = self.cursors.get(open_kfid)
+            # 先把客服号记在本轮开始的游标上，不推进。进程在防抖里重启时
+            # 才知道要补拉；真正的下一页游标仍等冲刷完成再写盘。
+            if open_kfid not in self.cursors.open_kfids():
+                self.cursors.set(open_kfid, cursor)
         while True:
-            resp = self.kf.sync_msg(cursor=cursor, open_kfid=open_kfid)
+            try:
+                resp = self.kf.sync_msg(cursor=cursor, open_kfid=open_kfid)
+            except WeComKfApiError as e:
+                if e.errcode == 45009:
+                    logger.warning(
+                        "sync_msg 频率限制 45009，停止本轮拉取 open_kfid=%s",
+                        open_kfid)
+                    self._sync_blocked_until = time.time() + SYNC_MSG_BACKOFF_SEC
+                    self._schedule_sync_retry(open_kfid)
+                    return
+                raise
             cursor = resp.get("next_cursor", cursor)
             for msg in resp.get("msg_list", []):
                 await self._process_msg(open_kfid, msg)
@@ -299,6 +378,71 @@ class KfPipeline:
             self._maybe_persist_cursor(open_kfid)
             if not resp.get("has_more"):
                 break
+
+    def _schedule_sync_retry(self, open_kfid: str) -> None:
+        """45009 后只排一次补拉。冷却期内的回调不再打接口。"""
+        self._sync_retry_kfids.add(open_kfid)
+        task = self._sync_retry
+        current = asyncio.current_task()
+        if task is not None and not task.done() and task is not current:
+            return
+        self._sync_retry = asyncio.create_task(self._retry_sync_later())
+
+    async def _retry_sync_later(self) -> None:
+        delay = max(0.0, self._sync_blocked_until - time.time())
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        self._sync_blocked_until = 0.0
+        kfids = list(self._sync_retry_kfids)
+        self._sync_retry_kfids.clear()
+        for open_kfid in kfids:
+            try:
+                await self._pull_and_process(open_kfid)
+            except Exception:
+                logger.exception("sync_msg 退避后补拉失败 open_kfid=%s", open_kfid)
+
+    def _claim_msgid(self, msgid: str) -> bool:
+        """本进程第一次见到返回 True。空 msgid 无法去重，照常处理。"""
+        if not msgid:
+            return True
+        seen = getattr(self, "_seen_msgids", None)
+        if seen is None:
+            seen = OrderedDict()
+            self._seen_msgids = seen
+        if msgid in seen:
+            return False
+        seen[msgid] = None
+        while len(seen) > _SEEN_MSGID_CAP:
+            seen.popitem(last=False)
+        return True
+
+    def _release_msgid(self, msgid: str) -> None:
+        seen = getattr(self, "_seen_msgids", None)
+        if msgid and seen is not None:
+            seen.pop(msgid, None)
+
+    async def replay_unflushed(self) -> None:
+        """启动时按已落盘游标补拉，并立刻冲刷。不等下一次客户回调。"""
+        for open_kfid in self.cursors.open_kfids():
+            try:
+                await self._pull_and_process(open_kfid)
+            except Exception:
+                logger.exception("启动补拉失败 open_kfid=%s", open_kfid)
+        await self.debouncer.flush_all()
+
+    async def flush_pending(self) -> None:
+        """关停时立刻冲刷防抖缓冲。不等 5 秒，也不等下一次回调。"""
+        task = self._sync_retry
+        self._sync_retry = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await self.debouncer.flush_all()
 
     def _maybe_persist_cursor(self, open_kfid: str) -> None:
         """P0-4：无未冲刷消息时才把暂存游标写盘；否则等 _on_flush 完成后写盘。"""
@@ -313,6 +457,17 @@ class KfPipeline:
         self._unflushed[open_kfid] = self._unflushed.get(open_kfid, 0) + 1
 
     async def _process_msg(self, open_kfid: str, msg: dict) -> None:
+        msgid = str(msg.get("msgid") or "")
+        if not self._claim_msgid(msgid):
+            logger.info("跳过已处理消息 msgid=%s", msgid[:16])
+            return
+        try:
+            await self._process_claimed_msg(open_kfid, msg)
+        except Exception:
+            self._release_msgid(msgid)
+            raise
+
+    async def _process_claimed_msg(self, open_kfid: str, msg: dict) -> None:
         msgtype = msg.get("msgtype")
         origin = msg.get("origin")
         external_userid = msg.get("external_userid", "")
@@ -710,6 +865,7 @@ class KfPipeline:
                 await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
                     type="image", content=content,
                     timestamp=time.time(), msg_id=msgid))
+                self._track_buffered(open_kfid)
             else:
                 self._send(open_kfid, external_userid,
                            "这张图片我没能看清楚，可以换一张或直接用文字告诉我哦～")
@@ -1723,7 +1879,8 @@ class KfPipeline:
                                  else sm.CONFIRM_LOG_DONE.format(label=act))
                     else:
                         item = pending_c.get("diet_item") or "饮食"
-                        ex = ExtractedData(diet=[DietItem(item=item)])
+                        foods = pending_c.get("diet_foods") or None
+                        ex = ExtractedData(diet=[DietItem(item=item, foods=foods)])
                         records.save_input(
                             client_id=profile.id,
                             raw_text=pending_c.get("raw_text") or text,
@@ -1888,11 +2045,14 @@ class KfPipeline:
                 if is_meal_log_caption(texts):
                     hint = diet_hint_from_texts(texts)
                     slot = meal_slot_from_texts(texts)
+                    food_label, food_names = meal_record_from_texts(texts)
                     result = type(result)(
                         output=UnderstandingOutput(
                             intent=Intent.INPUT,
                             extracted_data=ExtractedData(
-                                diet=[DietItem(item=hint, meal=slot)]),
+                                diet=[DietItem(
+                                    item=food_label, meal=slot,
+                                    foods=food_names or None)]),
                             draft_reply=self._compose_meal_critique(
                                 critique_image_text(texts) or hint,
                                 profile, health, logged=True),
@@ -1933,11 +2093,13 @@ class KfPipeline:
                     elif (auto_on and desc_suggests_diet(texts)
                           and not desc_suggests_exercise(texts)):
                         hint = diet_hint_from_texts(texts)
+                        food_label, food_names = meal_record_from_texts(texts)
                         result = type(result)(
                             output=UnderstandingOutput(
                                 intent=Intent.INPUT,
                                 extracted_data=ExtractedData(
-                                    diet=[DietItem(item=hint)]),
+                                    diet=[DietItem(
+                                        item=food_label, foods=food_names or None)]),
                                 draft_reply=self._compose_photo_critique(
                                     critique_image_text(texts) or hint,
                                     profile, health, logged=True,
@@ -1970,6 +2132,7 @@ class KfPipeline:
                             }
                         elif desc_suggests_diet(texts):
                             hint = diet_hint_from_texts(texts)
+                            food_label, food_names = meal_record_from_texts(texts)
                             critique = self._compose_photo_critique(
                                 critique_image_text(texts) or hint,
                                 profile, health, logged=False,
@@ -1977,7 +2140,8 @@ class KfPipeline:
                             ask = critique.rstrip() + sm.PHOTO_DIET_ASK_TAIL
                             self._pending_confirm[key] = {
                                 "kind": "diet",
-                                "diet_item": hint,
+                                "diet_item": food_label,
+                                "diet_foods": food_names,
                                 "raw_text": text, "msgid": msgid,
                                 "analyzed": True,
                             }
@@ -2043,6 +2207,7 @@ class KfPipeline:
                 hint = diet_hint_from_texts(texts)
                 slot = meal_slot_from_texts(texts)
                 label = meal_label_cn(slot)
+                food_label, food_names = meal_record_from_texts(texts)
                 draft = self._compose_meal_critique(
                     critique_image_text(texts) or hint,
                     profile, health, logged=True)
@@ -2050,7 +2215,9 @@ class KfPipeline:
                     "intent": Intent.INPUT,
                     "qa_subtype": None,
                     "extracted_data": ExtractedData(
-                        diet=[DietItem(item=hint, meal=slot)]),
+                        diet=[DietItem(
+                            item=food_label, meal=slot,
+                            foods=food_names or None)]),
                     "clarification_needed": False,
                     "clarification_question": None,
                     "draft_reply": draft,
@@ -2114,12 +2281,13 @@ class KfPipeline:
                          or desc_suggests_diet(texts))
                     and not desc_suggests_exercise(texts)):
                 hint = diet_hint_from_texts(texts)
+                food_label, food_names = meal_record_from_texts(texts)
                 if photo_auto_enabled(profile.shadow_data):
                     from shared.schemas.understanding import DietItem, ExtractedData
                     result.output.intent = Intent.INPUT
                     result.output.qa_subtype = None
                     result.output.extracted_data = ExtractedData(
-                        diet=[DietItem(item=hint)])
+                        diet=[DietItem(item=food_label, foods=food_names or None)])
                     result.output.clarification_needed = False
                     result.output.clarification_question = None
                     result.output.draft_reply = self._compose_photo_critique(
@@ -2140,7 +2308,8 @@ class KfPipeline:
                     if not redline_now:
                         self._pending_confirm[key] = {
                             "kind": "diet",
-                            "diet_item": hint,
+                            "diet_item": food_label,
+                            "diet_foods": food_names,
                             "raw_text": text,
                             "msgid": msgid,
                             "analyzed": True,
@@ -2173,11 +2342,30 @@ class KfPipeline:
                         seen, profile, health, logged=True, scene="meal")
                     result.output.reply_lock = "meal_critique"
                     logger.info("餐图点评增强 -> %s", external_userid[:8])
-                # 菜名清单随记录落库：客户后续「白的是X」按项替换，健康本按项展示
+                # 菜名由代码从认得出的叫法定，不把识图段落或外观长句写入 item。
                 from shared.utils.meal_correction import foods_from_critique
-                _foods = foods_from_critique(result.output.draft_reply)
-                if _foods and not result.output.extracted_data.diet[0].foods:
-                    result.output.extracted_data.diet[0].foods = _foods
+                vl_now = critique_image_text(texts)
+                facts = meal_ground_facts(
+                    tags=list(getattr(profile, "tags", None) or []),
+                    meds=list(getattr(profile, "meds", None) or []),
+                    health=health)
+                if result.output.draft_reply:
+                    rewritten = normalize_meal_receipt(
+                        result.output.draft_reply, vl_now, facts, logged=True)
+                    if rewritten:
+                        result.output.draft_reply = rewritten
+                names = record_food_names(
+                    vl_now, foods_from_critique(result.output.draft_reply))
+                diet0 = result.output.extracted_data.diet[0]
+                if names:
+                    diet0.foods = names
+                    diet0.item = "、".join(names)
+                else:
+                    bare = (getattr(diet0, "item", "") or "").strip().rstrip("…")
+                    if vl_now and bare and len(bare) > 12 and (
+                            bare in vl_now or vl_now.startswith(bare)):
+                        diet0.foods = None
+                        diet0.item = meal_label_cn(meal_slot_from_texts(texts))
             if (result.output is not None
                     and image_lines(texts)
                     and desc_suggests_exercise(texts)
@@ -2819,14 +3007,33 @@ class KfPipeline:
             if text:
                 hit = SafetyGate._check_output_redlines(text)
                 if hit is None:
-                    return text
+                    return self._normalize_scene_receipt(
+                        text, image_desc, tags, meds, health,
+                        logged=logged, scene=scene, followup=followup)
                 logger.info("图片点评触红线，改规则兜底 scene=%s", scene)
         except Exception:
             logger.exception("图片点评调用异常 scene=%s", scene)
         focus = profile_focus_lines(tags=tags, meds=meds, health=health)
-        return rule_fallback_critique(
+        fallback = rule_fallback_critique(
             image_desc, focus=focus, logged=logged, scene=scene,
             followup=followup)
+        return self._normalize_scene_receipt(
+            fallback, image_desc, tags, meds, health,
+            logged=logged, scene=scene, followup=followup)
+
+    @staticmethod
+    def _normalize_scene_receipt(
+        text, image_desc, tags, meds, health, *,
+        logged: bool, scene: str, followup: bool,
+    ) -> str:
+        """餐图回执：菜名用代码认定的叫法，没有依据的总评和建议不发出去。"""
+        if scene != "meal" or not (text or "").strip():
+            return text
+        rewritten = normalize_meal_receipt(
+            text, image_desc,
+            meal_ground_facts(tags=tags, meds=meds, health=health),
+            logged=logged, followup=followup)
+        return rewritten or text
 
     def _maybe_enable_diet_auto(self, clients: ClientRepository,
                                 profile, user_text: str) -> bool:

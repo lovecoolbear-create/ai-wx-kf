@@ -51,6 +51,9 @@ def build_app():
     # 挂起态表每日清理过期行（读路径只懒删被读到的行，其余会堆积）
     from persistence.pending_store import install_daily_purge
     install_daily_purge(app)
+    # 重启补拉未落盘消息，关停时立刻冲刷防抖窗口（不等下一次客户回调）
+    from gateway.pipeline import install_unflushed_lifecycle
+    install_unflushed_lifecycle(app, pipeline)
 
     # 会话存档回调骨架（与 KF 路径分离；真 SDK 拉取后续接）
     from gateway.archive import create_archive_router

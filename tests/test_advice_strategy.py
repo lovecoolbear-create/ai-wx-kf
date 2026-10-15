@@ -1,6 +1,8 @@
 """沟通策略草稿：事实打包 + 模板结构 + 报告不自动发"""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from ai_platform.shadow.advice_strategy import (
     TRIGGER_LABELS,
     build_facts_block,
@@ -60,13 +62,15 @@ def test_template_sparse_data_honest():
 
 
 def test_generate_payload_for_llm():
+    recent = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
     shadow = {
         "vitals": [
             {"type": "blood_sugar", "value": "6.1", "unit": "mmol/L",
-             "time": "2026-09-30T07:00:00"},
+             "time": recent.replace(hour=7, minute=0, second=0, microsecond=0)
+             .isoformat(timespec="seconds")},
         ],
         "meals": [{"text": "外卖盖浇饭", "features": ["油腻"],
-                   "time": "2026-09-29"}],
+                   "time": recent.date().isoformat()}],
         "safety": [{"kind": "medication", "text": "二甲双胍"}],
     }
     out = generate_advice_strategy(

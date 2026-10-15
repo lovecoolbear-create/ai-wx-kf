@@ -1,7 +1,9 @@
 """健康相关图片点评：路由只分大类，内容交给模型（不靠你逐图定规则）。
 
 模型只回 JSON（items / overall / kcal / tip）。代码拼成客户看到的话：
-记下了什么、认得出什么、大约热量、可选一句。不出现分段标题。
+记下了什么、认得出什么、大约热量。不出现分段标题。
+菜名由代码从认得出的叫法里定，不把外观长句当菜，也不编照片里没有的。
+overall 和 tip 落不到这顿食物或客户档案上就丢掉。
 不诊断、不改药。
 """
 from __future__ import annotations
@@ -24,21 +26,6 @@ _AUTO_PREF = re.compile(
 )
 
 Scene = str  # "meal" | "exercise" | "other"
-
-_VEG = (
-    "菜花", "花菜", "西兰花", "豆芽", "白菜", "青菜", "菠菜", "生菜", "芹菜",
-    "黄瓜", "西红柿", "番茄", "茄子", "豆角", "豆腐", "菌", "菇", "笋",
-    "萝卜", "南瓜", "西葫芦", "莴笋", "油麦菜", "空心菜", "海带", "木耳",
-)
-_PROTEIN = (
-    "肉", "猪", "牛", "羊", "鸡", "鸭", "鱼", "虾", "蛋", "豆腐", "豆干",
-    "猪耳", "排骨", "鸡翅", "牛肉", "羊肉",
-)
-_STARCH = (
-    "米饭", "白饭", "米饭", "面", "馒头", "包子", "饼", "粉", "粥", "土豆",
-    "红薯", "玉米", "年糕", "米粉", "面条",
-)
-_SOUP = ("汤", "羹", "粥")
 
 _SECTION_LABEL = re.compile(
     r"^(?:这顿我看清楚了|刚才那顿我记得|整体评价|热量估算(?:（[^）]*）)?|建议)\s*[:：]\s*"
@@ -128,10 +115,6 @@ def profile_focus_lines(
     if meds:
         lines.append("有在服药物：只给饮食生活方式建议，不评价、不调整用药")
     return lines[:4]
-
-
-def _hits(desc: str, words: tuple[str, ...]) -> list[str]:
-    return [w for w in words if w in (desc or "")]
 
 
 def _strip_label(text: str) -> str:
@@ -388,50 +371,293 @@ def critique_text_from_model(
     logged: bool = True,
     followup: bool = False,
     scene: Scene = "meal",
+    meal_desc: str = "",
+    ground_facts: list[str] | None = None,
 ) -> str:
-    """模型 JSON → 客户正文。不是 JSON 就返回空，调用方走薄兜底，不把旧分段原文发出去。"""
+    """模型 JSON → 客户正文。不是 JSON 就返回空，调用方走薄兜底，不把旧分段原文发出去。
+
+    餐图的菜名改成日常叫法。overall / tip 对不上这顿食物或档案就留空。
+    """
     data = _parse_critique_json(raw)
     if not data:
         return ""
+    scene = scene if scene in ("meal", "exercise", "other") else "meal"
+    items = list(data.get("items") or [])
+    overall = _scalar_item(data.get("overall"))
+    tip = _scalar_item(data.get("tip"))
+    if scene == "meal":
+        names = record_food_names(meal_desc, items)
+        if names:
+            items = names
+        else:
+            items = [n for n in items if _is_spoken_name(n)]
+        anchors = ground_anchors(items, meal_desc, ground_facts)
+        overall = _grounded_clause(overall, anchors)
+        tip = _grounded_clause(tip, anchors)
     text = render_critique_text(
-        items=data.get("items") or [],
-        overall=_scalar_item(data.get("overall")),
+        items=items,
+        overall=overall,
         kcal=_kcal_field(data.get("kcal")),
-        tip=_scalar_item(data.get("tip")),
+        tip=tip,
         logged=logged,
         followup=followup,
-        scene=scene if scene in ("meal", "exercise", "other") else "meal",
+        scene=scene,
     )
     if len(text) > 640:
         text = text[:637] + "…"
     return text
 
 
+# 外观修饰，不是菜名。从短语开头剥掉，剩下的才可能是日常叫法。
+_LEADING_VISUAL = re.compile(
+    r"^(?:"
+    r"带[\u4e00-\u9fff]{1,12}的|"
+    r"金黄色|浅色|深色|"
+    r"长条状|块状|颗粒状|片状|条状|"
+    r"(?:浅|深|淡|暗)?(?:褐|红|黄|绿|白|棕|黑|青|紫|橙|粉|灰)色|"
+    r"少许|少量|若干|一些|一份|一碗|一盘|一碟|"
+    r"桌上有|旁边(?:是|有)|盘子里有|碗里有|还有|以及|配上?|"
+    r"已记下这餐|已记下这次运动|刚才那顿是|这顿有|"
+    r"清淡|新鲜|有(?!机)(?=[\u4e00-\u9fff])"
+    r")"
+)
+# 「酱汁裹着五花肉」留下后面的叫法，不把整句外观当菜名。
+_WRAPS = re.compile(r"^[\u4e00-\u9fff]{1,8}着")
+_NAME_SPLIT = re.compile(r"[\n、，,；;。！？!?]|以及|还有|和|跟|及|配")
+_GENERIC_NAME = {"肉", "猪", "汤", "菜", "饭", "盘", "碗", "汁", "桌", "叶"}
+_NOT_FOOD = {
+    "看不清", "不清楚", "无法识别", "不确定", "不知道", "可能", "好像",
+    "图片", "照片", "画面", "不是饭菜", "饭菜",
+}
+_NOT_SPOKEN = re.compile(r"[的色状汁酱颗]")
+_NAMED_MEAL = re.compile(r"客户更正后的这餐[:：]\s*([^。\n]+)")
+
+# 总评/建议里这些词不能单独证明「这句是在说这顿饭」。
+_ANCHOR_STOP = {
+    "食材", "餐食", "均衡", "营养", "膳食", "纤维", "蔬菜", "丰富",
+    "多样", "多种", "一份", "这顿", "这餐", "可以", "考虑", "增加",
+    "一些", "进一步", "建议", "整体", "包含", "左右", "大约", "照片",
+    "画面", "客户", "看着", "这一", "一餐", "饮食", "健康", "搭配",
+    "来丰", "丰富膳", "膳食纤",
+}
+_COLOR_GRAM = re.compile(
+    r"^(?:[浅深淡暗]?[褐红黄绿白棕黑青紫橙粉灰]色?|金黄|浅色|深色|"
+    r"颗粒|长条|块状|片状|条状)$"
+)
+_FOOD_SENTENCE = re.compile(
+    r"^(?:已记下这餐|已记下这次|已收到这张图|这顿有|刚才那顿是)"
+)
+_KCAL_SENTENCE = re.compile(r"(?:大卡|千卡)")
+
+
+def _is_spoken_name(text: str) -> bool:
+    """日常会说的菜名或食物名。外观长句、单字大类不是。"""
+    s = (text or "").strip()
+    if not s or s in _GENERIC_NAME or s in _NOT_FOOD:
+        return False
+    if len(s) > 16:
+        return False
+    if not re.search(r"[\u4e00-\u9fff]", s):
+        return False
+    if _NOT_SPOKEN.search(s):
+        return False
+    return True
+
+
+def _reduce_phrase(phrase: str) -> str:
+    s = (phrase or "").strip()
+    for _ in range(8):
+        nxt = _LEADING_VISUAL.sub("", s, count=1).strip()
+        wrapped = _WRAPS.sub("", nxt, count=1).strip()
+        if wrapped and wrapped != nxt:
+            nxt = wrapped
+        if not nxt or nxt == s:
+            break
+        s = nxt
+    s = s.strip(" ：:，,。 ")
+    if len(s) > 2 and s.endswith("段"):
+        s = s[:-1]
+    return s.strip()
+
+
+def plain_food_names(text: str) -> list[str]:
+    """从识图或点评里抽出日常叫法。
+
+    只保留原文里实有的字，剥掉颜色、形状、酱汁这类外观。
+    剥不干净的长句丢掉，不另起一个照片里没有的菜名。
+    「米饭」在「糙米饭」里时不会再拆出一碗白米饭。
+    """
+    raw = (text or "").strip()
+    if not raw or re.match(r"^\s*不是饭菜", raw):
+        return []
+    named = _NAMED_MEAL.search(raw)
+    if named:
+        raw = named.group(1).strip()
+    out: list[str] = []
+    for part in _NAME_SPLIT.split(raw):
+        reduced = _reduce_phrase(part)
+        if not _is_spoken_name(reduced):
+            continue
+        if reduced not in out:
+            out.append(reduced)
+    return out
+
+
+def record_food_names(vl_text: str, recognized: list[str] | None = None) -> list[str]:
+    """档案菜名：优先用已经认出来、并且原文里有的叫法。没有就不编。"""
+    vl = (vl_text or "").strip()
+    vl_names = plain_food_names(vl)
+    if not vl:
+        chosen: list[str] = []
+        for raw in recognized or []:
+            for name in plain_food_names(raw) or (
+                    [raw.strip()] if _is_spoken_name(raw) else []):
+                if name not in chosen:
+                    chosen.append(name)
+        return chosen
+    chosen = []
+    for raw in recognized or []:
+        reduced = plain_food_names(raw)
+        candidates = reduced or ([raw.strip()] if _is_spoken_name(raw) else [])
+        for name in candidates:
+            if name in chosen:
+                continue
+            if name in vl or any(name == n or name in n or n in name for n in vl_names):
+                chosen.append(name)
+    return chosen or vl_names
+
+
+def meal_record_from_texts(texts: list[str]) -> tuple[str, list[str]]:
+    """餐图落库用的 item 和 foods。没有叫法就只用餐次，不存识图段落。"""
+    from shared.utils.photo_intent import (
+        critique_image_text, meal_label_cn, meal_slot_from_texts,
+    )
+    names = plain_food_names(critique_image_text(texts))
+    if names:
+        return "、".join(names), names
+    return meal_label_cn(meal_slot_from_texts(texts)), []
+
+
+def _cjk_runs(text: str) -> list[str]:
+    return re.findall(r"[\u4e00-\u9fff]{2,}", text or "")
+
+
+def _content_grams(text: str) -> list[str]:
+    out: list[str] = []
+    for run in _cjk_runs(text):
+        for n in (2, 3, 4):
+            if len(run) < n:
+                continue
+            for i in range(0, len(run) - n + 1):
+                out.append(run[i:i + n])
+    return out
+
+
+def _profile_tokens(facts: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for line in facts or []:
+        text = str(line or "")
+        for pat in (r"标签\s*(.+)", r"在用\s*(.+)"):
+            m = re.search(pat, text)
+            if not m:
+                continue
+            out.extend(
+                p.strip() for p in re.split(r"[、，,\s]+", m.group(1)) if p.strip()
+            )
+        out.extend(re.findall(r"\d+(?:\.\d+)?", text))
+    return [t for t in out if len(t) >= 2]
+
+
+def ground_anchors(
+    names: list[str] | None,
+    vl_text: str = "",
+    facts: list[str] | None = None,
+) -> list[str]:
+    """这顿认得出的叫法、描述里的实词、档案里的标签/用药/读数。"""
+    anchors: list[str] = []
+    for name in names or []:
+        name = (name or "").strip()
+        if name and name not in anchors:
+            anchors.append(name)
+    for gram in _content_grams(vl_text):
+        if gram in _ANCHOR_STOP or _COLOR_GRAM.fullmatch(gram):
+            continue
+        if gram not in anchors:
+            anchors.append(gram)
+    for token in _profile_tokens(facts):
+        if token not in anchors:
+            anchors.append(token)
+    return anchors
+
+
+def _grounded_clause(text: str, anchors: list[str]) -> str:
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if any(a and a in t for a in anchors):
+        return t
+    return ""
+
+
+def _clauses(text: str) -> list[str]:
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        bits = re.findall(r"[^。]+。?", line)
+        out.extend(b.strip() for b in bits if b.strip())
+    return out
+
+
+def normalize_meal_receipt(
+    text: str,
+    vl_text: str = "",
+    ground_facts: list[str] | None = None,
+    *,
+    logged: bool = True,
+    followup: bool = False,
+) -> str:
+    """回执里的菜名改成代码认定的叫法；没有依据的总评和建议去掉。"""
+    from shared.utils.meal_correction import foods_from_critique
+
+    names = record_food_names(vl_text, foods_from_critique(text))
+    anchors = ground_anchors(names, vl_text, ground_facts)
+    kcal_bits: list[str] = []
+    extras: list[str] = []
+    for clause in _clauses(text):
+        if _KCAL_SENTENCE.search(clause) and re.search(r"\d", clause):
+            kcal_bits.append(clause)
+            continue
+        if _FOOD_SENTENCE.match(clause):
+            continue
+        kept = _grounded_clause(clause, anchors)
+        if not kept:
+            # 识图原文里的句子是这顿饭的事实，不是放在任意一餐也成立的套话。
+            bare = clause.strip().rstrip("。！？!?")
+            if bare and bare in (vl_text or ""):
+                kept = clause
+        if kept and kept not in extras:
+            extras.append(kept)
+    body = render_critique_text(
+        items=names,
+        kcal=" ".join(kcal_bits),
+        overall="",
+        tip="",
+        logged=logged,
+        followup=followup,
+        scene="meal",
+    )
+    lines = [body] if body else []
+    for extra in extras:
+        if extra and extra not in body:
+            lines.append(_sentence(extra))
+    return "\n".join(p for p in lines if p).strip()
+
+
 def _recognized_dishes(desc: str) -> list[str]:
     """从描述里抽出认得出的菜名。不评价油、主食或蛋白质够不够。"""
-    named_meal = re.search(r"客户更正后的这餐[:：]\s*([^。\n]+)", desc or "")
-    if named_meal:
-        dish = named_meal.group(1).strip()
-        return [dish] if dish else []
-    # 「米饭」嵌在「糙米饭」里不是另一碗白米饭
-    plain_rice = bool(
-        re.search(r"(?<![糙杂全])米饭", desc or "")
-        or "白饭" in (desc or "")
-        or "白米饭" in (desc or "")
-    )
-    def take(words: tuple[str, ...], n: int) -> list[str]:
-        out: list[str] = []
-        for w in _hits(desc, words):
-            if w in ("肉", "猪", "汤", "菜") or w in out:
-                continue
-            if w == "米饭" and not plain_rice:
-                continue
-            out.append(w)
-            if len(out) >= n:
-                break
-        return out
-
-    return take(_VEG, 3) + take(_PROTEIN, 2) + take(_STARCH, 1) + take(_SOUP, 1)
+    return plain_food_names(desc)
 
 
 def rule_fallback_critique(
@@ -497,6 +723,16 @@ def _meal_profile_facts(
     return facts
 
 
+def meal_ground_facts(
+    *,
+    tags: list | None = None,
+    meds: list | None = None,
+    health: dict | None = None,
+) -> list[str]:
+    """餐图回执用来判断建议有没有档案依据。只含原样事实。"""
+    return _meal_profile_facts(tags=tags, meds=meds, health=health)
+
+
 def build_critique_user_payload(
     meal_desc: str,
     *,
@@ -513,7 +749,7 @@ def build_critique_user_payload(
     else:
         focus = profile_focus_lines(tags=tags, meds=meds, health=health)
     frameworks = {
-        "meal": "只填 JSON 的 items、overall、kcal、tip。kcal 用约或区间。",
+        "meal": "只填 JSON 的 items、overall、kcal、tip。kcal 用约或区间。overall 和 tip 没有依据就留空。",
         "exercise": "items 写看得见的活动。不要编组数或重量。",
         "other": "overall 一句。items 与 kcal 可空。",
     }
@@ -554,10 +790,10 @@ PHOTO_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的图片点�
 只输出一个 JSON 对象，不要 markdown，不要其它文字：
 {"items":[],"overall":"","kcal":"","tip":""}
 
-- items：这张图里认得出的食物，或看得见的活动。没有就 []。不要编没看到的菜、重量、组数或时长。
-- overall：可空。有内容也只是一句，不要加小标题。
+- items：认得出的食物用日常会说的名字，或看得见的活动。没有就 []。不要把颜色、形状、酱汁这类外观长句当成名字。不要编没看到的菜、重量、组数或时长。
+- overall：默认空字符串。只有这一句离开这顿饭里认得出的食物，或离开 profile_focus 里已有的目标、标签、指标就不成立时才写一句。放在任意一餐都成立的总评不要写。
 - kcal：meal 时写这一餐的大约总区间，必须含「约」或数字区间，并写明按一个人吃、不是称过。看不清或不是餐就 ""。
-- tip：可空。有就一句，只针对这一餐或这一次。不要列清单。
+- tip：默认空字符串。只有依据本顿认得出的食物，或 profile_focus 里已有的目标、标签、指标时才写一句。没有这种依据就留空。不要写不看这顿、不看档案也成立的通用建议。不要列清单。
 
 禁止诊断、改药、承诺疗效，禁止把指标说成正常、危险或达标。
 profile_focus、recent_metrics_hint 里的日期是记录日，对照 as_of 判断新旧；不要把较早的读数说成近期。
