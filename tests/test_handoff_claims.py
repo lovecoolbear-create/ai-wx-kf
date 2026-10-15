@@ -821,13 +821,9 @@ def test_hold_ack_unchanged_and_failure_still_saves_draft(monkeypatch):
     finally:
         s.close()
     held = pipe._reply(["这两天有点头晕"], KF, USER, "hold-1")
-    assert held == QA_HOLD_ACK
-    s = db.get_session()
-    try:
-        drafts = AdviceDraftRepository(s).list_for_client(USER)
-    finally:
-        s.close()
-    assert any("头晕" in (row.draft_text or "") for row in drafts)
+    assert "没睡好" in held
+    assert held != QA_HOLD_ACK
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
 
     failed = _pipe(monkeypatch, out)
     failed.understander.understand = lambda *a, **k: UnderstandResult(
@@ -897,8 +893,11 @@ def test_advisor_bound_keyword_alone_does_not_open_handoff(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(["你们退费政策怎么算"], KF, USER, "fee-bound")
-    from ai_platform.generate.generator import CONTROLLED_DEFER, CONTROLLED_TOPIC_HANDOFF
-    assert reply == QA_HOLD_ACK
+    from ai_platform.generate.generator import (
+        CONTROLLED_DEFER, CONTROLLED_NO_TRANSFER, CONTROLLED_TOPIC_HANDOFF,
+    )
+    assert reply == CONTROLLED_NO_TRANSFER
+    assert reply != QA_HOLD_ACK
     assert not any(row.flag == CONTROLLED_TOPIC_HANDOFF for row in _alerts())
     assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
     s = db.get_session()
@@ -1128,7 +1127,9 @@ def test_composer_needs_human_is_what_the_alert_follows(monkeypatch):
     assert _handoff_flags() == ["ESCALATE_HANDOFF"]
     row = next(item for item in _alerts() if item.flag == "ESCALATE_HANDOFF")
     assert "终审要顾问看" in (row.detail or "")
-    assert "转交" in reply
+    assert reply == QA_HOLD_ACK
+    assert "您的顾问" in reply
+    assert "转交" not in reply
 
 
 def _chat_ask(monkeypatch, *, needs_human: bool, text: str, reason: str = ""):
@@ -1248,7 +1249,8 @@ def test_negated_human_request_keeps_breakfast_answer(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply([text], KF, USER, "neg-breakfast")
-    assert reply == QA_HOLD_ACK
+    assert "粗粮" in reply
+    assert reply != QA_HOLD_ACK
     assert reply != gate_templates.ESCALATE_HANDOFF_REPLY
     assert "已通知对方" not in reply
     assert "ESCALATE_HANDOFF" not in _handoff_flags()

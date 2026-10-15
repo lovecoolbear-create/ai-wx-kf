@@ -15,15 +15,15 @@ def test_lifestyle_qa_sends_short_and_saves_draft():
     assert d.client_reply != QA_HOLD_ACK
 
 
-def test_lifestyle_held_when_advisor_bound():
+def test_lifestyle_sends_when_advisor_bound_without_needs_human():
     d = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="lifestyle", alerts=[],
         reply="维生素C有助于抗氧化。",
         service_mode="advisor_bound")
-    assert d.mode == "hold"
-    assert d.client_reply == QA_HOLD_ACK
-    assert d.save_draft is True
-    assert "维生素C" in d.draft_text
+    assert d.mode == "send"
+    assert "维生素C" in d.client_reply
+    assert d.client_reply != QA_HOLD_ACK
+    assert "已转达" not in d.client_reply
 
 
 def test_input_still_sends_when_advisor_bound():
@@ -35,15 +35,26 @@ def test_input_still_sends_when_advisor_bound():
     assert "6.2" in d.client_reply
 
 
-def test_medical_qa_holds():
-    d = decide_client_send(
+def test_medical_qa_sends_until_needs_human():
+    """挂顾问的 medical 不再整段暂缓。只有 needs_human 才换成转交回执。"""
+    plain = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
         reply="是否确诊需要医院检查，由医生判断。",
         service_mode="advisor_bound")
-    assert d.mode == "hold"
-    assert d.save_draft is True
-    assert d.client_reply == QA_HOLD_ACK
-    assert "确诊" in d.draft_text
+    assert plain.mode == "send"
+    assert "医院检查" in plain.client_reply
+    assert plain.client_reply != QA_HOLD_ACK
+
+    held = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
+        reply="是否确诊需要医院检查，由医生判断。",
+        service_mode="advisor_bound", needs_human=True)
+    assert held.mode == "hold"
+    assert held.save_draft is True
+    assert held.client_reply == QA_HOLD_ACK
+    assert "您的顾问" in held.client_reply
+    assert "请稍候" not in held.client_reply
+    assert "确诊" in held.draft_text
 
 
 def test_bound_meal_critique_sends_even_when_marked_medical():
@@ -103,6 +114,17 @@ def test_profile_incomplete_sends_degraded_edu():
     assert d.mode == "send"
     assert d.save_draft is True
     assert "清淡饮食" in d.client_reply
+
+
+def test_record_lookup_is_not_held_for_bound_qa():
+    fact = "昨天晚餐有记录：19:44 紫米饭、肠粉或米皮卷"
+    d = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="lifestyle", alerts=[],
+        reply=fact, service_mode="advisor_bound", record_lookup=True,
+        needs_human=True)
+    assert d.mode == "send"
+    assert d.client_reply == fact
+    assert "已转达" not in d.client_reply
 
 
 def test_redline_replace_sends():

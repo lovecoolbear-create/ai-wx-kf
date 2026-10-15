@@ -1386,6 +1386,16 @@ class KfPipeline:
         if not (getattr(output, "needs_human_reason", "") or "").strip():
             output.needs_human_reason = "客户明确要求人工"
 
+    @staticmethod
+    def _mark_plan_change(output, text: str) -> None:
+        """改方案不是通识问答。模型漏标时也交给顾问，不把方案草稿直发给客户。"""
+        from shared.utils.plan_status import is_plan_change_request
+        if output is None or not is_plan_change_request(text or ""):
+            return
+        output.needs_human = True
+        if not (getattr(output, "needs_human_reason", "") or "").strip():
+            output.needs_human_reason = "客户要求调整方案"
+
     def _rewrite_false_claim_once(self, reply: str, user_text: str) -> str | None:
         """COMPOSER 开着时请终审改一次。关着或失败就交给剥离。"""
         from ai_platform.generate.composer import (
@@ -1434,20 +1444,52 @@ class KfPipeline:
         from shared.constants.service_mode import (
             MODE_ADVISOR_BOUND, normalize_service_mode,
         )
-        from shared.utils.send_policy import QA_HOLD_ACK
         bound = normalize_service_mode(
             getattr(profile, "service_mode", None)) == MODE_ADVISOR_BOUND
         if not bound or not symptom_topic(text or ""):
             return None
+        self._raise_alerts(
+            AlertRepository(session), open_kfid, external_userid,
+            ["ESCALATE_HANDOFF"], ["model_unavailable_symptom"], text or "")
         AdviceDraftRepository(session).save(
             client_id=profile.id, external_userid=external_userid,
             open_kfid=open_kfid, kind="symptom",
             user_text=text or "",
             draft_text="（模型暂不可用，请顾问直接看客户原话）\n" + (text or ""))
+        from shared.utils.handoff_copy import hold_ack
+        receipt = hold_ack()
         MessageLogRepository(session).log(
-            open_kfid, external_userid, "out", QA_HOLD_ACK,
+            open_kfid, external_userid, "out", receipt,
             gate_action="advisor_hold")
-        return QA_HOLD_ACK
+        return receipt
+
+    def _record_lookup_reply(
+        self, session, profile, open_kfid: str, external_userid: str, text: str,
+    ) -> str | None:
+        """餐食/补剂用药打卡/运动/饮水有没有记下。事实用代码查库。
+
+        同一句里有症状：先答记录，再按有没有顾问走原来的升级（建单或说明没人可转）。
+        """
+        from shared.constants.service_mode import is_advisor_bound
+        from shared.utils.handoff_copy import hold_ack
+        from shared.utils.record_lookup import (
+            lookup_has_symptom, parse_record_lookup, render_record_answer,
+        )
+        spec = parse_record_lookup(text or "")
+        if spec is None or profile is None:
+            return None
+        rows = RecordRepository(session).list_since(profile.id, spec.since)
+        fact = render_record_answer(spec, rows, ask_text=text or "")
+        if not lookup_has_symptom(text or ""):
+            return fact
+        if is_advisor_bound(getattr(profile, "service_mode", None)):
+            userid = (getattr(profile, "bound_advisor_userid", None) or "").strip()
+            self._raise_alerts(
+                AlertRepository(session), open_kfid, external_userid,
+                ["ESCALATE_HANDOFF"], ["record_lookup_with_symptom"], text or "")
+            receipt = hold_ack() if userid else hold_ack(target="人工客服")
+            return fact + "\n" + receipt
+        return fact + "\n" + gate_templates.NO_ASSIGNED_ADVISOR
 
     # ---------- 前置分发：S16 身份披露 + S8 授权门（纯代码，不过 LLM） ----------
 
@@ -1617,6 +1659,15 @@ class KfPipeline:
                     self._send(open_kfid, external_userid, answer)
                     logger.info("自查回复 -> %s: %s %s",
                                 external_userid[:8], spec.time_label, spec.metric)
+                    return True
+                looked = self._record_lookup_reply(
+                    session, profile, open_kfid, external_userid, text)
+                if looked:
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               looked, gate_action="self_query")
+                    self._send(open_kfid, external_userid, looked)
+                    logger.info("记录自查 -> %s", external_userid[:8])
                     return True
                 # S15 纠错撤销：纯代码识别，命中即短路（不进 LLM、不落新记录）
                 from shared.utils.correction import detect_correction
@@ -1919,6 +1970,14 @@ class KfPipeline:
             from shared.constants.redlines import input_redline_kind
             user_line = user_text_only(texts) or text
             redline_now = input_redline_kind(user_line)
+            if not redline_now and profile.consented_at is not None:
+                looked = self._record_lookup_reply(
+                    session, profile, open_kfid, external_userid, user_line)
+                if looked:
+                    msglog.log(open_kfid, external_userid, "out",
+                               looked, gate_action="self_query")
+                    logger.info("记录自查 -> %s", external_userid[:8])
+                    return looked
 
             # 体检报告身份不符三选一（须在体成分对比闸之前，避免「整体分析」被 BMI 空回执截走）
             pending_ri = self._pending_report_identity.get(key)
@@ -2765,6 +2824,7 @@ class KfPipeline:
                     finally:
                         sess.close()
                 self._mark_explicit_human(result.output, user_line)
+                self._mark_plan_change(result.output, user_line)
                 final_reply = self.generator.generate(
                     user_text=text, gate_result=gate_result,
                     understanding_output=result.output, client=client,
@@ -2777,8 +2837,9 @@ class KfPipeline:
                         and not extracted_symptom_or_critical(result.output)):
                     result.output.needs_human = False
                     result.output.needs_human_reason = ""
-                # 终审若把旗标清掉，原文点名要人仍然算。
+                # 终审若把旗标清掉，原文点名要人、改方案仍然算。
                 self._mark_explicit_human(result.output, user_line)
+                self._mark_plan_change(result.output, user_line)
                 self._raise_model_handoff(
                     alerts, gate_result, result.output, profile,
                     open_kfid, external_userid, text)
@@ -2813,8 +2874,16 @@ class KfPipeline:
             # 开着终审就重写一次，然后删句。用药打卡不允许声称已记录。
             # 闸门的转人工 / 危急 / 升级模板不进这里。
             from shared.constants.service_mode import is_advisor_bound
+            from shared.utils.record_lookup import parse_record_lookup
             advisor_bound = is_advisor_bound(
                 getattr(profile, "service_mode", None))
+            _lookup = None if redline_now else parse_record_lookup(user_line)
+            if _lookup is not None and gate_result.action.value == "allow":
+                # 早退没接住时的兜底：事实仍以库为准，不采用模型编的有没有记录。
+                looked = self._record_lookup_reply(
+                    session, profile, open_kfid, external_userid, user_line)
+                if looked:
+                    final_reply = looked
             if gate_result.action.value == "allow":
                 from shared.utils.send_policy import decide_client_send
                 _intent = (result.output.intent.value
@@ -2829,6 +2898,9 @@ class KfPipeline:
                     user_text=user_line,
                     output=result.output,
                 )
+                _needs_human = bool(
+                    result.output is not None
+                    and getattr(result.output, "needs_human", False))
                 _tentative = decide_client_send(
                     gate_action=gate_result.action.value,
                     intent=_intent,
@@ -2838,6 +2910,8 @@ class KfPipeline:
                     service_mode=getattr(profile, "service_mode", None) or "self",
                     preserve_full=_locked,
                     symptom_topic=symptom_topic(user_line),
+                    needs_human=_needs_human,
+                    record_lookup=_lookup is not None,
                 )
                 _draft_saved = bool(
                     _tentative.mode == "hold"
@@ -2859,8 +2933,8 @@ class KfPipeline:
                 final_reply = guard_portrait_reply(
                     text, final_reply or "", locals().get("portrait"))
 
-            # 发送策略：lifestyle/通识营养短答直发（档案已注入理解层）；
-            # 挂顾问的医疗/症状进草稿+短承接；自用在红线内直出
+            # 发送策略：问答直出。挂顾问不再按 lifestyle/medical 整段暂缓。
+            # needs_human、红线、点名转人工才进草稿。记录查询即使漏进模型也不暂缓。
             from shared.utils.send_policy import decide_client_send
             from persistence.repositories import AdviceDraftRepository
             intent_val = (result.output.intent.value
@@ -2875,6 +2949,9 @@ class KfPipeline:
                 user_text=user_line,
                 output=result.output,
             )
+            _needs_human_now = bool(
+                result.output is not None
+                and getattr(result.output, "needs_human", False))
             decision = decide_client_send(
                 gate_action=gate_result.action.value,
                 intent=intent_val,
@@ -2884,6 +2961,8 @@ class KfPipeline:
                 service_mode=getattr(profile, "service_mode", None) or "self",
                 preserve_full=critique_locked,
                 symptom_topic=symptom_topic(user_line),
+                needs_human=_needs_human_now,
+                record_lookup=_lookup is not None,
             )
             draft_saved = False
             if decision.save_draft and (decision.draft_text or "").strip():

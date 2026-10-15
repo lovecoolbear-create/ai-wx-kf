@@ -247,7 +247,7 @@ def test_stomachache_with_meal_eval_stays_with_advisor(monkeypatch):
     reply = pipe._reply([ask], KF, USER, "mid-stomach")
 
     assert reply.startswith(QA_HOLD_ACK)
-    assert "已转达顾问" in reply
+    assert "已转达您的顾问" in reply
     assert SHORT not in reply
     assert not understander.hints
     assert output.extracted_data.symptoms == ["胃疼"]
@@ -283,7 +283,7 @@ def test_plan_change_still_goes_to_advisor(monkeypatch):
     reply = pipe._reply(
         ["这顿饭怎么样，帮我调整一下方案"], KF, USER, "mid-plan")
     assert reply.startswith(QA_HOLD_ACK)
-    assert "已转达顾问" in reply
+    assert "已转达您的顾问" in reply
     assert SHORT not in reply
     assert not understander.hints
     assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())

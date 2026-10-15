@@ -596,13 +596,14 @@ def test_advisor_symptom_hold_and_model_failure(monkeypatch):
     finally:
         s.close()
     held = pipe._reply(["这两天有点头晕"], KF, USER, "sym-bound")
-    assert held == QA_HOLD_ACK
+    assert long in held
+    assert held != QA_HOLD_ACK
     s = db.get_session()
     try:
         drafts = AdviceDraftRepository(s).list_for_client(USER)
     finally:
         s.close()
-    assert any(long in (row.draft_text or "") for row in drafts)
+    assert not any(long in (row.draft_text or "") for row in drafts)
 
     failed, _stub = _pipe(monkeypatch, fail=True)
     s = db.get_session()
@@ -630,7 +631,11 @@ def test_advisor_symptom_hold_and_model_failure(monkeypatch):
 
 def test_no_forced_goal_question():
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.13" in prompt.splitlines()[0]
+    assert "v1.1.14" in prompt.splitlines()[0]
+    assert "改正在执行的方案" in prompt
+    assert "读数持续变差" in prompt
+    assert "坚持不下去了" in prompt
+    assert "已经转达" in prompt
     assert '"needs_human": false' in prompt
     assert '"needs_human_reason": ""' in prompt
     assert "你最近是想减脂还是稳血糖啊？" not in prompt
