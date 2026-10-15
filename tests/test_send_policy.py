@@ -46,6 +46,18 @@ def test_medical_qa_holds():
     assert "确诊" in d.draft_text
 
 
+def test_bound_meal_critique_sends_even_when_marked_medical():
+    """单餐短评整段直发。模型标成 medical 也不换成顾问承接。"""
+    critique = "蛋白少了些，青菜可以再多一点。"
+    d = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],
+        reply=critique, service_mode="advisor_bound", preserve_full=True)
+    assert d.mode == "send"
+    assert d.client_reply == critique
+    assert d.client_reply != QA_HOLD_ACK
+    assert "已转达顾问" not in d.client_reply
+
+
 def test_medical_qa_sends_for_self_use():
     d = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="medical", alerts=[],

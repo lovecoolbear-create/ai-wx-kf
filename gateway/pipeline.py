@@ -42,13 +42,14 @@ from shared.utils.adherence import (
     is_meal_skip_report, pending_checkin, statement_checkin,
 )
 from shared.utils.clarify_followup import (
-    already_critiqued_this_meal, dialog_excerpt, followup_kind,
+    customer_sees_meal_critique, dialog_excerpt,
+    extracted_symptom_or_critical, followup_kind,
     followup_fallback_text, followup_meal_hint, is_clarify_prompt,
     is_fact_correction,
-    is_meal_annotation, is_meal_critique, is_meal_portion_note,
+    is_meal_annotation, is_meal_portion_note,
     last_assistant_text, last_logged_kind, latest_meal_desc,
     meal_already_acked, meal_slot_correction, recent_portion_note,
-    should_recritique_recent_meal,
+    single_meal_eval_for_customer,
 )
 from shared.utils.confirm_intent import (
     confirm_decision, explicit_confirm_combo, looks_like_question,
@@ -2503,46 +2504,44 @@ class KfPipeline:
                     seen, profile, health, logged=True, scene="exercise")
                 logger.info("运动图点评增强 -> %s", external_userid[:8])
 
-            # 无新图但客户追问这一餐：用刚才那餐再点评（不重复落库）。
-            # 必须有餐食指代（这顿/营养素等）。医疗、危急、已抽出的指标/症状不覆盖。
+            # 无新图但客户在评价刚吃的一餐：用餐评层重写，整段发给客户。
+            # 刚记下的食材+热量回执不是评价。若改走普通问答，挂顾问的
+            # lifestyle/medical 会被发成「已转达顾问」。
+            # 模型只是把纯餐评标成 medical，仍走这里。
+            # 抽出了症状或危急指标就不走：那些要留给顾问，不能清掉。
+            # 用药、危急原文、症状词、改方案、指标读数、点名转人工也不进。
             # 会话餐图全文优先；有时间戳时更新的文字饮食可以盖过旧餐评。
-            if result.output is not None and not redline_now:
-                ex_now = result.output.extracted_data
-                qa_now = result.output.qa_subtype
-                medicalish = (
-                    result.output.intent == Intent.ESCALATE
-                    or (result.output.intent == Intent.QA
-                        and qa_now is not None and qa_now.value == "medical")
-                    or bool(ex_now.metrics) or bool(ex_now.symptoms)
-                )
-                if (not image_lines(texts)
-                        and should_recritique_recent_meal(u_only)
-                        and not medicalish
-                        and not ex_now.diet
-                        and not ex_now.exercise):
-                    meal_hint = followup_meal_hint(history, health)
-                    if meal_hint:
-                        if already_critiqued_this_meal(history, meal_hint):
-                            logger.info(
-                                "追问餐已点评过，转问答 -> %s",
-                                external_userid[:8])
-                        else:
-                            from shared.schemas.understanding import QaSubtype
-                            result.output.intent = Intent.QA
-                            result.output.qa_subtype = QaSubtype.LIFESTYLE
-                            result.output.draft_reply = self._compose_photo_critique(
-                                meal_hint, profile, health, logged=False,
-                                scene="meal", followup=True)
-                            if not (result.output.draft_reply or "").strip():
-                                fallback = followup_fallback_text(meal_hint)
-                                if fallback:
-                                    result.output.draft_reply = fallback
-                            result.output.clarification_needed = False
-                            result.output.clarification_question = None
-                            result.output.reply_lock = "meal_critique"
-                            logger.info(
-                                "追问餐点评(用近餐) hint=%.60s -> %s",
-                                meal_hint[:60], external_userid[:8])
+            if (result.output is not None and not redline_now
+                    and not image_lines(texts)
+                    and single_meal_eval_for_customer(u_only)
+                    and not extracted_symptom_or_critical(result.output)):
+                meal_hint = followup_meal_hint(history, health)
+                if meal_hint:
+                    from shared.schemas.understanding import QaSubtype
+                    ex_now = result.output.extracted_data
+                    result.output.intent = Intent.QA
+                    result.output.qa_subtype = QaSubtype.LIFESTYLE
+                    result.output.draft_reply = self._compose_photo_critique(
+                        meal_hint, profile, health, logged=False,
+                        scene="meal", followup=True)
+                    if not (result.output.draft_reply or "").strip():
+                        fallback = followup_fallback_text(meal_hint)
+                        if fallback:
+                            result.output.draft_reply = fallback
+                    result.output.clarification_needed = False
+                    result.output.clarification_question = None
+                    result.output.reply_lock = "meal_critique"
+                    result.output.needs_human = False
+                    result.output.needs_human_reason = ""
+                    result.output.risk_flags = ["NONE"]
+                    ex_now.diet = []
+                    ex_now.exercise = []
+                    ex_now.symptoms = []
+                    ex_now.metrics = []
+                    ex_now.adherence = None
+                    logger.info(
+                        "追问餐点评(用近餐) hint=%.60s -> %s",
+                        meal_hint[:60], external_userid[:8])
 
             # 跳餐叙述：记饮食事实，清掉误判的方案依从（无方案也不走 NO_PLAN 罐头）
             if result.output is not None:
@@ -2771,6 +2770,13 @@ class KfPipeline:
                     understanding_output=result.output, client=client,
                     knowledge_search=_kb_search, health=health,
                     history=history)
+                # 单餐评价不转顾问。终审若又标了 needs_human，这里清掉。
+                # 抽出症状或危急指标的不在此列。点名转人工由紧接着的标记重新设上。
+                if (result.output is not None
+                        and single_meal_eval_for_customer(user_line)
+                        and not extracted_symptom_or_critical(result.output)):
+                    result.output.needs_human = False
+                    result.output.needs_human_reason = ""
                 # 终审若把旗标清掉，原文点名要人仍然算。
                 self._mark_explicit_human(result.output, user_line)
                 self._raise_model_handoff(
@@ -2816,10 +2822,12 @@ class KfPipeline:
                 _qa = None
                 if result.output is not None and result.output.qa_subtype is not None:
                     _qa = result.output.qa_subtype.value
-                _locked = bool(
-                    result.output is not None
-                    and getattr(result.output, "reply_lock", None) == "meal_critique"
-                    and is_meal_critique(final_reply or "")
+                _locked = customer_sees_meal_critique(
+                    reply_lock=getattr(result.output, "reply_lock", None)
+                    if result.output is not None else None,
+                    reply=final_reply or "",
+                    user_text=user_line,
+                    output=result.output,
                 )
                 _tentative = decide_client_send(
                     gate_action=gate_result.action.value,
@@ -2860,10 +2868,12 @@ class KfPipeline:
             qa_sub = None
             if result.output is not None and result.output.qa_subtype is not None:
                 qa_sub = result.output.qa_subtype.value
-            critique_locked = bool(
-                result.output is not None
-                and getattr(result.output, "reply_lock", None) == "meal_critique"
-                and is_meal_critique(final_reply or "")
+            critique_locked = customer_sees_meal_critique(
+                reply_lock=getattr(result.output, "reply_lock", None)
+                if result.output is not None else None,
+                reply=final_reply or "",
+                user_text=user_line,
+                output=result.output,
             )
             decision = decide_client_send(
                 gate_action=gate_result.action.value,
