@@ -198,6 +198,7 @@ SCAN_PREFIXES = ("strip_", "guard_", "_dedup_", "dedup_", "drop_")
 # 名字像但不是回复后处理的函数（解析/工具类）
 IGNORED: frozenset[str] = frozenset({
     "_strip_negation_tail",   # 菜名解析
+    "strip_meal_vl_mark",     # 去掉内部「餐食图」标记，不是出站回复后处理
 })
 
 

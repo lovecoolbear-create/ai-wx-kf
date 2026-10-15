@@ -74,7 +74,7 @@ from shared.utils.photo_intent import (
     description_looks_like_meal, diet_hint_from_texts,
     guess_activity_from_texts, image_lines, is_image_only_batch,
     is_meal_log_caption, is_meal_question, is_photo_opinion_ask,
-    is_third_party_meal, meal_label_cn,
+    is_third_party_meal, mark_meal_vl, meal_label_cn,
     meal_slot_from_texts, meal_vl_preferred, user_text_only, wants_explicit_log,
 )
 
@@ -127,6 +127,14 @@ _CONTEXT_SENSITIVE = {"blood_glucose", "blood_pressure", "heart_rate"}
 def _fmt_num(v) -> str:
     f = float(v)
     return str(int(f)) if f == int(f) else str(f)
+
+
+def _diet_from_texts(texts, hint, meal=None):
+    """有餐食细描述时，健康本菜名用 VL 原文（含「像」），否则用短标签。"""
+    from shared.schemas.understanding import DietItem
+    from shared.utils.meal_critique import diet_item_for_record
+    label, foods = diet_item_for_record(texts, hint)
+    return DietItem(item=label, meal=meal, foods=foods)
 
 
 def _profile_summary(p) -> str:
@@ -1106,7 +1114,8 @@ class KfPipeline:
         mode = meal_vl_preferred(context)
         if mode is True:
             logger.info("餐图上下文，走细描述")
-            return self.understander.describe_image(image_bytes, meal_mode=True)
+            return mark_meal_vl(
+                self.understander.describe_image(image_bytes, meal_mode=True))
         if mode is False:
             logger.info("非餐图上下文，走短描述")
             return self.understander.describe_image(image_bytes, meal_mode=False)
@@ -1117,7 +1126,7 @@ class KfPipeline:
                 image_bytes, meal_mode=True) or "").strip()
             # 细描述若否认是饭菜，保留短描述，避免按餐食提示词编菜
             if rich and not rich.startswith("不是饭菜"):
-                return rich
+                return mark_meal_vl(rich)
         return desc
 
     def _want_product_ingest(self, open_kfid: str, external_userid: str) -> bool:
@@ -1996,7 +2005,9 @@ class KfPipeline:
                                  else sm.CONFIRM_LOG_DONE.format(label=act))
                     else:
                         item = pending_c.get("diet_item") or "饮食"
-                        ex = ExtractedData(diet=[DietItem(item=item)])
+                        foods = pending_c.get("diet_foods") or None
+                        ex = ExtractedData(diet=[DietItem(
+                            item=item, foods=foods)])
                         records.save_input(
                             client_id=profile.id,
                             raw_text=pending_c.get("raw_text") or text,
@@ -2157,7 +2168,7 @@ class KfPipeline:
             if result.parse_error and any(
                     (t or "").startswith("[图片]") for t in texts):
                 from shared.schemas.understanding import (
-                    DietItem, ExtractedData, UnderstandingOutput)
+                    ExtractedData, UnderstandingOutput)
                 if is_meal_log_caption(texts):
                     hint = diet_hint_from_texts(texts)
                     slot = meal_slot_from_texts(texts)
@@ -2165,7 +2176,7 @@ class KfPipeline:
                         output=UnderstandingOutput(
                             intent=Intent.INPUT,
                             extracted_data=ExtractedData(
-                                diet=[DietItem(item=hint, meal=slot)]),
+                                diet=[_diet_from_texts(texts, hint, slot)]),
                             draft_reply=self._compose_meal_critique(
                                 critique_image_text(texts) or hint,
                                 profile, health, logged=True),
@@ -2210,7 +2221,7 @@ class KfPipeline:
                             output=UnderstandingOutput(
                                 intent=Intent.INPUT,
                                 extracted_data=ExtractedData(
-                                    diet=[DietItem(item=hint)]),
+                                    diet=[_diet_from_texts(texts, hint)]),
                                 draft_reply=self._compose_photo_critique(
                                     critique_image_text(texts) or hint,
                                     profile, health, logged=True,
@@ -2243,6 +2254,7 @@ class KfPipeline:
                             }
                         elif desc_suggests_diet(texts):
                             hint = diet_hint_from_texts(texts)
+                            named = _diet_from_texts(texts, hint)
                             critique = self._compose_photo_critique(
                                 critique_image_text(texts) or hint,
                                 profile, health, logged=False,
@@ -2250,7 +2262,8 @@ class KfPipeline:
                             ask = critique.rstrip() + sm.PHOTO_DIET_ASK_TAIL
                             self._pending_confirm[key] = {
                                 "kind": "diet",
-                                "diet_item": hint,
+                                "diet_item": named.item,
+                                "diet_foods": named.foods,
                                 "raw_text": text, "msgid": msgid,
                                 "analyzed": True,
                             }
@@ -2312,7 +2325,7 @@ class KfPipeline:
                     and image_lines(texts)
                     and is_meal_log_caption(texts)
                     and not is_meal_question(texts)):
-                from shared.schemas.understanding import DietItem, ExtractedData
+                from shared.schemas.understanding import ExtractedData
                 hint = diet_hint_from_texts(texts)
                 slot = meal_slot_from_texts(texts)
                 label = meal_label_cn(slot)
@@ -2323,7 +2336,7 @@ class KfPipeline:
                     "intent": Intent.INPUT,
                     "qa_subtype": None,
                     "extracted_data": ExtractedData(
-                        diet=[DietItem(item=hint, meal=slot)]),
+                        diet=[_diet_from_texts(texts, hint, slot)]),
                     "clarification_needed": False,
                     "clarification_question": None,
                     "draft_reply": draft,
@@ -2388,11 +2401,11 @@ class KfPipeline:
                     and not desc_suggests_exercise(texts)):
                 hint = diet_hint_from_texts(texts)
                 if photo_auto_enabled(profile.shadow_data):
-                    from shared.schemas.understanding import DietItem, ExtractedData
+                    from shared.schemas.understanding import ExtractedData
                     result.output.intent = Intent.INPUT
                     result.output.qa_subtype = None
                     result.output.extracted_data = ExtractedData(
-                        diet=[DietItem(item=hint)])
+                        diet=[_diet_from_texts(texts, hint)])
                     result.output.clarification_needed = False
                     result.output.clarification_question = None
                     result.output.draft_reply = self._compose_photo_critique(
@@ -2411,9 +2424,11 @@ class KfPipeline:
                     result.output.qa_subtype = None
                     result.output.draft_reply = reply
                     if not redline_now:
+                        named = _diet_from_texts(texts, hint)
                         self._pending_confirm[key] = {
                             "kind": "diet",
-                            "diet_item": hint,
+                            "diet_item": named.item,
+                            "diet_foods": named.foods,
                             "raw_text": text,
                             "msgid": msgid,
                             "analyzed": True,
@@ -2446,11 +2461,19 @@ class KfPipeline:
                         seen, profile, health, logged=True, scene="meal")
                     result.output.reply_lock = "meal_critique"
                     logger.info("餐图点评增强 -> %s", external_userid[:8])
-                # 菜名清单随记录落库：客户后续「白的是X」按项替换，健康本按项展示
-                from shared.utils.meal_correction import foods_from_critique
-                _foods = foods_from_critique(result.output.draft_reply)
-                if _foods and not result.output.extracted_data.diet[0].foods:
-                    result.output.extracted_data.diet[0].foods = _foods
+                # 餐食细描述的原文优先写入健康本，模型回执里的确定菜名不能覆盖。
+                # 没有细描述时，仍从回执拆菜名，供后续「白的是X」按项替换。
+                from shared.utils.meal_critique import meal_record_from_texts
+                row = result.output.extracted_data.diet[0]
+                vl_label, vl_names = meal_record_from_texts(texts)
+                if vl_names:
+                    row.item = vl_label
+                    row.foods = list(vl_names)
+                elif not row.foods:
+                    from shared.utils.meal_correction import foods_from_critique
+                    _foods = foods_from_critique(result.output.draft_reply)
+                    if _foods:
+                        row.foods = _foods
             if (result.output is not None
                     and image_lines(texts)
                     and desc_suggests_exercise(texts)
