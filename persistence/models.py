@@ -199,6 +199,20 @@ class MessageLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
 
 
+class MsgEffect(Base):
+    """msgid 已经回复或已经告警。进程被 kill -9 之后补拉不再重发。
+
+    打卡落库本来就按 msgid 去重。回复和告警以前只活在内存里，
+    游标还没落盘时重放会再发一次。
+    """
+
+    __tablename__ = "msg_effect"
+
+    msgid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    replied: Mapped[bool] = mapped_column(Boolean, default=False)
+    alerted: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class ProfileDraft(Base):
     """S17 体检报告预填草稿：AI 提取结果暂存，客户 H5 逐项确认后才转档案
 

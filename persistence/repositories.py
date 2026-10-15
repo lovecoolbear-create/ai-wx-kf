@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from .models import (
     AdviceDraft, AdvisorTask, AlertLog, ArchiveEventLog, ArchiveMessage, ClientProfile,
-    HealthRecord, KnowledgeItem, KnowledgePushLog, MessageLog,
+    HealthRecord, KnowledgeItem, KnowledgePushLog, MessageLog, MsgEffect,
     MonthlyReportDraft, ProductCatalog, ProductDraft, ProfileDraft,
     ProfilePending, QualityReview, TreatmentPlan, WeeklyReportDraft)
 
@@ -898,6 +898,53 @@ class DraftRepository:
             self.s.commit()
 
 
+class MsgEffectRepository:
+    """回复 / 告警是否已经对某个 msgid 做过。写入后立刻 commit，杀进程也还在。"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    @staticmethod
+    def _field(kind: str) -> str:
+        if kind == "reply":
+            return "replied"
+        if kind == "alert":
+            return "alerted"
+        raise ValueError(kind)
+
+    def all_marked(self, msgids: list[str], kind: str) -> bool:
+        ids = [m for m in msgids if m]
+        if not ids:
+            return False
+        field = self._field(kind)
+        rows = list(self.s.scalars(
+            select(MsgEffect).where(MsgEffect.msgid.in_(ids))))
+        found = {row.msgid: row for row in rows}
+        return all(getattr(found.get(m), field, False) for m in ids)
+
+    def mark(self, msgids: list[str], kind: str) -> None:
+        field = self._field(kind)
+        for msgid in msgids:
+            if not msgid:
+                continue
+            row = self.s.get(MsgEffect, msgid)
+            if row is None:
+                row = MsgEffect(msgid=msgid, replied=False, alerted=False)
+                self.s.add(row)
+            setattr(row, field, True)
+        self.s.commit()
+
+    def release(self, msgids: list[str], kind: str) -> None:
+        field = self._field(kind)
+        for msgid in msgids:
+            if not msgid:
+                continue
+            row = self.s.get(MsgEffect, msgid)
+            if row is not None:
+                setattr(row, field, False)
+        self.s.commit()
+
+
 class AlertRepository:
     def __init__(self, session: Session):
         self.s = session
@@ -1563,8 +1610,8 @@ class QualityReviewRepository:
         """回流黄金集：写 harness/golden_set/quality_feedback.jsonl（学习闭环入口）"""
         import json
         import os
-        root = os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))))
+        # persistence/repositories.py → 仓库根。再往上一层会写到仓库外面。
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         out_dir = os.path.join(root, "harness", "golden_set")
         os.makedirs(out_dir, exist_ok=True)
         out_path = os.path.join(out_dir, "quality_feedback.jsonl")

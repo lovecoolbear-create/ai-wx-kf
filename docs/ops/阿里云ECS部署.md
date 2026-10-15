@@ -92,6 +92,12 @@ ExecStart=/opt/ai-kf/.venv/bin/python -m gateway.webhook.main
 Environment=APP_PORT=8000
 Restart=always
 User=root
+# 停机和启动都给 90 秒。补拉和关停冲刷要在这之前结束，
+# 已经在飞的模型调用会等完，不会被提前取消。
+TimeoutStopSec=90
+TimeoutStartSec=90
+# 探活：curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health
+# 启动补拉期间是 503，宽限同样 90 秒；补拉结束才是 200。
 
 [Install]
 WantedBy=multi-user.target

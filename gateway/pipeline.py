@@ -16,6 +16,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -97,6 +98,14 @@ LAB_REPORT_IMAGE_DEDUP_SEC = 20 * 60
 LAB_REPORT_UPLOAD_SESSION_SEC = 20 * 60
 # 同一 metrics_fp 评估失败后的短冷却，避免连发打爆单进程
 LAB_REPORT_ASSESS_FAIL_COOLDOWN_SEC = 90
+# sync_msg 45009 后本进程停手，避免回调重试把频率限制打得更死。
+SYNC_MSG_BACKOFF_SEC = 60
+_SEEN_MSGID_CAP = 4096
+# systemd 默认 TimeoutStopSec / TimeoutStartSec。启动补拉和关停冲刷
+# 必须在这之前结束，否则 SIGKILL 会砍掉还在飞的模型调用。
+# 探活宽限与之相同：补拉期间 /health 返回 503，满这一窗才算没起来。
+SYSTEMD_STOP_TIMEOUT_SEC = 90
+STARTUP_GRACE_SEC = SYSTEMD_STOP_TIMEOUT_SEC
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CURSOR_FILE = _PROJECT_ROOT / ".kf_cursor.json"
@@ -203,6 +212,52 @@ class CursorStore:
         data[open_kfid] = cursor
         self.path.write_text(json.dumps(data), encoding="utf-8")
 
+    def open_kfids(self) -> list[str]:
+        """已有游标的客服号。启动补拉只用这些，不扫全量会话。"""
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        return [k for k in data if isinstance(k, str) and k]
+
+
+def install_unflushed_lifecycle(app, pipeline) -> None:
+    """启动时按已落盘游标补拉并立刻冲刷；关停时冲刷未完成批次。
+
+    包在每日清理 lifespan 外面：补拉发生在内层启动之后，冲刷发生在内层关闭之前。
+    失败只记日志，不让启动或测试因为补拉打到企微而退出。
+    """
+    import contextlib
+
+    inner = app.router.lifespan_context
+
+    @contextlib.asynccontextmanager
+    async def lifespan(a):
+        async with inner(a) as state:
+            # 先对外探活。补拉期间 /health 是 503，宽限与 systemd 停机超时相同。
+            pipeline.startup_complete = False
+
+            async def _replay():
+                try:
+                    await pipeline.replay_unflushed()
+                except Exception:
+                    logger.exception("启动补拉未冲刷消息失败")
+                finally:
+                    pipeline.startup_complete = True
+
+            pipeline._startup_task = asyncio.create_task(_replay())
+            try:
+                yield state
+            finally:
+                try:
+                    await pipeline.flush_pending()
+                except Exception:
+                    logger.exception("关停冲刷未完成批次失败")
+
+    app.router.lifespan_context = lifespan
+
 
 class KfPipeline:
     def __init__(self, kf: KfClient, cursor_store: Optional[CursorStore] = None,
@@ -230,6 +285,24 @@ class KfPipeline:
         # 重启会重放未冲刷消息（打卡落库有 msgid 去重），好过静默丢消息。
         self._unflushed: dict[str, int] = {}
         self._pending_cursor: dict[str, str] = {}
+        # 本进程已处理过的 msgid。防抖窗口里回调会再打 sync_msg；
+        # 内存游标负责不回读旧页，这里兜住重叠页。重启清空，未落盘的消息仍会重放。
+        self._seen_msgids: OrderedDict[str, None] = OrderedDict()
+        # 本条处理对应的 msgid。回复和告警按它落库，重启补拉不再重发。
+        self._effect_msgids: list[str] = []
+        self._reply_owned: set[str] = set()
+        self._alert_owned: set[str] = set()
+        # 启动补拉 / 关停冲刷的截止时刻（monotonic）。None 表示不限。
+        self._deadline_mono: float | None = None
+        self._deadline_owner: str | None = None
+        self._cursor_hold: set[str] = set()
+        self.startup_complete = True
+        self._startup_task: asyncio.Task | None = None
+        self._background_tasks: set[asyncio.Task] = set()
+        self._pull_locks: dict[str, asyncio.Lock] = {}
+        self._sync_blocked_until: float = 0.0
+        self._sync_retry: asyncio.Task | None = None
+        self._sync_retry_kfids: set[str] = set()
         # 挂起态落库（pending_state 表，带 TTL）：重启 / 多 worker 不丢。
         # 接口仍是 dict 风格：{(open_kfid, external_userid): pending dict}
         # 重复打卡待确认（覆盖/新增）
@@ -287,12 +360,53 @@ class KfPipeline:
     # ---------- 拉取与分发 ----------
 
     async def _pull_and_process(self, open_kfid: str) -> None:
-        cursor = self.cursors.get(open_kfid)
+        lock = self._pull_locks.setdefault(open_kfid, asyncio.Lock())
+        async with lock:
+            await self._pull_and_process_locked(open_kfid)
+
+    async def _pull_and_process_locked(self, open_kfid: str) -> None:
+        # 频率限制未过就不要再打 sync_msg。回调仍应 200，由本进程稍后补拉。
+        if time.time() < self._sync_blocked_until:
+            logger.info("sync_msg 冷却中，跳过本轮拉取 open_kfid=%s", open_kfid)
+            self._schedule_sync_retry(open_kfid)
+            return
+        # 防抖未冲刷时游标还在内存。读盘会把同一页再拉一遍。
+        if open_kfid in self._pending_cursor:
+            cursor = self._pending_cursor[open_kfid]
+        else:
+            cursor = self.cursors.get(open_kfid)
+            # 先把客服号记在本轮开始的游标上，不推进。进程在防抖里重启时
+            # 才知道要补拉；真正的下一页游标仍等冲刷完成再写盘。
+            if open_kfid not in self.cursors.open_kfids():
+                self.cursors.set(open_kfid, cursor)
         while True:
-            resp = self.kf.sync_msg(cursor=cursor, open_kfid=open_kfid)
+            try:
+                resp = self.kf.sync_msg(cursor=cursor, open_kfid=open_kfid)
+            except WeComKfApiError as e:
+                if e.errcode == 45009:
+                    logger.warning(
+                        "sync_msg 频率限制 45009，停止本轮拉取 open_kfid=%s",
+                        open_kfid)
+                    self._sync_blocked_until = time.time() + SYNC_MSG_BACKOFF_SEC
+                    self._schedule_sync_retry(open_kfid)
+                    return
+                raise
             cursor = resp.get("next_cursor", cursor)
+            aborted = False
             for msg in resp.get("msg_list", []):
+                if self._past_deadline():
+                    # 这一页没处理完就不能推进游标，否则剩下的消息被跳过。
+                    # 已处理的靠 msgid 去重，下次启动再拉同一页。
+                    aborted = True
+                    logger.warning(
+                        "补拉/关停已到 %ss 预算，停下 open_kfid=%s",
+                        SYSTEMD_STOP_TIMEOUT_SEC, open_kfid)
+                    break
                 await self._process_msg(open_kfid, msg)
+            if aborted:
+                self._cursor_hold.add(open_kfid)
+                break
+            self._cursor_hold.discard(open_kfid)
             # P0-4：先暂存游标；真正写盘推迟到该客服号无未冲刷消息时
             # （_on_flush 完成后经 _maybe_persist_cursor 写盘）
             self._pending_cursor[open_kfid] = cursor
@@ -300,8 +414,137 @@ class KfPipeline:
             if not resp.get("has_more"):
                 break
 
+    def _schedule_sync_retry(self, open_kfid: str) -> None:
+        """45009 后只排一次补拉。冷却期内的回调不再打接口。"""
+        self._sync_retry_kfids.add(open_kfid)
+        task = self._sync_retry
+        current = asyncio.current_task()
+        if task is not None and not task.done() and task is not current:
+            return
+        self._sync_retry = asyncio.create_task(self._retry_sync_later())
+
+    async def _retry_sync_later(self) -> None:
+        delay = max(0.0, self._sync_blocked_until - time.time())
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        self._sync_blocked_until = 0.0
+        kfids = list(self._sync_retry_kfids)
+        self._sync_retry_kfids.clear()
+        for open_kfid in kfids:
+            try:
+                await self._pull_and_process(open_kfid)
+            except Exception:
+                logger.exception("sync_msg 退避后补拉失败 open_kfid=%s", open_kfid)
+
+    def _claim_msgid(self, msgid: str) -> bool:
+        """本进程第一次见到返回 True。空 msgid 无法去重，照常处理。"""
+        if not msgid:
+            return True
+        seen = getattr(self, "_seen_msgids", None)
+        if seen is None:
+            seen = OrderedDict()
+            self._seen_msgids = seen
+        if msgid in seen:
+            return False
+        seen[msgid] = None
+        while len(seen) > _SEEN_MSGID_CAP:
+            seen.popitem(last=False)
+        return True
+
+    def _release_msgid(self, msgid: str) -> None:
+        seen = getattr(self, "_seen_msgids", None)
+        if msgid and seen is not None:
+            seen.pop(msgid, None)
+
+    def _past_deadline(self) -> bool:
+        deadline = self._deadline_mono
+        return deadline is not None and time.monotonic() >= deadline
+
+    def _arm_deadline(self) -> None:
+        """从现在起给启动补拉或关停冲刷一整段 systemd 停机预算。"""
+        self._deadline_mono = time.monotonic() + SYSTEMD_STOP_TIMEOUT_SEC
+
+    async def _wait_tasks(self, tasks: list[asyncio.Task]) -> None:
+        pending = [t for t in tasks if t is not None and not t.done()]
+        if not pending:
+            return
+        timeout = None
+        if self._deadline_mono is not None:
+            timeout = max(0.0, self._deadline_mono - time.monotonic())
+        if timeout == 0:
+            return
+        await asyncio.wait(pending, timeout=timeout)
+
+    async def replay_unflushed(self) -> None:
+        """启动时按已落盘游标补拉，并立刻冲刷。不等下一次客户回调。
+
+        已经在飞的模型调用会等完。整段工作停在 systemd 停机超时之内。
+        """
+        own_deadline = self._deadline_mono is None
+        if own_deadline:
+            self._deadline_owner = "startup"
+            self._arm_deadline()
+        try:
+            for open_kfid in self.cursors.open_kfids():
+                if self._past_deadline():
+                    logger.warning("启动补拉预算用尽，余下客服号下次再拉")
+                    break
+                try:
+                    await self._pull_and_process(open_kfid)
+                except Exception:
+                    logger.exception("启动补拉失败 open_kfid=%s", open_kfid)
+            await self.debouncer.flush_all(deadline=self._deadline_mono)
+            await self._wait_tasks(list(self._background_tasks) + list(
+                self._assess_inflight.values()))
+        finally:
+            if own_deadline and self._deadline_owner == "startup":
+                self._deadline_mono = None
+                self._deadline_owner = None
+
+    async def flush_pending(self) -> None:
+        """关停时立刻冲刷防抖缓冲。不等 5 秒，也不等下一次回调。
+
+        先等已经在飞的补拉和模型调用，再冲刷还没开始的窗口。
+        全部限制在 systemd 的停机超时里。
+        """
+        self._deadline_owner = "shutdown"
+        self._arm_deadline()
+        try:
+            startup = self._startup_task
+            if startup is not None and not startup.done():
+                await self._wait_tasks([startup])
+            task = self._sync_retry
+            self._sync_retry = None
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            await self._wait_tasks(list(self._background_tasks) + list(
+                self._assess_inflight.values()))
+            await self.debouncer.flush_all(deadline=self._deadline_mono)
+        finally:
+            self._deadline_mono = None
+            self._deadline_owner = None
+
+    def _track_background(self, task):
+        """记下后台任务，关停时等到预算用尽。测试里 create_task 可能被换成协程。"""
+        if isinstance(task, asyncio.Task):
+            tasks = getattr(self, "_background_tasks", None)
+            if tasks is None:
+                tasks = set()
+                self._background_tasks = tasks
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        return task
+
     def _maybe_persist_cursor(self, open_kfid: str) -> None:
         """P0-4：无未冲刷消息时才把暂存游标写盘；否则等 _on_flush 完成后写盘。"""
+        if open_kfid in getattr(self, "_cursor_hold", ()):
+            return
         if self._unflushed.get(open_kfid, 0) > 0:
             return
         cursor = self._pending_cursor.pop(open_kfid, None)
@@ -313,6 +556,26 @@ class KfPipeline:
         self._unflushed[open_kfid] = self._unflushed.get(open_kfid, 0) + 1
 
     async def _process_msg(self, open_kfid: str, msg: dict) -> None:
+        msgid = str(msg.get("msgid") or "")
+        if not self._claim_msgid(msgid):
+            logger.info("跳过已处理消息 msgid=%s", msgid[:16])
+            return
+        try:
+            await self._process_claimed_msg(open_kfid, msg)
+        except Exception:
+            self._release_msgid(msgid)
+            raise
+
+    async def _process_claimed_msg(self, open_kfid: str, msg: dict) -> None:
+        msgid = str(msg.get("msgid") or "")
+        prev = getattr(self, "_effect_msgids", [])
+        self._effect_msgids = [msgid] if msgid else []
+        try:
+            await self._dispatch_claimed(open_kfid, msg)
+        finally:
+            self._effect_msgids = prev
+
+    async def _dispatch_claimed(self, open_kfid: str, msg: dict) -> None:
         msgtype = msg.get("msgtype")
         origin = msg.get("origin")
         external_userid = msg.get("external_userid", "")
@@ -347,7 +610,7 @@ class KfPipeline:
             text = (body.get("content") or "").strip()
             menu_id = str(body.get("menu_id") or "").strip()
             logger.info("客户消息: %s", text[:100])
-            if self._pre_dispatch(open_kfid, external_userid, text):
+            if self._pre_dispatch(open_kfid, external_userid, text, msgid):
                 return  # 身份披露 / 授权门已处理，不进正常链路
             self._log_incoming(open_kfid, external_userid, text)
             if menu_id in (ADH_MENU_YES, ADH_MENU_NO):
@@ -672,13 +935,13 @@ class KfPipeline:
                         external_userid[:8], link_id)
                     return
                 # 评估 + 窗口安静后发链接（单飞；指纹未变且已有评估则跳过重跑）
-                asyncio.create_task(
+                self._track_background(asyncio.create_task(
                     self._assess_and_settle_report_link(
                         open_kfid, external_userid, comment_ext,
                         expected_fp=expected_fp,
                         prefill_who=prefill_who,
                         summary=payload.get("summary") or extraction.summary
-                        or "已识别主要指标"))
+                        or "已识别主要指标")))
                 return
             # 顾问账号：若图是产品包装（即使没说口令）也进待确认
             session = get_session()
@@ -710,6 +973,7 @@ class KfPipeline:
                 await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
                     type="image", content=content,
                     timestamp=time.time(), msg_id=msgid))
+                self._track_buffered(open_kfid)
             else:
                 self._send(open_kfid, external_userid,
                            "这张图片我没能看清楚，可以换一张或直接用文字告诉我哦～")
@@ -750,7 +1014,7 @@ class KfPipeline:
                 return
             logger.info("语音转写: %s", text[:100])
             # 与文字同口径：身份/授权门 → 防抖合批
-            if self._pre_dispatch(open_kfid, external_userid, text):
+            if self._pre_dispatch(open_kfid, external_userid, text, msgid):
                 return
             self._log_incoming(open_kfid, external_userid, text, "voice_asr")
             await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
@@ -1034,12 +1298,14 @@ class KfPipeline:
                     metrics.append(Metric(
                         type=item.type, value=float(item.raw_value),
                         unit=item.raw_unit or item.unit, context=ctx))
-                RecordRepository(session).save_input(
-                    client_id=profile.id, raw_text=blob,
-                    extracted=ExtractedData(metrics=metrics),
-                    normalized_metrics=list(hit.metrics),
-                    confidence=1.0, msgid=msgid or "")
-                reasons.append("critical_saved")
+                records = RecordRepository(session)
+                if not (msgid and records.already_saved(msgid)):
+                    records.save_input(
+                        client_id=profile.id, raw_text=blob,
+                        extracted=ExtractedData(metrics=metrics),
+                        normalized_metrics=list(hit.metrics),
+                        confidence=1.0, msgid=msgid or "")
+                    reasons.append("critical_saved")
         elif vague_exact_ask(blob):
             reply = vague_exact_ask(blob)
             reasons.append("vague_reading")
@@ -1053,8 +1319,9 @@ class KfPipeline:
         msglog.log(open_kfid, external_userid, "out", reply,
                    gate_action="code_hard_gate")
         if alerts:
-            AlertRepository(session).raise_alerts(
-                open_kfid, external_userid, alerts, reasons, blob)
+            self._raise_alerts(
+                AlertRepository(session), open_kfid, external_userid,
+                alerts, reasons, blob)
         logger.info("原文硬闸 -> %s reasons=%s", external_userid[:8], reasons)
         return reply
 
@@ -1085,8 +1352,8 @@ class KfPipeline:
         if not reason:
             reason = "needs_human"
         flag = "ESCALATE_HANDOFF"
-        alerts.raise_alerts(
-            open_kfid, external_userid, [flag], [reason], text or "")
+        self._raise_alerts(
+            alerts, open_kfid, external_userid, [flag], [reason], text or "")
         flags = gate_result.alerts
         if flags is None:
             gate_result.alerts = [flag]
@@ -1170,7 +1437,8 @@ class KfPipeline:
 
     # ---------- 前置分发：S16 身份披露 + S8 授权门（纯代码，不过 LLM） ----------
 
-    def _pre_dispatch(self, open_kfid: str, external_userid: str, text: str) -> bool:
+    def _pre_dispatch(self, open_kfid: str, external_userid: str, text: str,
+                      msgid: str = "") -> bool:
         """返回 True = 本条已处理完，不进理解层。
 
         合规约束：未授权前不落任何客户数据（message_log 也不记入站内容），
@@ -1187,7 +1455,7 @@ class KfPipeline:
             # 已授权：危急先于身份、批量删除、纠错等一切短路。
             if profile.consented_at is not None:
                 gated = self._apply_code_hard_gate(
-                    session, profile, open_kfid, external_userid, text)
+                    session, profile, open_kfid, external_userid, text, msgid)
                 if gated:
                     self._send(open_kfid, external_userid, gated)
                     return True
@@ -1197,7 +1465,8 @@ class KfPipeline:
                     msglog.log(open_kfid, external_userid, "in", text)
                     msglog.log(open_kfid, external_userid, "out",
                                sm.BULK_DELETE_REPLY, gate_action="bulk_delete")
-                    AlertRepository(session).raise_alerts(
+                    self._raise_alerts(
+                        AlertRepository(session),
                         open_kfid, external_userid, ["BULK_DELETE_BLOCKED"],
                         ["bulk_delete_blocked"], text)
                     self._send(open_kfid, external_userid, sm.BULK_DELETE_REPLY)
@@ -1471,6 +1740,9 @@ class KfPipeline:
     async def _on_flush(self, batch: MessageBatch) -> None:
         # P0-4：无论处理成功与否，finally 里扣减未冲刷计数并尝试推进游标，
         # 避免计数泄漏导致游标永久不推进（无限重放）。
+        msgids = [m.msg_id for m in batch.messages if m.msg_id]
+        prev = self._effect_msgids
+        self._effect_msgids = msgids
         try:
             texts = [m.content for m in batch.messages]
             first_msgid = next((m.msg_id for m in batch.messages if m.msg_id), "")
@@ -1499,6 +1771,7 @@ class KfPipeline:
             if reply:
                 self._send(batch.open_kfid, batch.external_userid, reply)
         finally:
+            self._effect_msgids = prev
             left = self._unflushed.get(batch.open_kfid, 0) - len(batch.messages)
             self._unflushed[batch.open_kfid] = max(0, left)
             self._maybe_persist_cursor(batch.open_kfid)
@@ -2439,8 +2712,9 @@ class KfPipeline:
 
             # 告警落库（危急值 / 转人工，工作台队列数据源）
             if gate_result.alerts:
-                alerts.raise_alerts(open_kfid, external_userid,
-                                    gate_result.alerts, gate_result.reasons, text)
+                self._raise_alerts(
+                    alerts, open_kfid, external_userid,
+                    gate_result.alerts, gate_result.reasons, text)
 
             # C 生成层：意图路由 / 阈值拒答 / RAG 咨询分流（闸门之后、发送之前）
             final_reply = gate_result.reply
@@ -3242,13 +3516,13 @@ class KfPipeline:
             key = (open_kfid, external_userid)
             self._lab_report_last_page[key] = time.time()
             self._lab_report_link_sent.pop(key, None)
-            asyncio.create_task(
+            self._track_background(asyncio.create_task(
                 self._assess_and_settle_report_link(
                     open_kfid, external_userid, comment_ext,
                     expected_fp=expected_fp,
                     prefill_who=mismatch.report_who(),
                     summary=summary,
-                    coalesce_sec=0))
+                    coalesce_sec=0)))
             return sm.REPORT_WAIT_ACK
 
         if choice == "new_client":
@@ -3289,14 +3563,14 @@ class KfPipeline:
             key = (open_kfid, dep_uid)
             self._lab_report_last_page[key] = time.time()
             self._lab_report_link_sent.pop(key, None)
-            asyncio.create_task(
+            self._track_background(asyncio.create_task(
                 self._assess_and_settle_report_link(
                     open_kfid, dep_uid, comment_ext,
                     expected_fp=expected_fp,
                     prefill_who=mismatch.report_who(),
                     summary=summary,
                     coalesce_sec=0,
-                    new_client=True))
+                    new_client=True)))
             return sm.REPORT_WAIT_ACK
 
         return sm.REPORT_IDENTITY_HINT
@@ -3583,12 +3857,74 @@ class KfPipeline:
             finally:
                 self._assess_inflight.pop(flight_key, None)
 
-        task = asyncio.create_task(_run())
+        task = self._track_background(asyncio.create_task(_run()))
         self._assess_inflight[flight_key] = task
         await task
 
+    def _effect_ids(self) -> list[str]:
+        return [m for m in (self._effect_msgids or []) if m]
+
+    def _claim_effect(self, kind: str) -> str:
+        """回复/告警对 msgid 只发生一次。
+
+        返回 skip：上次进程已经做过，这次不要再做。
+        owned：这次进程已经认领，同一轮里的后续发送/告警照常。
+        fresh：刚刚写入，调用失败时要放开。
+        open：没有 msgid，无法去重。
+        """
+        ids = self._effect_ids()
+        if not ids:
+            return "open"
+        owned = self._reply_owned if kind == "reply" else self._alert_owned
+        if all(m in owned for m in ids):
+            return "owned"
+        from persistence.repositories import MsgEffectRepository
+        session = get_session()
+        try:
+            repo = MsgEffectRepository(session)
+            if repo.all_marked(ids, kind):
+                return "skip"
+            repo.mark(ids, kind)
+        finally:
+            session.close()
+        owned.update(ids)
+        return "fresh"
+
+    def _release_effect(self, kind: str) -> None:
+        ids = self._effect_ids()
+        if not ids:
+            return
+        owned = self._reply_owned if kind == "reply" else self._alert_owned
+        from persistence.repositories import MsgEffectRepository
+        session = get_session()
+        try:
+            MsgEffectRepository(session).release(ids, kind)
+        finally:
+            session.close()
+        owned.difference_update(ids)
+
+    def _raise_alerts(self, alerts, open_kfid: str, external_userid: str,
+                      flags: list[str], reasons: list[str], raw_text: str) -> None:
+        """告警按 msgid 只落一次。补拉见到已告警的消息就跳过。"""
+        if not flags:
+            return
+        claim = self._claim_effect("alert")
+        if claim == "skip":
+            logger.info("跳过已告警 msgid=%s", ",".join(self._effect_ids())[:40])
+            return
+        try:
+            alerts.raise_alerts(
+                open_kfid, external_userid, flags, reasons, raw_text)
+        except Exception:
+            if claim == "fresh":
+                self._release_effect("alert")
+            raise
+
     def _send(self, open_kfid: str, external_userid: str, content: str) -> bool:
-        """发出一条文本。成功返回 True；无接收人、人工接管静默或企微发送失败返回 False。"""
+        """发出一条文本。成功返回 True；无接收人、人工接管静默或企微发送失败返回 False。
+
+        同一个 msgid 已经回复过就不再发。认领写在发送之前，kill -9 之后补拉不会重发。
+        """
         if not external_userid:
             return False
         # N3：该客户若已被营养师在工作台接管（human 态），AI 不向客户发消息，
@@ -3605,6 +3941,10 @@ class KfPipeline:
                 hs.close()
         except Exception as e:
             logger.warning("接管态判断异常，按 AI 接待放行: %s", e)
+        claim = self._claim_effect("reply")
+        if claim == "skip":
+            logger.info("跳过已回复 msgid=%s", ",".join(self._effect_ids())[:40])
+            return False
         try:
             # API 发消息前须把会话接管为「智能助手接待」(state=1)
             self.kf.trans_service_state(open_kfid, external_userid, service_state=1)
@@ -3618,4 +3958,6 @@ class KfPipeline:
             return True
         except WeComKfApiError as e:
             logger.error("发送失败 %s: %s", e.errcode, e.errmsg)
+            if claim == "fresh":
+                self._release_effect("reply")
             return False

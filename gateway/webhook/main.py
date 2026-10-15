@@ -9,6 +9,7 @@ import logging
 import os
 
 import uvicorn
+from fastapi.responses import JSONResponse
 
 from shared.config.settings import WeComKfConfig, load_dotenv
 
@@ -51,6 +52,9 @@ def build_app():
     # 挂起态表每日清理过期行（读路径只懒删被读到的行，其余会堆积）
     from persistence.pending_store import install_daily_purge
     install_daily_purge(app)
+    # 重启补拉未落盘消息，关停时立刻冲刷防抖窗口（不等下一次客户回调）
+    from gateway.pipeline import install_unflushed_lifecycle
+    install_unflushed_lifecycle(app, pipeline)
 
     # 会话存档回调骨架（与 KF 路径分离；真 SDK 拉取后续接）
     from gateway.archive import create_archive_router
@@ -59,6 +63,20 @@ def build_app():
         logger.info("存档回调事件: %s", plain[:300])
 
     app.include_router(create_archive_router(crypt, on_archive_event))
+
+    from gateway.pipeline import STARTUP_GRACE_SEC
+
+    @app.get("/health")
+    async def health():
+        """探活。启动补拉没完成时 503，宽限秒数与 systemd 停机超时相同。"""
+        grace = STARTUP_GRACE_SEC
+        if not pipeline.startup_complete:
+            return JSONResponse(
+                {"status": "starting", "grace_seconds": grace},
+                status_code=503,
+                headers={"Retry-After": str(grace)},
+            )
+        return {"status": "ok", "grace_seconds": grace}
 
     # 营养师工作台（N1/N2/N3）：token 从 .env 读，缺省随机生成（重启即失效，仅开发期）
     from workbench.routes import create_workbench_router, new_token
@@ -91,4 +109,8 @@ app = build_app()
 
 if __name__ == "__main__":
     port = int(os.environ.get("APP_PORT", "8000"))
-    uvicorn.run(app, host="127.0.0.1", port=port)
+    from gateway.pipeline import SYSTEMD_STOP_TIMEOUT_SEC
+    uvicorn.run(
+        app, host="127.0.0.1", port=port,
+        timeout_graceful_shutdown=SYSTEMD_STOP_TIMEOUT_SEC,
+    )
