@@ -1292,7 +1292,6 @@ def test_chat_missed_advisor_bound_still_opens_one_ticket(monkeypatch):
 def test_plan_checkin_and_needs_human_keeps_receipt(monkeypatch):
     """方案打卡窗里的「吃了」仍记依从。needs_human 不换成跑题或升级模板。"""
     from persistence.repositories import PlanRepository, RecordRepository
-    from shared.utils.adherence import ADH_RECEIPT_YES
 
     out = UnderstandingOutput(
         intent="chat",
@@ -1319,8 +1318,8 @@ def test_plan_checkin_and_needs_human_keeps_receipt(monkeypatch):
         "kind": "plan_adherence", "plan_title": "控糖营",
     }
     reply = pipe._reply(["吃了"], KF, USER, "plan-nh-self")
-    assert "已记下" in reply
-    assert ADH_RECEIPT_YES in reply or reply.startswith("好的，已记下")
+    assert "已记下：今天鱼油已吃" in reply
+    assert "好的，已记下今天按时吃了" not in reply
     assert sm.CHAT_OFFTOPIC_REPLY not in reply
     assert reply != gate_templates.ESCALATE_HANDOFF_REPLY
     assert "ESCALATE_HANDOFF" not in _handoff_flags()

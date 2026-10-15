@@ -12,9 +12,10 @@
 """
 from __future__ import annotations
 
+import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
-import re
 
 from ai_platform.shadow.howami import WINDOW_DAYS, slice_recent
 from persistence.repositories import (
@@ -22,6 +23,8 @@ from persistence.repositories import (
     ClientRepository, MessageLogRepository, MonthlyReportRepository,
     PlanRepository, ShadowRepository, WeeklyReportRepository,
 )
+
+logger = logging.getLogger(__name__)
 
 REENGAGE_DAYS = 7
 VITAL_GAP_DAYS = 7
@@ -141,6 +144,49 @@ def _human_detail(flag: str, detail: str, raw: str = "") -> str:
     if text.startswith("profile_") or "_gate" in low or text.isupper():
         return FLAG_TITLE.get(flag) or "请打开告警详情或客户档案核对。"
     return text[:300]
+
+
+def _optional_attr(obj, name: str):
+    """缺字段、或读取时抛错，都当没有。任务聚合不能因此中断。"""
+    if obj is None:
+        return None
+    try:
+        return getattr(obj, name, None)
+    except Exception:
+        logger.warning("草稿字段 %s 读取失败，按空继续", name, exc_info=True)
+        return None
+
+
+def draft_summary_text(draft) -> str:
+    """顾问任务里的草稿正文。
+
+    周报在 summary 列。月报模型没有 summary，正文在 content.summary_text。
+    列、键、值只要缺一处就当空字符串，不抛 AttributeError。
+    """
+    if draft is None:
+        return ""
+    column = _optional_attr(draft, "summary")
+    if isinstance(column, str) and column.strip():
+        return column.strip()
+    content = _optional_attr(draft, "content")
+    if isinstance(content, dict):
+        for key in ("summary_text", "summary"):
+            nested = content.get(key)
+            if isinstance(nested, str) and nested.strip():
+                return nested.strip()
+    return ""
+
+
+def _safe_draft_bits(draft, kind_label: str) -> tuple[str, str, object]:
+    """(展示名, 正文, id)。缺 period / summary / id 都继续，不让刷新 500。"""
+    try:
+        period = _optional_attr(draft, "period")
+        period_s = period.strip() if isinstance(period, str) else ""
+        label = f"{kind_label} {period_s}".strip() if period_s else kind_label
+        return label, draft_summary_text(draft)[:500], _optional_attr(draft, "id")
+    except Exception:
+        logger.warning("草稿缺字段，按空正文继续 kind=%s", kind_label, exc_info=True)
+        return kind_label, "", None
 
 
 def beijing_today() -> str:
@@ -307,15 +353,15 @@ def run_daily_advisor_tasks(session, *, task_date: str | None = None) -> dict[st
             ref_type, ref_id = "advice_draft", follow.id
             draft_body = (follow.draft_text or "")[:800]
         for d in monthly_by_cid.get(c.id, []):
-            draft_parts.append(f"月报 {d.period}")
+            label, body, did = _safe_draft_bits(d, "月报")
+            draft_parts.append(label)
             if not ref_type:
-                ref_type, ref_id = "monthly_report", d.id
-                draft_body = (d.summary or "")[:500]
+                ref_type, ref_id, draft_body = "monthly_report", did, body
         for d in weekly_by_cid.get(c.id, []):
-            draft_parts.append(f"周报 {d.period}")
+            label, body, did = _safe_draft_bits(d, "周报")
+            draft_parts.append(label)
             if not ref_type:
-                ref_type, ref_id = "weekly_report", d.id
-                draft_body = (d.summary or "")[:500]
+                ref_type, ref_id, draft_body = "weekly_report", did, body
         if draft_parts:
             _put(
                 client_id=c.id, external_userid=uid, open_kfid=kf,
