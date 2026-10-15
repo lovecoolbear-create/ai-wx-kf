@@ -21,11 +21,15 @@ from persistence.repositories import (
     AlertRepository, ClientRepository, MessageLogRepository, RecordRepository,
 )
 from shared.constants import service_messages as sm
-from shared.schemas.understanding import DietItem, ExtractedData, UnderstandingOutput
+from shared.schemas.understanding import (
+    DietItem, ExtractedData, Metric, UnderstandingOutput,
+)
 from shared.utils.clarify_followup import (
-    already_critiqued_this_meal, customer_sees_meal_critique, is_meal_critique,
+    already_critiqued_this_meal, customer_sees_meal_critique,
+    extracted_symptom_or_critical, is_meal_critique,
     single_meal_eval_for_customer,
 )
+from shared.utils.utterance_safety import symptom_topic
 from shared.utils.plan_status import is_plan_change_request
 from shared.utils.send_policy import QA_HOLD_ACK
 
@@ -221,6 +225,55 @@ def test_explicit_human_still_escalates_after_meal(monkeypatch):
     assert reply != SHORT
     assert not understander.hints
     assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+
+
+def test_stomachache_with_meal_eval_stays_with_advisor(monkeypatch):
+    """胃疼不在症状词表里。抽出症状后不能改成餐评，也不能清掉转顾问。"""
+    ask = "这顿饭怎么样，我胃疼"
+    assert symptom_topic(ask) is False
+    assert single_meal_eval_for_customer(ask) is True
+    output = _model(
+        extracted_data=ExtractedData(symptoms=["胃疼"]),
+        needs_human_reason="客户说胃疼",
+        draft_reply="这顿先别评了，胃疼要顾问看。",
+    )
+    assert extracted_symptom_or_critical(output) is True
+    assert customer_sees_meal_critique(
+        reply_lock="meal_critique", reply=SHORT, user_text=ask, output=output,
+    ) is False
+    pipe, understander = _pipe(monkeypatch, output)
+    _record_meal()
+
+    reply = pipe._reply([ask], KF, USER, "mid-stomach")
+
+    assert reply.startswith(QA_HOLD_ACK)
+    assert "已转达顾问" in reply
+    assert SHORT not in reply
+    assert not understander.hints
+    assert output.extracted_data.symptoms == ["胃疼"]
+    assert output.needs_human is True
+    assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+
+
+def test_extracted_critical_metric_skips_meal_direct_send():
+    """危急读数不走单餐直发。普通血糖、纯 medical 误标仍然可以。"""
+    critical = _model(extracted_data=ExtractedData(metrics=[
+        Metric(type="blood_glucose", value=2.8, unit="mmol/L")]))
+    ordinary = _model(extracted_data=ExtractedData(metrics=[
+        Metric(type="blood_glucose", value=6.2, unit="mmol/L")]))
+    medical = _model(qa_subtype="medical")
+    assert extracted_symptom_or_critical(critical) is True
+    assert extracted_symptom_or_critical(ordinary) is False
+    assert extracted_symptom_or_critical(medical) is False
+    assert customer_sees_meal_critique(
+        reply_lock="meal_critique", reply=SHORT,
+        user_text="这顿饭怎么样", output=critical) is False
+    assert customer_sees_meal_critique(
+        reply_lock=None, reply=SHORT,
+        user_text="这顿饭怎么样", output=ordinary) is True
+    assert customer_sees_meal_critique(
+        reply_lock=None, reply=SHORT,
+        user_text="这顿饭怎么样", output=medical) is True
 
 
 def test_plan_change_still_goes_to_advisor(monkeypatch):

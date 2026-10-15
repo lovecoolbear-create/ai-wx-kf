@@ -257,8 +257,56 @@ def should_recritique_recent_meal(text: str) -> bool:
     )
 
 
+def extracted_symptom_or_critical(output) -> bool:
+    """理解层抽出了症状，或抽出了危急指标。
+
+    词表没盖住的不适（如胃疼）也算。纯 medical 误标、没有症状也没有危急读数，不算。
+    """
+    if output is None:
+        return False
+    ex = getattr(output, "extracted_data", None)
+    if ex is None:
+        return False
+    if any(str(item).strip() for item in (getattr(ex, "symptoms", None) or [])):
+        return True
+    return any(
+        _extracted_metric_is_critical(item)
+        for item in (getattr(ex, "metrics", None) or [])
+    )
+
+
+def _extracted_metric_is_critical(metric) -> bool:
+    """抽出的指标换到标准单位后是否越过危急线。换算不了的不当成危急。"""
+    from shared.constants.redlines import CRITICAL_THRESHOLDS
+    from shared.utils.unit_converter import normalize
+
+    kind = str(getattr(metric, "type", "") or "")
+    try:
+        raw = float(getattr(metric, "value"))
+    except (TypeError, ValueError):
+        return False
+    unit = str(getattr(metric, "unit", "") or "")
+    norm = normalize(kind, raw, unit)
+    if norm is None:
+        return False
+    value = norm[0]
+    limits = CRITICAL_THRESHOLDS
+    if kind == "blood_glucose":
+        return (
+            value < limits["blood_glucose_low"]
+            or value > limits["blood_glucose_high"]
+        )
+    if kind == "body_temperature":
+        return value > limits["body_temperature_high"]
+    if kind == "blood_pressure_sys":
+        return value > limits["blood_pressure_sys_high"]
+    if kind == "blood_pressure_dia":
+        return value > limits["blood_pressure_dia_high"]
+    return False
+
+
 def blocks_single_meal_eval(text: str) -> bool:
-    """这些不收成单餐点评：用药、危急、症状、改方案、指标读数、点名转人工。"""
+    """这些不收成单餐点评：用药、危急、症状词、改方案、指标读数、点名转人工。"""
     from shared.constants.redlines import input_redline_kind
     from shared.constants.service_messages import explicit_human_request
     from shared.utils.plan_status import is_plan_change_request
@@ -296,16 +344,20 @@ def customer_sees_meal_critique(
     reply_lock: str | None,
     reply: str,
     user_text: str,
+    output=None,
 ) -> bool:
     """这一轮的正文要整段发给客户，挂顾问也不换成顾问承接。
 
     代码锁了餐评就发，不要求正文带「刚才那顿是 / 大卡」这类旧套话。
     没上锁、但客户就是在评价刚吃的一餐，模型写成的短评同样发。
     用药、危急、改方案、点名转人工不借这把锁绕过硬闸。
+    抽出了症状或危急指标也不走直发，交给原来的顾问路径。
     """
     if not (reply or "").strip():
         return False
     if blocks_single_meal_eval(user_text):
+        return False
+    if extracted_symptom_or_critical(output):
         return False
     if reply_lock == "meal_critique":
         return True

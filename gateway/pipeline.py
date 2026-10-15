@@ -42,7 +42,8 @@ from shared.utils.adherence import (
     is_meal_skip_report, pending_checkin, statement_checkin,
 )
 from shared.utils.clarify_followup import (
-    customer_sees_meal_critique, dialog_excerpt, followup_kind,
+    customer_sees_meal_critique, dialog_excerpt,
+    extracted_symptom_or_critical, followup_kind,
     followup_fallback_text, followup_meal_hint, is_clarify_prompt,
     is_fact_correction,
     is_meal_annotation, is_meal_portion_note,
@@ -2506,12 +2507,14 @@ class KfPipeline:
             # 无新图但客户在评价刚吃的一餐：用餐评层重写，整段发给客户。
             # 刚记下的食材+热量回执不是评价。若改走普通问答，挂顾问的
             # lifestyle/medical 会被发成「已转达顾问」。
-            # 模型标成 medical/escalate、或抽出饮食，都不改这条。
-            # 用药、危急、症状、改方案、指标读数、点名转人工不进这里。
+            # 模型只是把纯餐评标成 medical，仍走这里。
+            # 抽出了症状或危急指标就不走：那些要留给顾问，不能清掉。
+            # 用药、危急原文、症状词、改方案、指标读数、点名转人工也不进。
             # 会话餐图全文优先；有时间戳时更新的文字饮食可以盖过旧餐评。
             if (result.output is not None and not redline_now
                     and not image_lines(texts)
-                    and single_meal_eval_for_customer(u_only)):
+                    and single_meal_eval_for_customer(u_only)
+                    and not extracted_symptom_or_critical(result.output)):
                 meal_hint = followup_meal_hint(history, health)
                 if meal_hint:
                     from shared.schemas.understanding import QaSubtype
@@ -2768,9 +2771,10 @@ class KfPipeline:
                     knowledge_search=_kb_search, health=health,
                     history=history)
                 # 单餐评价不转顾问。终审若又标了 needs_human，这里清掉。
-                # 点名转人工不在此列，紧接着的标记会重新设上。
+                # 抽出症状或危急指标的不在此列。点名转人工由紧接着的标记重新设上。
                 if (result.output is not None
-                        and single_meal_eval_for_customer(user_line)):
+                        and single_meal_eval_for_customer(user_line)
+                        and not extracted_symptom_or_critical(result.output)):
                     result.output.needs_human = False
                     result.output.needs_human_reason = ""
                 # 终审若把旗标清掉，原文点名要人仍然算。
@@ -2823,6 +2827,7 @@ class KfPipeline:
                     if result.output is not None else None,
                     reply=final_reply or "",
                     user_text=user_line,
+                    output=result.output,
                 )
                 _tentative = decide_client_send(
                     gate_action=gate_result.action.value,
@@ -2868,6 +2873,7 @@ class KfPipeline:
                 if result.output is not None else None,
                 reply=final_reply or "",
                 user_text=user_line,
+                output=result.output,
             )
             decision = decide_client_send(
                 gate_action=gate_result.action.value,
