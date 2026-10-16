@@ -221,6 +221,29 @@ def test_diet_by_day_keeps_newest_fourteen_days():
     assert "餐15" not in joined
 
 
+
+def test_multi_item_text_dinner_is_one_meal_not_last_dish():
+    """文字晚饭拆成多行 diet 时，recent_diet[0] 应是整餐，不是最后一道汤。"""
+    dinner = [
+        {"item": "米饭", "amount_text": "一碗", "meal": "dinner"},
+        {"item": "桃子", "amount_text": "一个", "meal": "dinner"},
+        {"item": "酸奶", "amount_text": "一杯", "meal": "dinner"},
+        {"item": "牛肉", "amount_text": "一点", "meal": "dinner"},
+        {"item": "鸡肉", "amount_text": "一点", "meal": "dinner"},
+        {"item": "牛肉汤", "amount_text": "一碗", "meal": "dinner"},
+    ]
+    records = [SimpleNamespace(
+        created_at=_at("2026-10-16", 13), metrics=[], adherence=None, diet=dinner,
+    )]
+    h = build_health_context(
+        SimpleNamespace(), records, now=_at("2026-10-16", 14))
+    assert h["recent_diet"][0] == "晚餐：米饭、桃子、酸奶、牛肉、鸡肉、牛肉汤"
+    assert h["recent_diet"].count("晚餐：牛肉汤") == 0
+    assert len([x for x in h["recent_diet"] if x.startswith("晚餐：")]) == 1
+    assert h["diet_by_day"][0].startswith("2026-10-16：1餐")
+    assert "晚餐：米饭、桃子、酸奶、牛肉、鸡肉、牛肉汤" in h["diet_by_day"][0]
+
+
 def test_prompt_cites_diet_days_and_drops_empty_archive_padding():
     from pathlib import Path
 

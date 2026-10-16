@@ -173,6 +173,60 @@ def _diet_fact(entry) -> Optional[dict]:
     return {"meal": meal, "shown": shown, "skipped": skipped}
 
 
+def _shown_body(fact: dict) -> str:
+    """去掉「晚餐：」前缀，留下菜名/食材正文（可含备注括号）。"""
+    shown = str(fact.get("shown") or "").strip()
+    meal = str(fact.get("meal") or "").strip()
+    if meal and shown.startswith(meal + "："):
+        return shown[len(meal) + 1:].strip()
+    return shown
+
+
+def _coalesce_record_diet_facts(facts: list[dict]) -> list[dict]:
+    """同一条打卡里的多道菜合成一餐。
+
+    文字晚饭常被拆成 6 行 diet；若不合并，recent_diet[0] 只剩最后一道
+    （今晚线上「晚餐：牛肉汤」），追问「这顿怎么样」就会把整顿饭评成汤。
+    已是 foods 清单的单行（餐图）保持原样。
+    """
+    if len(facts) <= 1:
+        return list(facts)
+    skipped = [f for f in facts if f.get("skipped")]
+    eaten = [f for f in facts if not f.get("skipped")]
+    if len(eaten) <= 1:
+        return list(facts)
+
+    from collections import OrderedDict
+    groups: "OrderedDict[str, list[dict]]" = OrderedDict()
+    for f in eaten:
+        groups.setdefault(str(f.get("meal") or ""), []).append(f)
+
+    out: list[dict] = []
+    for meal, rows in groups.items():
+        if len(rows) == 1:
+            out.append(rows[0])
+            continue
+        bodies: list[str] = []
+        notes: list[str] = []
+        for r in rows:
+            body = _shown_body(r)
+            note_m = re.match(r"^(.*?)（([^）]+)）\s*$", body)
+            if note_m:
+                body, note = note_m.group(1).strip(), note_m.group(2).strip()
+                if note and note not in notes:
+                    notes.append(note)
+            if body and body not in bodies:
+                bodies.append(body)
+        if not bodies:
+            continue
+        joined = "、".join(bodies)
+        note_bit = f"（{'；'.join(notes)}）" if notes else ""
+        shown = f"{meal}：{joined}{note_bit}" if meal else f"{joined}{note_bit}"
+        out.append({"meal": meal, "shown": shown, "skipped": False})
+    out.extend(skipped)
+    return out
+
+
 def _diet_day_line(day: str, rows: list[dict]) -> str:
     """一天一行事实：餐数、未吃、每餐食材。不写建议。"""
     eaten = [r for r in rows if not r["skipped"]]
@@ -290,10 +344,12 @@ def build_health_context(profile, records: list, plan=None,
         elif sys_v is not None:
             parts.append(f"血压{int(sys_v)}")
 
+        record_facts: list[dict] = []
         for d in (getattr(r, "diet", None) or []):
             fact = _diet_fact(d)
-            if not fact:
-                continue
+            if fact:
+                record_facts.append(fact)
+        for fact in _coalesce_record_diet_facts(record_facts):
             diet_items.append(fact["shown"])
             newest_diet_at = created
             parts.append(f"饮食:{fact['shown']}")
@@ -394,7 +450,7 @@ def build_health_context(profile, records: list, plan=None,
         "note": (
             "以上数字由系统从打卡记录统计，回答客户关于自己数据的问题时"
             "只能引用这里出现的数字；没有的指标就说尚未记录，禁止编造。"
-            "recent_diet 与 recent_timeline 都按时间新到旧排列，第一条是最近一餐或最近一条记录。"
+            "recent_diet 与 recent_timeline 都按时间新到旧排列，第一条是最近一餐或最近一条记录。同一条打卡里的多道菜已合成一餐，不会把最后一道汤单独当成「这顿」。"
             "diet_by_day 按日期新到旧，一天一行，写当天餐数、未吃的餐和每餐食材"
             "（有菜名清单用清单，只有识图长描述时用短标签）。这是事实，不是建议。"
         ),

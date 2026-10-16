@@ -100,8 +100,9 @@ def test_meal_prompt_is_structure_only():
         assert banned not in text
     assert "默认空" not in text
     assert "站不住" not in text
-    assert "按一人份估算、不是称过" in text
-    assert "不要单独成句" in text
+    assert "按一人份估算、不是称过" in text  # 写在禁止清单里
+    assert "不要写" in text
+    assert "称重免责" in text or "称重" in text
     assert "留空" in text
     assert "怎么样" in text
     assert "继续保持" in text and "禁止继续保持" in text
@@ -314,7 +315,8 @@ def test_bare_number_tip_is_dropped():
 
 def test_qianka_period_does_not_orphan_daka():
     """线上：千卡句以句号收束后，渲染又补了「大卡。」"""
-    kcal = "这一餐大约在500–700千卡之间，按一个人吃、不是称过。"
+    kcal_in = "这一餐大约在500–700千卡之间，按一个人吃、不是称过。"
+    kcal_out = "这一餐大约在500–700千卡之间。"
     raw = (
         '{"items":["口蘑","熟虾","煎蛋","豆角","青椒炒肉片","米饭","清汤"],'
         '"overall":"这是一顿包含多种食材的均衡餐食",'
@@ -322,13 +324,15 @@ def test_qianka_period_does_not_orphan_daka():
         '"tip":"可以考虑增加一些蔬菜来进一步丰富膳食纤维"}'
     )
     text = critique_text_from_model(raw, logged=True)
-    assert kcal in text.splitlines()
+    assert kcal_out in text.splitlines()
+    assert "不是称过" not in text
     flat = text.replace(" ", "").replace("\n", "")
     assert "不是称过。大卡" not in flat
     assert "大卡" not in text
-    direct = render_critique_text(items=["鱼"], kcal=kcal, logged=True)
-    assert kcal in direct.splitlines()
+    direct = render_critique_text(items=["鱼"], kcal=kcal_in, logged=True)
+    assert kcal_out in direct.splitlines()
     assert "大卡" not in direct
+    assert "不是称过" not in direct
 
     # 有千卡、没有大卡、句末也没有句号：只补句号，不补第二单位
     qian = render_critique_text(items=["鱼"], kcal="大约 400 千卡", logged=True)
@@ -412,11 +416,11 @@ def _sentences(text: str) -> list[str]:
 _FOUR_DISHES = ["炒花菜", "青椒炒肉", "糖醋里脊", "苦瓜炒蛋"]
 _FOUR_OVERALL = "蛋白和蔬菜都有，这顿照片里没看到主食。"
 _FOUR_TIP = "糖醋里脊从菜名看是甜口。"
-_FOUR_KCAL = "约400–600千卡，按一人份估算、不是称过"
+_FOUR_KCAL = "约400–600千卡"
 
 
 def test_clear_multi_dish_meal_renders_analysis_inside_kcal_line():
-    """四菜有糖醋：记下之后 2～3 句分析，免责嵌在热量句里，不另起口号。"""
+    """四菜有糖醋：记下之后 2～3 句分析；称重免责套话不再出现。"""
     raw = json.dumps({
         "items": _FOUR_DISHES,
         "overall": _FOUR_OVERALL,
@@ -430,16 +434,17 @@ def test_clear_multi_dish_meal_renders_analysis_inside_kcal_line():
     assert 2 <= len(analysis) <= 3, analysis
     assert 3 <= len(sentences) <= 5
     body = text.replace("\n", "").replace(" ", "")
-    assert 80 <= len(body) <= 150, len(body)
+    assert 60 <= len(body) <= 150, len(body)
     kcal_line = next(s for s in sentences if "千卡" in s or "大卡" in s)
-    assert "按一人份估算" in kcal_line and "不是称过" in kcal_line
-    assert "不是称过" not in sentences[-1]
-    assert text.count("不是称过") == 1
-    assert "按一个人吃，不是称过" not in text
+    assert "千卡" in kcal_line or "大卡" in kcal_line
+    assert "按一人份估算" not in text
+    assert "不是称过" not in text
+    assert "按一个人吃" not in text
     assert "糖醋" in text and "主食" in text
     for banned in (
         "继续保持", "加油", "再接再厉", "整体评价", "热量估算", "建议：",
         "少油少盐", "注意少油", "） 大卡", "。大卡",
+        "按一人份估算", "不是称过", "按一个人吃",
     ):
         assert banned not in text, banned
     assert "大卡" not in text
@@ -457,13 +462,13 @@ def test_prompt_asks_for_analysis_and_does_not_default_fields_empty():
     assert "站不住" not in blob
     assert "认得出" in payload["framework"]
     assert "空字符串" in payload["framework"]
-    assert "单独成句" in payload["framework"]
+    assert "按一人份估算" in payload["framework"] or "免责" in payload["framework"]
     assert "控糖" in PHOTO_CRITIQUE_SYSTEM
     assert "减重" in PHOTO_CRITIQUE_SYSTEM or "减脂" in PHOTO_CRITIQUE_SYSTEM
     assert "followup" in PHOTO_CRITIQUE_SYSTEM
     follow = build_critique_user_payload("糖醋里脊", followup=True, scene="meal")
     assert follow["followup"] is True
-    assert "单独成句" in follow["framework"]
+    assert "免责" in follow["framework"] or "按一人份" in follow["framework"]
 
 
 def test_no_basis_leaves_overall_and_tip_empty():
@@ -483,12 +488,13 @@ def test_no_basis_leaves_overall_and_tip_empty():
 
 
 def test_kcal_unit_is_not_glued_after_qianka_or_paren():
-    """线上：千卡句末再补大卡，或免责括号外面粘「 大卡。」"""
+    """千卡句末再补大卡要清掉；称重免责套话整段剔除。"""
     paren = "约400–600千卡（按一个人吃，不是称过）"
     out = render_critique_text(items=["鱼"], kcal=paren, logged=True)
     assert "） 大卡" not in out
     assert "大卡" not in out
-    assert "约400–600千卡（按一个人吃，不是称过）。" in out
+    assert "不是称过" not in out
+    assert "约400–600千卡" in out
 
     period = "这一餐大约在500–700千卡之间，按一个人吃、不是称过。大卡。"
     glued = render_critique_text(items=["鱼"], kcal=period, logged=True)
@@ -496,32 +502,34 @@ def test_kcal_unit_is_not_glued_after_qianka_or_paren():
     assert "。大卡" not in flat
     assert "大卡" not in glued
     assert "千卡" in glued
+    assert "不是称过" not in glued
 
     spaced = "约400–600千卡（按一个人吃，不是称过） 大卡"
     moved = render_critique_text(items=["鱼"], kcal=spaced, logged=True)
     assert "） 大卡" not in moved
     assert "大卡" not in moved
     assert "千卡" in moved
+    assert "不是称过" not in moved
 
-    # 没写单位、免责在括号里：单位放回括号前，不甩在最后
+    # 没写单位、括号里是免责：免责删掉后补大卡
     bare = "约400–600（按一个人吃，不是称过）"
     placed = render_critique_text(items=["鱼"], kcal=bare, logged=True)
     assert "） 大卡" not in placed
     assert "。大卡" not in placed.replace(" ", "")
-    assert "400–600 大卡（按一个人吃，不是称过）。" in placed
+    assert "不是称过" not in placed
+    assert "400–600" in placed and "大卡" in placed
 
 
 def test_fallback_disclaimer_stays_inside_the_kcal_sentence():
     text = rule_fallback_critique(
         "桌上有炒花菜、青椒炒肉、糖醋里脊、苦瓜炒蛋", logged=True)
     assert "已记下这餐" in text
-    assert text.count("不是称过") == 1
-    assert "按一人份估算、不是称过" in text
+    assert "不是称过" not in text
+    assert "按一人份估算" not in text
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    assert "大卡" in lines[-1] and "不是称过" in lines[-1]
-    assert lines[-1] != "按一个人吃，不是称过。"
+    assert "大卡" in lines[-1]
     assert not lines[-1].startswith("按一个人吃")
-    for banned in ("继续保持", "少油少盐", "整体评价", "建议："):
+    for banned in ("继续保持", "少油少盐", "整体评价", "建议：", "不是称过"):
         assert banned not in text
 
 
@@ -534,7 +542,7 @@ def test_diet_praise_strip_does_not_eat_meal_critique():
     draft = critique_text_from_model(
         '{"items":["炒花菜","青椒炒肉","糖醋里脊","苦瓜炒蛋"],'
         '"overall":"蛋白和蔬菜都有，这顿照片里没看到主食。",'
-        '"kcal":"约400–600千卡，按一人份估算、不是称过",'
+        '"kcal":"约400–600千卡",'
         '"tip":"糖醋里脊从菜名看是甜口。"}',
         logged=True,
     )
@@ -550,7 +558,8 @@ def test_diet_praise_strip_does_not_eat_meal_critique():
         understanding_output=out,
     )
     assert reply == draft
-    assert "主食" in reply and "糖醋" in reply and "不是称过" in reply
+    assert "主食" in reply and "糖醋" in reply
+    assert "不是称过" not in reply
 
 
 def test_stale_glucose_is_dated_not_called_recent():
