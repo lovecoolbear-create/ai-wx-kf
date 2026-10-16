@@ -11,6 +11,10 @@
 - 今日任务：每日 09:15（巡检后）聚合 7 类任务供营养师确认/略过
 - 方案知识：`run_knowledge_push` 尊重「小知识推送开关」，仅供手工/后续 HITL，
   **不挂定时、不自动直发**。方案打卡催办与该开关无关。
+- 客户定时提醒：`run_due_plan_reminders` 到点发方案打卡（或无方案时的短提醒）。
+  挂在已有 APScheduler 上，每分钟看一次 `plan_reminder.next_fire_at`（上海钟点）。
+  同一天不发第二次；当日已吃/未吃/窗未关则跳过。企微 48h 窗外不发，也不把失败记成已发。
+  网关进程在装了 APScheduler 时启动这一条；没装则只打日志，纯函数仍可单测。
 
 提供纯函数入口便于单测。
 """
@@ -276,11 +280,259 @@ def run_weekly_reports(session, period: Optional[str] = None,
             "period": period}
 
 
+def run_due_plan_reminders(session, send_fn: Optional[Callable] = None,
+                           now: Optional[datetime] = None) -> dict:
+    """到点的方案打卡提醒。send_fn 负责真正发微信客服。
+
+    不传 send_fn 时只计入 due，不改下次触发，方便干跑。
+    send_fn(dispatch) 抛错视为这次没发出，下一分钟再试；超过钟点 6 小时仍没发出
+    就放弃当天，改排明天。dispatch 含 mode=menu|text、external_userid、open_kfid、
+    head、tail、clicks、visible。
+    """
+    from persistence.repositories import (
+        HandoffRepository, MessageLogRepository, PlanReminderRepository,
+        PlanRepository, RecordRepository,
+    )
+    from ai_platform.shadow.today_queue import (
+        plan_outreach_reason, refuse_new_plan_checkin, resolve_checkin_copy,
+        mark_plan_checkin_sent,
+    )
+    from shared.utils.adherence import adherence_menu_clicks
+
+    now_local = _shanghai(now)
+    now_utc = _naive_utc(now_local)
+    today = now_local.date().isoformat()
+    repo = PlanReminderRepository(session)
+    plans = PlanRepository(session)
+    records = RecordRepository(session)
+    msglog = MessageLogRepository(session)
+    handoff = HandoffRepository(session)
+    sent = skipped = failed = waiting = due = 0
+    for row in repo.list_active():
+        today_slot = now_local.replace(
+            hour=row.hour, minute=row.minute, second=0, microsecond=0)
+        today_slot_utc = _naive_utc(today_slot)
+        if now_local < today_slot:
+            if row.next_fire_at is None or row.next_fire_at < today_slot_utc:
+                row.next_fire_at = today_slot_utc
+                session.commit()
+            waiting += 1
+            continue
+        if row.next_fire_at is None or row.next_fire_at > now_utc:
+            waiting += 1
+            continue
+        if row.last_sent_on == today or row.last_skip_on == today:
+            row.next_fire_at = _next_daily_slot(row.hour, row.minute, now_local)
+            session.commit()
+            skipped += 1
+            continue
+        if now_local > today_slot + timedelta(hours=6):
+            repo.mark_skipped(
+                row, skip_on=today, reason="too_late",
+                next_fire_at=_next_daily_slot(row.hour, row.minute, now_local))
+            skipped += 1
+            continue
+        outcome = _dispatch_one_reminder(
+            session, row, send_fn=send_fn, now_local=now_local, today=today,
+            plans=plans, records=records, msglog=msglog, handoff=handoff,
+            plan_outreach_reason=plan_outreach_reason,
+            refuse_new_plan_checkin=refuse_new_plan_checkin,
+            resolve_checkin_copy=resolve_checkin_copy,
+            mark_plan_checkin_sent=mark_plan_checkin_sent,
+            adherence_menu_clicks=adherence_menu_clicks,
+            repo=repo,
+        )
+        if outcome == "sent":
+            sent += 1
+        elif outcome == "failed":
+            failed += 1
+        elif outcome == "waiting":
+            waiting += 1
+        elif outcome == "due":
+            due += 1
+        else:
+            skipped += 1
+    return {"sent": sent, "skipped": skipped, "failed": failed,
+            "waiting": waiting, "due": due}
+
+
+def _dispatch_one_reminder(session, row, *, send_fn, now_local, today, plans,
+                           records, msglog, handoff, plan_outreach_reason,
+                           refuse_new_plan_checkin, resolve_checkin_copy,
+                           mark_plan_checkin_sent, adherence_menu_clicks,
+                           repo) -> str:
+    nxt = _next_daily_slot(row.hour, row.minute, now_local)
+    if handoff.is_human(row.external_userid):
+        repo.mark_skipped(row, skip_on=today, reason="human_takeover",
+                          next_fire_at=nxt)
+        return "skipped"
+    plan = plans.get_active(row.client_id)
+    client = ClientRepository(session).get_by_external_userid(row.external_userid)
+    if client is None:
+        repo.mark_skipped(row, skip_on=today, reason="no_client", next_fire_at=nxt)
+        return "skipped"
+    last = msglog.last_inbound_at(row.external_userid)
+    closed = plan_outreach_reason(last, now_local.astimezone(tz.utc))
+    if closed:
+        repo.mark_skipped(row, skip_on=today, reason="outside_48h",
+                          next_fire_at=nxt)
+        return "skipped"
+    blocked = refuse_new_plan_checkin(session, client, plan) if plan else "no_plan"
+    if plan is not None and not blocked:
+        copy = resolve_checkin_copy(plan)
+        if not copy.get("ok"):
+            repo.mark_skipped(row, skip_on=today, reason="bad_copy",
+                              next_fire_at=nxt)
+            return "skipped"
+        dispatch = {
+            "mode": "menu",
+            "external_userid": row.external_userid,
+            "open_kfid": row.open_kfid or client.open_kfid or "",
+            "head": copy["head"],
+            "tail": copy["tail"],
+            "clicks": adherence_menu_clicks(),
+            "visible": copy["visible"],
+        }
+        if send_fn is None:
+            return "due"
+        try:
+            send_fn(dispatch)
+        except Exception:
+            return "failed"
+        mark_plan_checkin_sent(
+            session, open_kfid=dispatch["open_kfid"],
+            external_userid=row.external_userid, client_id=client.id,
+            plan=plan, visible=copy["visible"])
+        repo.mark_sent(row, sent_on=today, next_fire_at=nxt)
+        return "sent"
+    if blocked not in ("no_plan",) and plan is not None:
+        reason = "already_checked_in" if records.today_adherence(client.id) else "not_due"
+        if "监督" in (blocked or ""):
+            reason = "not_supervising"
+        elif "窗" in (blocked or ""):
+            reason = "window_open"
+        repo.mark_skipped(row, skip_on=today, reason=reason, next_fire_at=nxt)
+        return "skipped"
+    visible = "到点提醒：今天方便跟我说一声吗？我帮你记上。"
+    dispatch = {
+        "mode": "text",
+        "external_userid": row.external_userid,
+        "open_kfid": row.open_kfid or client.open_kfid or "",
+        "head": visible,
+        "tail": "",
+        "clicks": [],
+        "visible": visible,
+    }
+    if send_fn is None:
+        return "due"
+    try:
+        send_fn(dispatch)
+    except Exception:
+        return "failed"
+    msglog.log(dispatch["open_kfid"], row.external_userid, "out", visible,
+               gate_action="plan_reminder")
+    repo.mark_sent(row, sent_on=today, next_fire_at=nxt)
+    return "sent"
+
+
+def _shanghai(now: Optional[datetime] = None) -> datetime:
+    zone = tz(timedelta(hours=8))
+    if now is None:
+        return datetime.now(zone)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=zone)
+    return now.astimezone(zone)
+
+
+def _naive_utc(local: datetime) -> datetime:
+    return local.astimezone(tz.utc).replace(tzinfo=None)
+
+
+def _next_daily_slot(hour: int, minute: int, now_local: datetime) -> datetime:
+    slot = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if slot <= now_local:
+        slot = slot + timedelta(days=1)
+    return _naive_utc(slot)
+
+
+def next_plan_reminder_fire(hour: int, minute: int,
+                            now: Optional[datetime] = None) -> datetime:
+    """下一次应发时刻（naive UTC）。今天这个钟点已过，就排到明天。"""
+    return _next_daily_slot(hour, minute, _shanghai(now))
+
+
+def make_kf_sender(kf) -> Callable:
+    """生产发送钩子：先把会话接回智能助手，再发菜单或文本。
+
+    不在这里判断 48h；调用方（run_due_plan_reminders）已经拦过窗外。
+    企微密钥只在真实 KfClient 上用，单测传入假 send_fn 即可。
+    """
+    import logging
+    log = logging.getLogger("scheduler")
+
+    def send(dispatch: dict) -> None:
+        open_kfid = dispatch.get("open_kfid") or ""
+        userid = dispatch.get("external_userid") or ""
+        try:
+            kf.trans_service_state(open_kfid, userid, service_state=1)
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "errcode", None) != 95017:
+                log.warning("定时提醒接管会话失败 %s: %s", userid[:8], exc)
+        if dispatch.get("mode") == "menu":
+            kf.send_msgmenu(
+                userid, open_kfid,
+                head_content=dispatch.get("head") or "",
+                clicks=list(dispatch.get("clicks") or []),
+                tail_content=dispatch.get("tail") or "",
+            )
+        else:
+            kf.send_text(userid, open_kfid, dispatch.get("visible") or "")
+
+    return send
+
+
+def install_plan_reminder_scheduler(app, kf) -> None:
+    """挂到网关 lifespan：只启动客户定时提醒这一条，不顺手打开其他巡检。
+
+    未安装 APScheduler 时服务照常起来，提醒要等装上后重启，或由外部调用
+    run_due_plan_reminders。
+    """
+    import contextlib
+    import logging
+    log = logging.getLogger("scheduler")
+    inner = app.router.lifespan_context
+
+    @contextlib.asynccontextmanager
+    async def lifespan(a):
+        sched = None
+        try:
+            from persistence.db import get_session
+            sched = Scheduler(get_session, send_fn=make_kf_sender(kf))
+            sched.start_plan_reminders()
+            log.info("方案定时提醒已挂上（每分钟检查，时区 Asia/Shanghai）")
+        except ImportError:
+            log.warning(
+                "未安装 APScheduler，方案定时提醒不会自动发出。"
+                "安装 apscheduler 后重启；单测走 run_due_plan_reminders。")
+        except Exception:
+            log.exception("方案定时提醒调度未启动")
+        try:
+            async with inner(a) as state:
+                yield state
+        finally:
+            if sched is not None:
+                sched.shutdown()
+
+    app.router.lifespan_context = lifespan
+
+
 class Scheduler:
     """APScheduler 封装：生产环境按需启动后台周期任务。"""
 
-    def __init__(self, session_factory: Callable[[], object]):
+    def __init__(self, session_factory: Callable[[], object],
+                 send_fn: Optional[Callable] = None):
         self.session_factory = session_factory
+        self.send_fn = send_fn
         self._scheduler = None
 
     def start(self) -> None:
@@ -293,6 +545,7 @@ class Scheduler:
         sched = BackgroundScheduler(timezone="Asia/Shanghai")
         sched.add_job(self._daily, "cron", hour=9, minute=0,
                       id="daily_checkin_check")
+        self._add_plan_reminder_job(sched)
         sched.add_job(self._advisor_tasks, "cron", hour=9, minute=15,
                       id="daily_advisor_tasks")
         # 企微 Bot：巡检生成任务后推送给营养师（需 ADVISOR_USERIDS）
@@ -311,6 +564,22 @@ class Scheduler:
         sched.start()
         self._scheduler = sched
 
+    def start_plan_reminders(self) -> None:
+        """只挂客户定时提醒。网关用这个，避免把未在跑的巡检一并打开。"""
+        try:
+            from apscheduler.schedulers.background import BackgroundScheduler
+        except ImportError as e:  # pragma: no cover
+            raise ImportError(
+                "方案定时提醒需要 APScheduler：pip install apscheduler") from e
+        sched = BackgroundScheduler(timezone="Asia/Shanghai")
+        self._add_plan_reminder_job(sched)
+        sched.start()
+        self._scheduler = sched
+
+    def _add_plan_reminder_job(self, sched) -> None:
+        sched.add_job(self._plan_reminders, "cron", minute="*", second=5,
+                      id="plan_reminder_dispatch")
+
     def shutdown(self) -> None:
         if self._scheduler is not None:
             self._scheduler.shutdown(wait=False)
@@ -319,6 +588,15 @@ class Scheduler:
         s = self.session_factory()
         try:
             run_daily_checks(s)
+        finally:
+            s.close()
+
+    def _plan_reminders(self) -> None:
+        if self.send_fn is None:
+            return
+        s = self.session_factory()
+        try:
+            run_due_plan_reminders(s, send_fn=self.send_fn)
         finally:
             s.close()
 

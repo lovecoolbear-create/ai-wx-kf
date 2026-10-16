@@ -131,6 +131,31 @@ class TreatmentPlan(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 
+class PlanReminder(Base):
+    """客户要求的每日方案打卡提醒。钟点是 Asia/Shanghai，到点由调度器发微信客服消息。
+
+    每人同时只留一条 active。next_fire_at 是下一次应发的时刻（naive UTC）。
+    last_sent_on / last_skip_on 是北京日历日，用来保证同一天不发两次。
+    """
+
+    __tablename__ = "plan_reminder"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(ForeignKey("client_profile.id"), index=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    plan_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    hour: Mapped[int] = mapped_column(Integer)  # 0–23，上海
+    minute: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(12), default="active", index=True)
+    next_fire_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    last_sent_on: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    last_skip_on: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    last_skip_reason: Mapped[str] = mapped_column(String(40), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
 class ProductCatalog(Base):
     """产品库：顾问预先录入的营养素/补充剂，配方案时勾选即可
 
