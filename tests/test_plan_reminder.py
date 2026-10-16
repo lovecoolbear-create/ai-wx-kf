@@ -26,7 +26,8 @@ from shared.config.settings import RecordTypeConfig
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import UnderstandingOutput
 from shared.utils.reminder_pref import (
-    parse_reminder_preference, render_set_ack,
+    looks_like_reminder_request, parse_reminder_preference, render_need_clock_ack,
+    render_set_ack,
 )
 
 KF = "kf_remind"
@@ -136,11 +137,20 @@ def test_parse_nine_am_request_and_ignore_metric_or_when_question():
     spaced = parse_reminder_preference("上午 9 点你发消息提醒我吧")
     assert spaced is not None and spaced.hour == 9
     assert parse_reminder_preference("每天9点发消息提醒我") is not None
-    assert parse_reminder_preference("下午3点提醒我") .hour == 15
+    assert parse_reminder_preference("每天9点提醒我吃方案").hour == 9
+    assert parse_reminder_preference("每天9点提醒我打卡").hour == 9
     assert parse_reminder_preference("刚才那个数值好像是 7") is None
     assert parse_reminder_preference("哦，我看你还没有提醒我，一般什么时候提醒？") is None
     assert parse_reminder_preference("晚上7点吃了晚饭") is None
     assert parse_reminder_preference("上午9点会提醒我吗") is None
+    assert parse_reminder_preference("下午3点提醒我") is None
+    assert parse_reminder_preference("9点开会提醒我") is None
+    assert parse_reminder_preference("9点开会提醒") is None
+    assert parse_reminder_preference("提醒我吃药") is None
+    assert parse_reminder_preference("提醒我多喝水") is None
+    assert looks_like_reminder_request("提醒我吃药") is False
+    assert looks_like_reminder_request("提醒我多喝水") is False
+    assert looks_like_reminder_request("9点开会提醒我") is False
 
 
 def test_ack_confirms_the_send_and_names_the_script():
@@ -190,6 +200,67 @@ def test_cancel_stops_the_reminder(monkeypatch):
         assert PlanReminderRepository(s).get_active(profile.id) is None
     finally:
         s.close()
+
+
+def _low_conf_output():
+    return UnderstandingOutput.model_validate({
+        "intent": "input",
+        "qa_subtype": None,
+        "extracted_data": {"metrics": [], "diet": [], "symptoms": []},
+        "risk_flags": ["NONE"],
+        "clarification_needed": True,
+        "clarification_question": None,
+        "draft_reply": "",
+    })
+
+
+def _active_reminder(userid=USER):
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(userid, KF)
+        return PlanReminderRepository(s).get_active(profile.id)
+    finally:
+        s.close()
+
+
+def test_meeting_and_generic_reminders_do_not_set_plan_reminder(monkeypatch):
+    pipe, stub = _pipe(monkeypatch)
+    for text in ("9点开会提醒我", "提醒我吃药", "提醒我多喝水"):
+        assert pipe._pre_dispatch(KF, USER, text) is False
+        assert _active_reminder() is None
+    assert stub.calls == 0
+    gate = SafetyGate(RecordTypeConfig())
+    client = ClientContext(client_id="c1", meds=[], profile_completeness=0.9)
+    clock_ack = render_need_clock_ack()
+    for text in ("提醒我吃药", "提醒我多喝水", "9点开会提醒我"):
+        result = gate.run(text, _low_conf_output(), client)
+        assert "plan_reminder" not in (result.reasons or [])
+        assert clock_ack not in (result.reply or "")
+        assert "告诉我几点" not in (result.reply or "")
+        assert "设好了" not in (result.reply or "")
+
+
+def test_plan_checkin_phrases_set_reminder(monkeypatch):
+    pipe, stub = _pipe(monkeypatch)
+    assert pipe._pre_dispatch(KF, USER, "每天9点提醒我吃方案") is True
+    assert stub.calls == 0
+    row = _active_reminder()
+    assert row is not None and row.hour == 9 and row.status == "active"
+    assert "设好了" in pipe.kf.sent[-1]
+    assert pipe._pre_dispatch(KF, USER, "不用提醒了") is True
+    assert pipe._pre_dispatch(KF, USER, "每天9点提醒我打卡") is True
+    row = _active_reminder()
+    assert row is not None and row.hour == 9
+
+
+def test_empty_metric_still_uses_diet_clarifier():
+    gate = SafetyGate(RecordTypeConfig())
+    client = ClientContext(client_id="c1", meds=[], profile_completeness=0.9)
+    result = gate.run("刚才那个数值好像是 7", _low_conf_output(), client)
+    assert result.action == GateAction.CLARIFY
+    assert CLARIFICATION_FALLBACK in (result.reply or "")
+    assert "告诉我几点" not in (result.reply or "")
+    assert "plan_reminder" not in (result.reasons or [])
 
 
 def test_gate_does_not_fall_back_to_diet_clarifier():

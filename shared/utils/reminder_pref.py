@@ -1,6 +1,7 @@
 """客户要求的方案打卡定时提醒。
 
-只认「每天几点提醒我打卡 / 发消息」这类说法，不做成通用日历。
+只认两类：带钟点的方案打卡/服药提醒，或明确让助手「发消息提醒我」。
+开会、喝水、没说钟点的「提醒我吃药」都不落这条。
 识别结果交给管道落库；到点由调度器按 Asia/Shanghai 发出。
 """
 from __future__ import annotations
@@ -16,7 +17,6 @@ _CLOCK = re.compile(
     rf"(?P<num>\d{{1,2}}|{_HANZI})"
     rf"\s*(?:点半|点\s*(?P<minute>\d{{1,2}})\s*分|点|[:：]\s*(?P<minute2>\d{{2}}))"
 )
-_ASK = re.compile(r"提醒|发消息|推送|通知我|叫我|喊我")
 _IMPERATIVE = re.compile(
     r"提醒我吧|帮我|记得提醒|希望|想让|设成|改成|调到|请你|麻烦你|发消息提醒"
 )
@@ -26,8 +26,23 @@ _PURE_QUESTION = re.compile(
     r"还没(?:有)?提醒|没有提醒|未提醒|"
     r"会提醒我吗|能提醒我吗|可以提醒我吗"
 )
-_BROAD = re.compile(
-    r"提醒我|发消息提醒|消息提醒|定时提醒|到点提醒|定时推送|提醒方式"
+# 助手到点给客户发消息，不是客户自己的日历事项。
+_BOT_MESSAGE = re.compile(
+    r"你发消息提醒|发消息提醒|发条消息提醒|发个消息提醒|定时推送|到点发消息"
+)
+# 本产品的方案打卡 / 服药提醒。
+_PLAN_CHECKIN = re.compile(
+    r"打卡|方案|依从|补充剂|补剂|营养素|服药提醒|吃药提醒|提醒我(?:按时)?(?:吃药|服药)"
+)
+# 改已经在说的这条提醒的钟点。别的事项（开会）在前面被排除。
+_TIME_CHANGE = re.compile(r"改成|调到|设成|改到")
+# 不是方案打卡的事项，有钟点也不建提醒。
+_OFF_TOPIC = re.compile(
+    r"开会|会议|出门|接孩子|闹钟|起床|睡觉|喝水|运动|买菜|缴费|交租"
+)
+# 没说钟点时，只有还在约「打卡/发消息」才追问几点。吃药、喝水不追问。
+_NEEDS_CLOCK = re.compile(
+    r"打卡|定时提醒|定时推送|你发消息提醒|发消息提醒|到点提醒"
 )
 _CANCEL = re.compile(
     r"(?:取消|关掉|关闭|停掉|别再|不要再|不用再|(?<!特)别|不要|不用).{0,8}(?:提醒|定时|推送)"
@@ -56,25 +71,30 @@ def parse_reminder_cancel(text: str) -> bool:
     raw = (text or "").strip()
     if not raw or len(raw) > 40:
         return False
-    if _PURE_QUESTION.search(raw):
+    if _PURE_QUESTION.search(raw) or _OFF_TOPIC.search(raw):
+        return False
+    if re.search(r"吃药|服药|喝水", raw) and not re.search(r"打卡|方案|定时", raw):
         return False
     return bool(_CANCEL.search(raw))
 
 
 def parse_reminder_preference(text: str) -> ReminderPref | None:
-    """「上午9点你发消息提醒我吧」。问几点会提醒、报指标、只是吃饭时间，都不是。"""
+    """「上午9点你发消息提醒我吧」「每天9点提醒我打卡」。
+
+    开会、喝水、只说「提醒我吃药」都不算。问几点会提醒、报指标、吃饭时间也不是。
+    """
     raw = (text or "").strip()
     if not raw or len(raw) > 80 or _METRIC_READING.search(raw):
         return None
     if parse_reminder_cancel(raw):
+        return None
+    if not _accepts_plan_clock(raw):
         return None
     match = _CLOCK.search(raw)
     if match is None:
         return None
     imperative = _IMPERATIVE.search(raw)
     if _PURE_QUESTION.search(raw) and not imperative:
-        return None
-    if not (_ASK.search(raw) or imperative):
         return None
     parsed = _clock_from_match(match)
     if parsed is None:
@@ -88,15 +108,29 @@ def parse_reminder_preference(text: str) -> ReminderPref | None:
 
 
 def looks_like_reminder_request(text: str) -> bool:
-    """没有钟点、但明显在说提醒方式。用来换掉饮食/运动澄清，不拿来落库。"""
+    """没说钟点、但在约方案打卡或「发消息提醒」。用来换掉饮食澄清，不拿来落库。
+
+    「提醒我吃药」「提醒我多喝水」返回 False，留给原来的问答。
+    """
     if parse_reminder_preference(text) is not None or parse_reminder_cancel(text):
         return True
     raw = (text or "").strip()
     if not raw or len(raw) > 80 or _METRIC_READING.search(raw):
         return False
+    if _OFF_TOPIC.search(raw) or re.search(r"吃药|服药", raw):
+        return False
     if _PURE_QUESTION.search(raw) and not _IMPERATIVE.search(raw):
         return False
-    return bool(_BROAD.search(raw))
+    return bool(_NEEDS_CLOCK.search(raw))
+
+
+def _accepts_plan_clock(raw: str) -> bool:
+    """有钟点时，只收方案打卡/服药提醒，或明确的「发消息提醒我」，或改这条提醒的钟点。"""
+    if _OFF_TOPIC.search(raw):
+        return False
+    if _BOT_MESSAGE.search(raw) or _PLAN_CHECKIN.search(raw):
+        return True
+    return bool(_TIME_CHANGE.search(raw) and re.search(r"提醒", raw))
 
 
 def clock_label(hour: int, minute: int) -> str:
