@@ -2,6 +2,7 @@
 
 10-10 事故：三张体成分图 +「帮我梳理一下对比」被记成饮食并回复「已记下这餐」。
 10-12 事故：用户说「整体分析这份体检报告」误走体成分对比，回「没有体重/BMI」。
+10-16 事故：两张图 +「第一张是昨天，10月15。第二张是今天，10月16」把昨天标到了后一张。
 """
 from __future__ import annotations
 
@@ -66,6 +67,32 @@ _BLOCK = re.compile(r"(?=\[(?:图片|报告|体检报告)\])")
 _DATE = re.compile(
     r"(20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}/\d{1,2}|三天前|今天|昨天)"
 )
+# 客户用「第N张/第N份」给报告贴日期。说明文字经常粘在最后一张图后面，
+# 不能把这句话里第一次出现的「昨天」当成最后一张的日期。
+_REL_DAY = r"大前天|前天|昨天|今天|三天前"
+_EXPLICIT_DATE = (
+    r"(?:20\d{2}\s*[-/年]\s*)?\d{1,2}\s*月\s*\d{1,2}\s*日?"
+    r"|20\d{2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}"
+    r"|\d{1,2}/\d{1,2}"
+)
+_ORDINAL_LABEL = re.compile(
+    rf"第\s*(?P<n>[一二三四五六七八九十]|\d{{1,2}})\s*[张份]"
+    rf"(?:图片|报告|图)?"
+    rf"(?:\s*(?:是|为|：|:))?"
+    rf"(?:\s*(?P<rel>{_REL_DAY}))?"
+    rf"(?:的)?"
+    rf"(?:\s*[，,、])?"
+    rf"(?:\s*(?P<date>{_EXPLICIT_DATE}))?"
+)
+_CAPTION_CUE = re.compile(
+    r"(第\s*(?:[一二三四五六七八九十]|\d{1,2})\s*[张份]"
+    r"|从上到下|帮我(?:梳理|对比|比较|看)"
+    r"|对比一下|比较一下|梳理一下|对照一下)"
+)
+_CN_ORD = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
 _FIELDS = (
     ("体重", re.compile(r"体重\s*[:：]?\s*(\d+(?:\.\d+)?)")),
     ("BMI", re.compile(r"(?:BMI|bmi)\s*[:：]?\s*(\d+(?:\.\d+)?)")),
@@ -213,6 +240,58 @@ def _chunks(text: str) -> list[str]:
     return parts or ([text] if (text or "").strip() else [])
 
 
+def _has_measurement(text: str) -> bool:
+    return any(pattern.search(text or "") for _, pattern in _FIELDS)
+
+
+def _line_is_user_caption(line: str) -> bool:
+    """没有读数、又在给图编号或要求对比的行，是客户说明，不是报告正文。"""
+    if _has_measurement(line):
+        return False
+    return bool(_CAPTION_CUE.search(line or ""))
+
+
+def _text_for_embedded_date(chunk: str) -> str:
+    """日期只从报告正文取。说明里的「昨天/10月15」留给序号标注，不粘到本张。"""
+    raw = chunk or ""
+    lines = raw.splitlines() or [raw]
+    kept = []
+    for line in lines:
+        if _line_is_user_caption(line):
+            continue
+        kept.append(_ORDINAL_LABEL.sub(" ", line))
+    return "\n".join(kept)
+
+
+def _ordinal_index(token: str) -> int | None:
+    token = (token or "").strip()
+    if token.isdigit():
+        n = int(token)
+        return n if 1 <= n <= 10 else None
+    return _CN_ORD.get(token)
+
+
+def _format_assigned_label(rel: str | None, date: str | None) -> str:
+    rel_s = (rel or "").strip()
+    date_s = re.sub(r"\s+", "", (date or "").strip())
+    if rel_s and date_s:
+        return f"{rel_s}（{date_s}）"
+    return date_s or rel_s
+
+
+def _ordinal_label_map(text: str) -> dict[int, str]:
+    """第N张/第N份 → 客户写的昨天/今天和显式日期。同一序号取先写到的那次。"""
+    found: dict[int, str] = {}
+    for match in _ORDINAL_LABEL.finditer(text or ""):
+        index = _ordinal_index(match.group("n"))
+        if not index or index in found:
+            continue
+        label = _format_assigned_label(match.group("rel"), match.group("date"))
+        if label:
+            found[index] = label
+    return found
+
+
 def _snapshot(chunk: str) -> dict | None:
     fields = {}
     for label, pattern in _FIELDS:
@@ -222,14 +301,18 @@ def _snapshot(chunk: str) -> dict | None:
     if not fields:
         return None
     date = ""
-    found = _DATE.search(chunk or "")
+    found = _DATE.search(_text_for_embedded_date(chunk))
     if found:
         date = found.group(1)
     return {"date": date, "fields": fields}
 
 
 def compare_report_numbers(text: str) -> str:
-    """按日期并列数字。不下诊断，不说已记下。"""
+    """按客户标注或报告内日期并列数字。不下诊断，不说已记下。
+
+    有「第N张/第N份」时，用这句话里的昨天/今天/日期当标签，按出现顺序对上报告。
+    没有这种标注时，仍用每份正文里的日期，否则「第N份」。
+    """
     snaps = []
     for chunk in _chunks(text):
         snap = _snapshot(chunk)
@@ -239,12 +322,13 @@ def compare_report_numbers(text: str) -> str:
         snap = _snapshot(text or "")
         if snap:
             snaps.append(snap)
+    labels = _ordinal_label_map(text or "")
     lines = ["这几份数字我按出现顺序排了一下（只对照读数，不下结论）："]
     if not snaps:
         lines.append("· 图里没有对上体重、BMI、体脂率或内脏脂肪这些读数。")
         return "\n".join(lines)
     for index, snap in enumerate(snaps, 1):
-        label = snap["date"] or f"第{index}份"
+        label = labels.get(index) or snap["date"] or f"第{index}份"
         bits = [f"{name} {value}" for name, value in snap["fields"].items()]
         lines.append(f"· {label}：{'，'.join(bits)}")
     if len(snaps) >= 2:
