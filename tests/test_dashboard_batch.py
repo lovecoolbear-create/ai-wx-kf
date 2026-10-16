@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -35,10 +35,12 @@ def env(monkeypatch):
     for c in (cr, cc, cw):
         c.recompute_completeness()
     s.commit()
+    bj = datetime.now(timezone(timedelta(hours=8))).date()
     PlanRepository(s).upsert_active(
         cr.id, title="补充", items=[{"name": "鱼油", "dose": "1粒",
                                      "timing": "早餐后", "note": ""}],
-        reminder_script="今天鱼油吃了吗？回我一声～")
+        reminder_script="今天鱼油吃了吗？回我一声～",
+        starts_on=bj)
     # 48h 内来过消息 → 可发
     for uid in (UID_R, UID_C, UID_W):
         s.add(MessageLog(open_kfid="kf1", external_userid=uid, direction="in",
@@ -101,8 +103,9 @@ def test_batch_nudge_sends_routine_only(env):
         MessageLog.external_userid == UID_R, MessageLog.direction == "out")))
     s.close()
     assert len(outs) == 1
-    assert outs[0].gate_action == "batch_nudge"
+    assert outs[0].gate_action == "plan_checkin"
     assert "鱼油" in outs[0].content
+    assert "已吃 / 未吃" in outs[0].content
 
 
 def test_batch_weekly_send(env):

@@ -2,7 +2,8 @@
 
 - 断录巡检（每日 09:00）：当日无任何打卡 → MISSING_CHECKIN
 - 方案未吃（每日 09:00）：有 active 方案且当日在 starts_on～ends_on 内、
-  无 adherence=yes → PLAN_MISS（未到开始日 / 已过结束日不催）
+  今日还没有吃/未吃记录、24h 打卡窗也没开 → PLAN_MISS
+  （未到开始日 / 已过结束日不催；已记下未吃走跟进，不另开该催）
 - 晚间柔性唤醒（每日 20:00）：复用同一套巡检；不自动发给客户，只进工作台例行催办
 - 月报：每月 1 日为在册客户生成上月草稿
 - 周报：每周一为「上周有打卡」的客户生成短草稿（无打卡跳过）
@@ -103,11 +104,15 @@ def run_daily_checks(session) -> dict:
     不向客户直发；告警进工作台「例行催办」由顾问勾选发送。
     不受小知识推送开关影响。
     """
+    from ai_platform.shadow.today_queue import (
+        nudge_blocked_by_facts, open_window_keys,
+    )
     clients = ClientRepository(session).list_all()
     records = RecordRepository(session)
     plans = PlanRepository(session)
     alerts = AlertRepository(session)
     active_plan_ids = {p.client_id: p for p in plans.list_active_clients()}
+    open_windows = open_window_keys(session)
     checked = missing = plan_miss = raised = 0
     for c in clients:
         checked += 1
@@ -115,7 +120,9 @@ def run_daily_checks(session) -> dict:
         kf = c.open_kfid or ""
         plan = active_plan_ids.get(c.id)
         if plan is not None and PlanRepository.supervising_on(plan):
-            if records.adhered_today(c.id):
+            adh = records.today_adherence(c.id)
+            window_open = any(key_uid == uid for _kf, key_uid in open_windows)
+            if nudge_blocked_by_facts(adherence=adh, window_open=window_open):
                 continue
             plan_miss += 1
             items = "、".join(

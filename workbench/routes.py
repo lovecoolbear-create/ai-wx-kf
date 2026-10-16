@@ -24,7 +24,6 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 
 from persistence.db import get_session
-from persistence.pending_store import PendingStore
 from persistence.models import AlertLog, ClientProfile, MessageLog
 from persistence.repositories import (
     AdviceDraftRepository, AdvisorTaskRepository, AlertRepository, ClientRepository,
@@ -689,6 +688,16 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             plan = PlanRepository(session).get_current(client.id)
             today_adh = RecordRepository(session).today_adherence(client.id)
             products = ProductRepository(session).list_all(include_off=False)
+            from ai_platform.shadow.today_queue import (
+                FOLLOWUP_KINDS, PLAN_CHECKIN_GATE,
+            )
+            drafts = AdviceDraftRepository(session).list_for_client(
+                client.external_userid)
+            plan_followups = [
+                d for d in drafts
+                if d.kind in FOLLOWUP_KINDS and d.status == "used"]
+            checkin_logs = MessageLogRepository(session).list_gate(
+                client.external_userid, PLAN_CHECKIN_GATE)
         finally:
             session.close()
         return _html(
@@ -696,6 +705,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 t, client, records, alerts, messages,
                 plan=plan, today_adh=today_adh, products=products,
                 err=err, ok=ok,
+                plan_followups=plan_followups,
+                checkin_logs=checkin_logs,
                 filters={
                     "adh_day": (adh_day or "").strip(),
                     "adh_slot": (adh_slot or "").strip(),
@@ -1772,14 +1783,22 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             tasks = filter_by_external_userid(
                 AdvisorTaskRepository(session).list_open(task_date),
                 clients, adv)
+            # 方案打卡改由下方「今日跟进」按事实分组，避免和该催/待回复各画一遍
+            screen_tasks = [task for task in tasks if task.kind != "plan_adherence"]
+            from ai_platform.shadow.today_queue import build_today_queue
+            scoped = filter_clients(list(clients.values()), adv)
+            today_queue = build_today_queue(session, scoped)
+            for item in today_queue.iter_items():
+                item.name = _display_name(
+                    clients.get(item.external_userid), item.external_userid)
             msglog = MessageLogRepository(session)
             rows = []
-            for task in tasks:
+            for task in screen_tasks:
                 c = clients.get(task.external_userid)
                 last = msglog.last_inbound_at(task.external_userid)
                 eligible, reason = _outreach_eligible(last)
                 rows.append((task, c, eligible, reason))
-            now_task, now_why = pick_next(tasks)
+            now_task, now_why = pick_next(screen_tasks)
             pending_reports = MonthlyReportRepository(session).count_pending()
             pending_reviews = RecordRepository(session).count_pending_ai_comments()
             weekly_rows, monthly_rows = [], []
@@ -1824,7 +1843,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             pending_reports, pending_reviews,
             routine, exceptions,
             msg=msg, err=err,
-            now_task=now_task, now_why=now_why)
+            now_task=now_task, now_why=now_why,
+            queue=today_queue)
         return _html(body, adv, set_cookie=bool(advisor and adv))
 
     @router.post("/dashboard/refresh")
@@ -1874,6 +1894,47 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 ClientProfile.external_userid == task.external_userid))
         return client_in_advisor_scope(c, adv) if c else True
 
+    def _send_plan_checkin(session, client, plan, *, draft: str = "",
+                           rewrite: str = "") -> dict:
+        """确认后才发方案打卡菜单。失败不写流水、不开 24h 窗。"""
+        from ai_platform.shadow.today_queue import (
+            mark_plan_checkin_sent, plan_outreach_reason,
+            refuse_new_plan_checkin, resolve_checkin_copy,
+        )
+        from shared.utils.adherence import adherence_menu_clicks
+        blocked = refuse_new_plan_checkin(session, client, plan)
+        if blocked:
+            return {"ok": False, "reason": blocked, "head": "", "visible": ""}
+        last = MessageLogRepository(session).last_inbound_at(
+            client.external_userid)
+        closed = plan_outreach_reason(last)
+        if closed:
+            return {"ok": False, "reason": closed, "head": "", "visible": ""}
+        copy = resolve_checkin_copy(plan, draft=draft, rewrite=rewrite)
+        if not copy["ok"]:
+            return {"ok": False, "reason": copy["reason"],
+                    "head": "", "visible": ""}
+        okfid = client.open_kfid or ""
+        if kf is not None:
+            try:
+                kf.send_msgmenu(
+                    client.external_userid, okfid,
+                    head_content=copy["head"],
+                    clicks=adherence_menu_clicks(),
+                    tail_content=copy["tail"],
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("方案打卡催办失败 %s: %s",
+                               (client.external_userid or "")[:8], e)
+                return {"ok": False, "reason": f"客服接口错误：{e}",
+                        "head": "", "visible": ""}
+        mark_plan_checkin_sent(
+            session, open_kfid=okfid,
+            external_userid=client.external_userid,
+            client_id=client.id, plan=plan, visible=copy["visible"])
+        return {"ok": True, "reason": "",
+                "head": copy["head"], "visible": copy["visible"]}
+
     @router.post("/dashboard/task-confirm")
     def dashboard_task_confirm(request: Request, t: str = Query(""),
                                advisor: str = Query(""),
@@ -1900,42 +1961,21 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                     task.external_userid)
                 eligible, reason = _outreach_eligible(last)
                 if not eligible:
-                    return _redir("dashboard", t, err=reason)
+                    prefix = "窗外不可发：" if plan_menu else ""
+                    return _redir("dashboard", t, err=f"{prefix}{reason}")
                 okfid = task.open_kfid or ""
-                sent_ok = kf is None
                 if plan_menu:
-                    from shared.utils.adherence import (
-                        PENDING_NAMESPACE, PENDING_TTL_SECONDS,
-                        adherence_menu_clicks, adherence_menu_head,
-                        adherence_menu_tail, adherence_window_payload,
-                    )
+                    client = session.scalar(
+                        select(ClientProfile).where(
+                            ClientProfile.external_userid == task.external_userid))
+                    if client is None:
+                        return _redir("dashboard", t, err="客户不存在")
                     plan = PlanRepository(session).get_active(task.client_id)
-                    title = (plan.title if plan else "") or ""
-                    head = adherence_menu_head(script, title)
-                    tail = adherence_menu_tail()
-                    visible = f"{head}\n已吃 / 未吃\n{tail}"
-                    MessageLogRepository(session).log(
-                        okfid, task.external_userid, "out", visible,
-                        gate_action="task_nudge")
-                    if kf is not None:
-                        try:
-                            kf.send_msgmenu(
-                                task.external_userid, okfid,
-                                head_content=head,
-                                clicks=adherence_menu_clicks(),
-                                tail_content=tail,
-                            )
-                            sent_ok = True
-                        except Exception as e:  # noqa: BLE001
-                            logger.warning("任务催办失败 %s: %s",
-                                           task.external_userid[:8], e)
-                            return _redir("dashboard", t, err=f"发送失败：{e}")
-                    if sent_ok and kf is not None:
-                        PendingStore(
-                            PENDING_NAMESPACE, ttl_seconds=PENDING_TTL_SECONDS,
-                        )[(okfid, task.external_userid)] = (
-                            adherence_window_payload(
-                                plan, client_id=task.client_id))
+                    result = _send_plan_checkin(
+                        session, client, plan, draft=script)
+                    if not result["ok"]:
+                        return _redir("dashboard", t, err=result["reason"])
+                    tip = f"已由客服发出：{result['head'][:80]}"
                 else:
                     MessageLogRepository(session).log(
                         okfid, task.external_userid, "out", script,
@@ -1946,8 +1986,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                         except Exception as e:  # noqa: BLE001
                             logger.warning("任务催办失败 %s: %s",
                                            task.external_userid[:8], e)
-                            return _redir("dashboard", t, err=f"发送失败：{e}")
-                tip = "已确认并由客服发出"
+                            return _redir("dashboard", t, err=f"客服接口错误：{e}")
+                    tip = "已由客服发出"
                 if task.ref_type == "alert" and task.ref_id:
                     AlertRepository(session).set_status(task.ref_id, "acked")
             else:
@@ -2044,13 +2084,20 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 if not eligible:
                     skipped += 1
                     skip_reasons.append(
-                        f"{_mask_uid(alert.external_userid)}：{reason}")
+                        f"{_mask_uid(alert.external_userid)}：窗外不可发：{reason}")
+                    continue
+                if alert.flag == "PLAN_MISS":
+                    plan = plans.get(client.id) if client is not None else None
+                    result = _send_plan_checkin(session, client, plan, draft="")
+                    if not result["ok"]:
+                        skipped += 1
+                        skip_reasons.append(
+                            f"{_mask_uid(alert.external_userid)}：{result['reason']}")
+                        continue
+                    alerts.set_status(aid_i, "acked")
+                    sent += 1
                     continue
                 script = _DEFAULT_CHECKIN_NUDGE
-                if alert.flag == "PLAN_MISS" and client is not None:
-                    plan = plans.get(client.id)
-                    if plan and (plan.reminder_script or "").strip():
-                        script = plan.reminder_script.strip()
                 okfid = (client.open_kfid if client else "") or alert.open_kfid
                 msglog.log(okfid, alert.external_userid, "out", script,
                            gate_action="batch_nudge")
@@ -2077,6 +2124,142 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         return RedirectResponse(
             url=f"/workbench/dashboard?t={t}&{q}={_url_escape(tip)}",
             status_code=303)
+
+    @router.post("/dashboard/plan-confirm")
+    def dashboard_plan_confirm(request: Request, t: str = Query(""),
+                               advisor: str = Query(""),
+                               u: str = Form(""), draft: str = Form("")):
+        """今日队列单条方案打卡：顾问确认后才发菜单。"""
+        _check(t)
+        _resolve_advisor(request, advisor)
+        session = get_session()
+        try:
+            client = _require_uid_scope(session, (u or "").strip())
+            if client is None:
+                return _redir("dashboard", t, err="客户不存在")
+            plan = PlanRepository(session).get_active(client.id)
+            result = _send_plan_checkin(session, client, plan, draft=draft)
+        finally:
+            session.close()
+        if not result["ok"]:
+            return _redir("dashboard", t, err=result["reason"])
+        return _redir(
+            "dashboard", t, msg=f"已由客服发出：{result['head'][:80]}")
+
+    @router.post("/dashboard/batch-plan-confirm")
+    def dashboard_batch_plan_confirm(request: Request, t: str = Query(""),
+                                     advisor: str = Query(""),
+                                     u: list[str] = Form(default=[]),
+                                     rewrite: str = Form("")):
+        """同质方案打卡一次确认。某人窗外或发送失败不拖死其他人。"""
+        _check(t)
+        _resolve_advisor(request, advisor)
+        uids = []
+        for raw in u or []:
+            text = str(raw or "").strip()
+            if text and text not in uids:
+                uids.append(text)
+        if not uids:
+            return _redir("dashboard", t, err="未勾选任何方案打卡")
+        adv = (_wb_advisor.get() or "").strip()
+        sent_names: list[str] = []
+        fails: list[str] = []
+        session = get_session()
+        try:
+            for uid in uids:
+                try:
+                    client = session.scalar(
+                        select(ClientProfile).where(
+                            ClientProfile.external_userid == uid))
+                    label = _display_name(client, uid)
+                    if client is None:
+                        fails.append(f"{label}：客户不存在")
+                        continue
+                    if adv and not client_in_advisor_scope(client, adv):
+                        fails.append(f"{label}：不在当前营养师名下")
+                        continue
+                    plan = PlanRepository(session).get_active(client.id)
+                    result = _send_plan_checkin(
+                        session, client, plan, rewrite=rewrite)
+                    if result["ok"]:
+                        sent_names.append(label)
+                    else:
+                        fails.append(f"{label}：{result['reason']}")
+                except Exception as e:  # noqa: BLE001
+                    session.rollback()
+                    logger.warning("批量方案打卡失败 %s: %s", uid[:8], e)
+                    fails.append(f"{_mask_uid(uid)}：客服接口错误：{e}")
+        finally:
+            session.close()
+        if sent_names:
+            tip = f"已由客服发出 {len(sent_names)} 条"
+            if fails:
+                tip += "；失败 " + str(len(fails)) + "：" + "；".join(fails[:8])
+            return _redir("dashboard", t, msg=tip)
+        detail = "；".join(fails[:8]) if fails else "没有可发的方案打卡"
+        return _redir("dashboard", t, err=f"未发出。失败 {len(fails)}：{detail}")
+
+    @router.post("/dashboard/followup-note")
+    def dashboard_followup_note(request: Request, t: str = Query(""),
+                                advisor: str = Query(""),
+                                u: str = Form(""), draft: str = Form("")):
+        """未吃跟进备注。只落工作台痕迹，不调用客服。"""
+        _check(t)
+        _resolve_advisor(request, advisor)
+        text = (draft or "").strip()
+        if not text:
+            return _redir("dashboard", t, err="跟进内容为空")
+        from ai_platform.shadow.today_queue import PLAN_NOTE_KIND, record_followup
+        session = get_session()
+        try:
+            client = _require_uid_scope(session, (u or "").strip())
+            if client is None:
+                return _redir("dashboard", t, err="客户不存在")
+            record_followup(session, client, kind=PLAN_NOTE_KIND, text=text)
+        finally:
+            session.close()
+        return _redir("dashboard", t, msg="已记下跟进，未发给客户")
+
+    @router.post("/dashboard/followup-send")
+    def dashboard_followup_send(request: Request, t: str = Query(""),
+                                advisor: str = Query(""),
+                                u: str = Form(""), draft: str = Form("")):
+        """未吃回访。必须再点确认才发，不打开方案打卡窗，也不改依从。"""
+        _check(t)
+        _resolve_advisor(request, advisor)
+        text = (draft or "").strip()
+        if not text:
+            return _redir("dashboard", t, err="回访文案为空")
+        from ai_platform.shadow.today_queue import (
+            FOLLOWUP_SEND_GATE, PLAN_REVISIT_KIND, plan_outreach_reason,
+            record_followup,
+        )
+        session = get_session()
+        try:
+            client = _require_uid_scope(session, (u or "").strip())
+            if client is None:
+                return _redir("dashboard", t, err="客户不存在")
+            last = MessageLogRepository(session).last_inbound_at(
+                client.external_userid)
+            closed = plan_outreach_reason(last)
+            if closed:
+                return _redir("dashboard", t, err=closed)
+            okfid = client.open_kfid or ""
+            if kf is not None:
+                try:
+                    kf.send_text(client.external_userid, okfid, text)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("未吃回访失败 %s: %s",
+                                   client.external_userid[:8], e)
+                    return _redir("dashboard", t, err=f"客服接口错误：{e}")
+            MessageLogRepository(session).log(
+                okfid, client.external_userid, "out", text,
+                gate_action=FOLLOWUP_SEND_GATE)
+            record_followup(
+                session, client, kind=PLAN_REVISIT_KIND, text=text)
+        finally:
+            session.close()
+        return _redir("dashboard", t, msg="已由客服发出回访")
 
     @router.post("/dashboard/batch-weekly")
     def dashboard_batch_weekly(t: str = Query(""),
@@ -2975,7 +3158,9 @@ def _render_client(t: str, c: ClientProfile, records: list,
                    plan=None, today_adh: str | None = None,
                    products: list | None = None,
                    err: str = "", ok: str = "",
-                   filters: dict | None = None) -> str:
+                   filters: dict | None = None,
+                   plan_followups: list | None = None,
+                   checkin_logs: list | None = None) -> str:
     esc = html.escape
     consented = c.consented_at is not None
     comp = int(c.profile_completeness * 100)
@@ -3437,11 +3622,37 @@ def _render_client(t: str, c: ClientProfile, records: list,
     else:
         today_tip = '<span class="st">今日尚无依从记录</span>'
     plan_name = esc(plan.title) if plan else "未建方案"
+    last_no = next((r for r in records if r.adherence == "no"), None)
+    last_no_html = ""
+    if last_no is not None:
+        last_no_html = (
+            f'<div class="meta">最近一次未吃：'
+            f'{_fmt_bj(last_no.created_at, "%Y-%m-%d %H:%M")}</div>')
+    fu_bits = []
+    for d in (plan_followups or []):
+        when = _fmt_bj(getattr(d, "used_at", None) or d.created_at,
+                       "%Y-%m-%d %H:%M")
+        kind = "备注" if d.kind == "plan_note" else "回访"
+        fu_bits.append(
+            f'<div>已跟进 · {esc(kind)} · {when} · '
+            f'{esc((d.draft_text or "")[:80])}</div>')
+    fu_html = (
+        f'<div class="meta" style="margin:6px 0">{"".join(fu_bits)}</div>'
+        if fu_bits else "")
+    ck_bits = []
+    for m in (checkin_logs or []):
+        ck_bits.append(
+            f'<div>{_fmt_bj(m.created_at, "%Y-%m-%d %H:%M")} · '
+            f'{esc(m.content or "")}</div>')
+    ck_html = (
+        f'<div class="meta" style="margin:6px 0"><b>催办流水</b>{"".join(ck_bits)}</div>'
+        if ck_bits else "")
     adh_card = f"""
     <div class="card" id="sec-adh"><h2>方案打卡
       <span class="badge">{adh_count}</span></h2>
       <div class="meta" style="margin-bottom:8px">盯「吃了没」· 当前方案：{plan_name}
         · {today_tip}</div>
+      {last_no_html}{fu_html}{ck_html}
       <div style="margin-bottom:10px;display:flex;flex-wrap:wrap;align-items:center">
         <span class="meta" style="margin:0 8px 0 0">近7日</span>{adh_strip}
       </div>
@@ -4271,6 +4482,186 @@ def _render_advice_view(t, draft, client, ok: str = "", err: str = "") -> str:
                    content, alert_badge=0)
 
 
+# ---------- 今日跟进（事实五组） ----------
+
+def _render_today_followup(t, queue) -> str:
+    """一屏五组。空组显示 0。催办预览在确认前；未吃草稿不自动发。"""
+    from ai_platform.shadow.today_queue import (
+        GROUPS, empty_today_queue, missed_revisit_draft,
+    )
+    esc = html.escape
+    if queue is None:
+        queue = empty_today_queue()
+    bits = []
+    for key, full, short in GROUPS:
+        n = queue.count(key)
+        bits.append(
+            f'<a class="view" href="#group-{key}">{esc(short)} <b>{n}</b></a>')
+    summary = " · ".join(bits)
+
+    def _record_link(uid: str) -> str:
+        return f'/workbench/client?{_adv_q(t, u=uid)}#sec-adh'
+
+    def _when(dt) -> str:
+        return _fmt_bj(dt, "%m-%d %H:%M")
+
+    sections = []
+    for key, full, _short in GROUPS:
+        rows = list(queue.groups.get(key) or [])
+        body = ""
+        if key == "due" and rows:
+            rep = next((it for it in rows if it.in_48h), rows[0])
+            cards = []
+            for it in rows:
+                checked = " checked" if it.in_48h else ""
+                win_cls = "green" if it.in_48h else "amber"
+                uid = esc(it.external_userid)
+                cards.append(f"""
+                <div class="scard" id="q-due-{uid}">
+                  <div class="shead">
+                    <label style="display:flex;gap:8px;align-items:center">
+                      <input form="batch-plan-form" type="checkbox" name="u"
+                        value="{uid}"{checked}>
+                      <b>{esc(it.name)}</b>
+                    </label>
+                    <span class="badge">该催办</span>
+                    <span class="st {win_cls}">{esc(it.window_label)}</span>
+                  </div>
+                  <div class="meta">方案：<b>{esc(it.plan_title)}</b></div>
+                  <div class="meta" style="margin-top:4px">将发出的文案</div>
+                  <pre class="final-copy" style="white-space:pre-wrap;background:#f7f7f8;
+                    padding:8px;border-radius:6px">{esc(it.visible)}</pre>
+                  <form method="post" action="/workbench/dashboard/plan-confirm?{_adv_q(t)}"
+                        style="margin-top:8px">
+                    <input type="hidden" name="u" value="{uid}">
+                    <textarea name="draft" rows="2" style="width:100%">{esc(it.head)}</textarea>
+                    <div class="meta">不改头句则按上方文案发出。菜单含「已吃 / 未吃」，尾注：{esc(it.tail)}。不点确认不会发。</div>
+                    <div style="margin-top:8px">
+                      <button class="btn primary" type="submit">确认催办</button>
+                      <a class="view" href="{_record_link(it.external_userid)}">看记录</a>
+                    </div>
+                  </form>
+                </div>""")
+            body = f"""
+            <form id="batch-plan-form" method="post"
+                  action="/workbench/dashboard/batch-plan-confirm?{_adv_q(t)}">
+              <div class="meta">勾选同为「方案打卡且该催」的客户，一次确认。
+                某人窗外或发送失败不影响其他人，失败原因逐条显示。
+                逐条确认是每人一次提交；这里勾选后只提交一次。</div>
+              <label class="f">统一改写（可空。填写后每条须含该客户方案名或产品名）</label>
+              <textarea name="rewrite" rows="2" style="width:100%"
+                placeholder="留空则各用自己的催办话术，空话术兜底方案名"></textarea>
+              <div class="meta" style="margin-top:6px">代表预览</div>
+              <pre style="white-space:pre-wrap;background:#f7f7f8;padding:8px;
+                border-radius:6px">{esc(rep.visible)}</pre>
+              <div style="margin-top:8px">
+                <button class="btn primary" type="submit">批量确认发出</button>
+              </div>
+            </form>
+            {''.join(cards)}"""
+        elif key == "awaiting":
+            cards = []
+            for it in rows:
+                state = "今日依从不明" if it.adherence == "unknown" else "24h 内未打卡"
+                until = f" · 窗至 {_when(it.window_until)}" if it.window_until else ""
+                sent = ""
+                if it.last_nudge_text:
+                    sent = (f'<pre style="white-space:pre-wrap;background:#f7f7f8;'
+                            f'padding:8px;border-radius:6px">{esc(it.last_nudge_text)}</pre>')
+                cards.append(f"""
+                <div class="scard" id="q-awaiting-{esc(it.external_userid)}">
+                  <div class="shead"><b>{esc(it.name)}</b>
+                    <span class="badge">待客户回复</span>
+                    <span class="st amber">{esc(state)}{until}</span></div>
+                  <div class="meta">方案：<b>{esc(it.plan_title)}</b> · {esc(it.window_label)}</div>
+                  {sent}
+                  <div style="margin-top:8px">
+                    <a class="view" href="{_record_link(it.external_userid)}">看记录</a>
+                  </div>
+                </div>""")
+            body = "".join(cards)
+        elif key == "expired":
+            cards = []
+            for it in rows:
+                cards.append(f"""
+                <div class="scard" id="q-expired-{esc(it.external_userid)}">
+                  <div class="shead"><b>{esc(it.name)}</b>
+                    <span class="badge">已超时</span></div>
+                  <div class="meta">方案：<b>{esc(it.plan_title)}</b>
+                    · 窗已于 {_when(it.window_until)} 关闭，客户未打卡</div>
+                  <div style="margin-top:8px">
+                    <a class="view" href="{_record_link(it.external_userid)}">看记录</a>
+                  </div>
+                </div>""")
+            body = "".join(cards)
+        elif key == "taken":
+            cards = []
+            for it in rows:
+                cards.append(f"""
+                <div class="scard" id="q-taken-{esc(it.external_userid)}">
+                  <div class="shead"><b>{esc(it.name)}</b>
+                    <span class="st green">今日已吃</span></div>
+                  <div class="meta">方案：<b>{esc(it.plan_title)}</b></div>
+                  <a class="view" href="{_record_link(it.external_userid)}">看记录</a>
+                </div>""")
+            body = "".join(cards)
+        elif key == "missed":
+            cards = []
+            for it in rows:
+                draft = missed_revisit_draft(it.plan_title, it.item_names)
+                followed = ""
+                if it.followup_text:
+                    kind = "备注" if it.followup_kind == "plan_note" else "回访"
+                    followed = (f'<div class="meta">已跟进 · {esc(kind)} · '
+                                f'{_when(it.followup_at)} · '
+                                f'{esc(it.followup_text[:80])}</div>')
+                else:
+                    followed = '<div class="meta">尚未跟进</div>'
+                missed_at = ""
+                if it.last_missed_at:
+                    missed_at = f'<div class="meta">最近一次未吃：{_when(it.last_missed_at)}</div>'
+                uid = esc(it.external_userid)
+                cards.append(f"""
+                <div class="scard" id="q-missed-{uid}"
+                     style="border-left:4px solid var(--red)">
+                  <div class="shead"><b>{esc(it.name)}</b>
+                    <span class="st red">今日未吃</span></div>
+                  <div class="meta">方案：<b>{esc(it.plan_title)}</b></div>
+                  {missed_at}{followed}
+                  <form method="post" action="/workbench/dashboard/followup-note?{_adv_q(t)}"
+                        style="margin-top:8px">
+                    <input type="hidden" name="u" value="{uid}">
+                    <label class="f">跟进草稿（不会自动发给客户）</label>
+                    <textarea name="draft" rows="2" style="width:100%">{esc(draft)}</textarea>
+                    <div style="margin-top:8px">
+                      <button class="btn" type="submit">留下次跟（不发给客户）</button>
+                      <button class="btn primary" type="submit"
+                        formaction="/workbench/dashboard/followup-send?{_adv_q(t)}">确认发出回访</button>
+                      <a class="view" href="{_record_link(it.external_userid)}">看记录</a>
+                    </div>
+                  </form>
+                </div>""")
+            body = "".join(cards)
+        if not body:
+            body = '<p class="empty">0</p>'
+        extra = ""
+        if key == "missed":
+            extra = ' style="border-left:4px solid var(--red)"'
+        sections.append(f"""
+        <section id="group-{key}"{extra}>
+          <h3 style="margin:14px 0 8px">{esc(full)} <span class="badge">{len(rows)}</span></h3>
+          {body}
+        </section>""")
+    return f"""
+    <div class="card" id="today-queue">
+      <h2 style="margin-top:0">今日跟进</h2>
+      <div class="meta" id="today-queue-summary" style="margin-bottom:8px">{summary}</div>
+      <div class="meta">按方案打卡事实分组，打开本页即重算。催办须点确认才发给客户。
+        今日已吃不会留在该催；窗未关显示为待回复，不另开一条打卡。</div>
+      {''.join(sections)}
+    </div>"""
+
+
 # ---------- 今日任务首屏 ----------
 
 def _render_today_tasks(t, rows, stats, kind_label,
@@ -4278,7 +4669,8 @@ def _render_today_tasks(t, rows, stats, kind_label,
                         pending_reports, pending_reviews,
                         routine, exceptions,
                         msg: str = "", err: str = "",
-                        now_task=None, now_why: str = "") -> str:
+                        now_task=None, now_why: str = "",
+                        queue=None) -> str:
     esc = html.escape
     msg_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
                 f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(msg)}</div>'
@@ -4419,8 +4811,10 @@ def _render_today_tasks(t, rows, stats, kind_label,
           </div>
         </div>"""
 
+    follow_html = _render_today_followup(t, queue)
     content = f"""
     {msg_html}{err_html}
+    {follow_html}
     <div class="scard" style="margin-bottom:12px">
       <div class="shead"><b>今日任务</b> <span class="badge">{open_n}</span>
         · {date_s}</div>

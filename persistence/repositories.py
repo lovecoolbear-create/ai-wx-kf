@@ -865,6 +865,16 @@ class MessageLogRepository:
                 MessageLog.external_userid == external_userid,
                 MessageLog.direction == "in"))
 
+    def list_gate(self, external_userid: str, gate_action: str,
+                  limit: int = 8) -> list[MessageLog]:
+        """某客户指定 gate 的出站流水（催办菜单摘要等），新的在前。"""
+        return list(self.s.scalars(
+            select(MessageLog).where(
+                MessageLog.external_userid == external_userid,
+                MessageLog.gate_action == gate_action,
+            ).order_by(MessageLog.created_at.desc(), MessageLog.id.desc())
+            .limit(limit)))
+
 
 class DraftRepository:
     """S17 体检报告预填草稿（每人至多一份；连发多张时由 pipeline 合并指标后写入）"""

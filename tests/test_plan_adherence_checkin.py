@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -249,10 +249,12 @@ def _workbench(monkeypatch, kf, *, reminder="今天鱼油吃了吗？", title="�
     s = db.get_session()
     try:
         c = ClientRepository(s).get_or_create(USER, KF)
+        bj = datetime.now(timezone(timedelta(hours=8))).date()
         PlanRepository(s).upsert_active(
             c.id, title=title,
             items=[{"name": "鱼油", "dose": "1粒", "timing": "早餐后", "note": ""}],
-            reminder_script=reminder or "今天补充剂按时吃了吗？")
+            reminder_script=reminder or "今天补充剂按时吃了吗？",
+            starts_on=bj)
         if not (reminder or "").strip():
             plan = PlanRepository(s).get_active(c.id)
             plan.reminder_script = ""
