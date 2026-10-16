@@ -5,8 +5,8 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from shared.utils.health_book import (
-    group_meals_by_day, merge_relative_slots, resolve_book_person,
-    shadow_meals_as_entries, today_eat_status,
+    group_meals_by_day, merge_relative_slots, plan_display_name,
+    resolve_book_person, shadow_meals_as_entries, today_eat_status,
 )
 
 CST = timezone(timedelta(hours=8))
@@ -59,7 +59,11 @@ def test_shadow_meals_skip_duplicates_and_keep_chat_only():
 
 
 def test_today_status_yes_no_not_yet_and_not_due():
-    assert today_eat_status(_plan(), None, today=TODAY)["code"] == "not_yet"
+    pending = today_eat_status(_plan(), None, today=TODAY)
+    assert pending["code"] == "not_yet"
+    assert pending["label"] == ""
+    assert "还没说" not in pending["label"]
+    assert pending["display_name"] == "控糖营"
     assert today_eat_status(_plan(), "yes", today=TODAY)["label"] == "已吃"
     no = today_eat_status(_plan(), "no", today=TODAY)
     assert no["code"] == "no" and no["show_items"] is True
@@ -76,6 +80,51 @@ def test_today_status_yes_no_not_yet_and_not_due():
     ended = today_eat_status(
         _plan(ends_on=TODAY - timedelta(days=1)), None, today=TODAY)
     assert ended["code"] == "ended"
+
+
+def test_plan_display_name_title_then_items_then_fallback():
+    assert plan_display_name(_plan(title="E2E补剂测试")) == "E2E补剂测试"
+    assert plan_display_name(_plan(title="  控糖营  ")) == "控糖营"
+
+    one = _plan(title="", items=[{"name": "鱼油", "dose": "1粒", "note": "内部"}])
+    assert plan_display_name(one) == "鱼油"
+
+    short = _plan(title="未命名", items=[
+        {"name": "鱼油"}, {"name": "钙片"}, {"name": "维D"},
+    ])
+    assert plan_display_name(short) == "鱼油、钙片、维D"
+
+    long = _plan(title="暂无", items=[
+        {"name": "鱼油"}, {"name": "复合维生素D"}, {"name": "钙镁片"},
+    ])
+    joined = "、".join(it["name"] for it in long.items)
+    assert len(joined) > 12
+    assert plan_display_name(long) == "鱼油等"
+
+    for banned in ("还没说", "未命名", "暂无", "待填写", "   "):
+        empty = _plan(title=banned, items=[], notes="顾问内部备注不要出现DEF")
+        assert plan_display_name(empty) == "今日补剂"
+        assert "DEF" not in plan_display_name(empty)
+
+    noted = _plan(
+        title="",
+        notes="顾问内部备注不要出现DEF",
+        items=[{"name": "鱼油", "note": "不要出现的条目备注XYZ"}],
+    )
+    shown = plan_display_name(noted)
+    assert shown == "鱼油"
+    assert "DEF" not in shown and "XYZ" not in shown
+    assert plan_display_name(None) == "今日补剂"
+
+    status = today_eat_status(
+        _plan(title="还没说", notes="顾问内部备注不要出现DEF",
+              items=[{"name": "鱼油", "note": "不要出现的条目备注XYZ"}]),
+        None, today=TODAY)
+    assert status["display_name"] == "鱼油"
+    assert status["label"] == ""
+    assert "notes" not in status
+    assert "note" not in status["items"][0]
+    assert "DEF" not in str(status) and "XYZ" not in str(status)
 
 
 def test_person_switch_defaults_self_and_rejects_foreign_ids():

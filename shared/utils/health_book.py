@@ -287,7 +287,8 @@ def _meal_text_dup(text: str, seen: list[str]) -> bool:
 _TODAY_LABEL = {
     "yes": "已吃",
     "no": "未吃",
-    "not_yet": "还没说",
+    # 监督日内还没打卡。不写成「还没说」——那会被看成方案没起名。
+    "not_yet": "",
     "unknown": "说不清",
     "no_plan": "今天没有要跟的方案",
     "paused": "方案已暂停",
@@ -295,12 +296,47 @@ _TODAY_LABEL = {
     "ended": "方案已结束",
 }
 
+# 表单空态 / 依从占位，不能当客户看到的方案名。
+_BAN_DISPLAY = frozenset({"还没说", "未命名", "暂无", "待填写"})
+# 多个补剂名用「、」接；再长就收成「{首名}等」，免得 22px 大字铺成一整段。
+_DISPLAY_JOIN_MAX = 12
+
+
+def plan_display_name(plan) -> str:
+    """客户可见方案名：title → 补剂名 → 「今日补剂」。
+
+    不读 plan.notes，也不读条目 note（顾问内部）。
+    title 或补剂名若是禁词（还没说 / 未命名 / 暂无 / 待填写）则跳过。
+    """
+    if plan is None:
+        return "今日补剂"
+    title = str(getattr(plan, "title", "") or "").strip()
+    if title and title not in _BAN_DISPLAY:
+        return title
+    names: list[str] = []
+    for it in (getattr(plan, "items", None) or []):
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()
+        if name and name not in _BAN_DISPLAY:
+            names.append(name)
+    if len(names) == 1:
+        return names[0]
+    if len(names) > 1:
+        joined = "、".join(names)
+        if len(joined) > _DISPLAY_JOIN_MAX:
+            return f"{names[0]}等"
+        return joined
+    return "今日补剂"
+
 
 def today_eat_status(plan, adherence: Optional[str], *,
                      today: Optional[datetime] = None) -> dict:
     """「今日该吃」只读一瞥。不写打卡。
 
     code: yes | no | not_yet | unknown | no_plan | paused | not_started | ended
+    display_name: 客户看见的方案名（大字）。title 是库里的原标题，可为空或禁词。
+    label: 次要依从提示。not_yet 为空，不写「还没说」。
     show_items 仅在方案当天确实要跟时为真，避免把还没开始的方案说成今天该吃。
     """
     today_d = _beijing_today(today)
@@ -348,6 +384,7 @@ def today_eat_status(plan, adherence: Optional[str], *,
         "code": code,
         "label": label,
         "title": title,
+        "display_name": plan_display_name(plan),
         "items": items,
         "show_items": code in ("yes", "no", "not_yet", "unknown"),
         "starts_on": starts.isoformat() if starts is not None else "",

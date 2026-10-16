@@ -79,9 +79,6 @@ li {{ margin:4px 0; }}
 .who a.on {{ background:var(--accent); color:#fff; border-color:var(--accent); }}
 .today {{ border-left:4px solid var(--accent); }}
 .today .state {{ font-size:22px; font-weight:650; line-height:1.2; margin:0 0 6px; }}
-.today .state.yes {{ color:var(--accent); }}
-.today .state.no {{ color:var(--warn); }}
-.today .state.wait {{ color:#8a5a12; }}
 .today ul {{ list-style:none; padding:0; margin:0; }}
 .day-h {{ font-size:13px; font-weight:600; color:var(--accent); margin:10px 0 2px; }}
 .day:first-child .day-h {{ margin-top:0; }}
@@ -177,17 +174,18 @@ def _switcher_html(u: str, sig: str, person: dict) -> str:
 
 
 def _today_html(status: dict) -> str:
+    """大字是方案展示名。依从只作次要提示；not_yet 不写「还没说」。"""
     code = status["code"]
-    state_cls = {"yes": "yes", "no": "no", "not_yet": "wait", "unknown": "wait"}.get(code, "")
-    cls_attr = f" {state_cls}" if state_cls else ""
+    name = str(status.get("display_name") or "").strip()
     bits = [
         f"<section id='me-today' class='today' data-status='{html.escape(code)}'>",
         "<h2>今日该吃</h2>",
-        f"<div class='state{cls_attr}'>{html.escape(status['label'])}</div>",
     ]
-    title = status.get("title") or ""
-    if title and code != "no_plan":
-        bits.append(f"<p class='hint'>{html.escape(title)}</p>")
+    if name and code != "no_plan":
+        bits.append(f"<div class='state'>{html.escape(name)}</div>")
+    label = str(status.get("label") or "").strip()
+    if label and code != "not_yet":
+        bits.append(f"<p class='hint'>{html.escape(label)}</p>")
     if status.get("show_items") and status.get("items"):
         rows = []
         for it in status["items"]:
