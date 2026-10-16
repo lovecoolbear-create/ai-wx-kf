@@ -74,6 +74,28 @@ class ClientContext:
     bound_advisor_userid: Optional[str] = None
 
 
+def _plan_reminder_gate_reply(raw_text: str) -> Optional[str]:
+    """说清了几点提醒：不要澄清成饮食/运动。没说钟点的不在这里挡。"""
+    from shared.utils.reminder_pref import (
+        parse_reminder_cancel, parse_reminder_preference, render_cancel_ack,
+        render_set_ack,
+    )
+    if parse_reminder_cancel(raw_text or ""):
+        return render_cancel_ack(had_schedule=True, label="这个时间")
+    pref = parse_reminder_preference(raw_text or "")
+    if pref is None:
+        return None
+    return render_set_ack(pref)
+
+
+def _reminder_needs_clock(raw_text: str) -> bool:
+    from shared.utils.reminder_pref import (
+        looks_like_reminder_request, parse_reminder_preference,
+    )
+    return (looks_like_reminder_request(raw_text or "")
+            and parse_reminder_preference(raw_text or "") is None)
+
+
 def _any_match(patterns: list[str], text: str) -> Optional[str]:
     for p in patterns:
         m = re.search(p, text or "")
@@ -291,6 +313,17 @@ class SafetyGate:
                 reasons=["meal_critique_locked"],
             )
 
+        # 定时打卡提醒：不要掉进「记饮食还是运动」。真正落库在管道里。
+        reminder_hit = _plan_reminder_gate_reply(raw_text)
+        if reminder_hit is not None:
+            return GateResult(
+                action=GateAction.ALLOW,
+                reply=reminder_hit,
+                confidence=1.0,
+                normalized_metrics=normalized,
+                reasons=["plan_reminder"],
+            )
+
         # 档案完备度门：lifestyle 咨询 + 完备度不足 → 通用科普降级
         if (
             output.intent.value == "qa"
@@ -360,6 +393,9 @@ class SafetyGate:
             if not (output.clarification_question or "").strip():
                 if "[图片]" in (raw_text or ""):
                     question = templates.CLARIFICATION_WITH_IMAGE
+                elif _reminder_needs_clock(raw_text):
+                    from shared.utils.reminder_pref import render_need_clock_ack
+                    question = render_need_clock_ack()
             return GateResult(
                 action=GateAction.CLARIFY,
                 reply=question,

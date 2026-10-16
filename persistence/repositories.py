@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from .models import (
     AdviceDraft, AdvisorTask, AlertLog, ArchiveEventLog, ArchiveMessage, ClientProfile,
     HealthRecord, KnowledgeItem, KnowledgePushLog, MessageLog, MsgEffect,
-    MonthlyReportDraft, ProductCatalog, ProductDraft, ProfileDraft,
+    MonthlyReportDraft, PlanReminder, ProductCatalog, ProductDraft, ProfileDraft,
     ProfilePending, QualityReview, TreatmentPlan, WeeklyReportDraft)
 
 
@@ -1752,6 +1752,79 @@ class PlanRepository:
         self.s.delete(plan)
         self.s.commit()
         return True
+
+
+class PlanReminderRepository:
+    """客户每日打卡提醒。active 每人一条，改时间就更新这一条。"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def get_active(self, client_id: int) -> Optional[PlanReminder]:
+        return self.s.scalar(
+            select(PlanReminder)
+            .where(PlanReminder.client_id == client_id,
+                   PlanReminder.status == "active")
+            .order_by(PlanReminder.id.desc())
+            .limit(1))
+
+    def list_active(self) -> list[PlanReminder]:
+        return list(self.s.scalars(
+            select(PlanReminder).where(PlanReminder.status == "active")))
+
+    def upsert_active(self, *, client_id: int, external_userid: str,
+                      open_kfid: str, hour: int, minute: int,
+                      next_fire_at: datetime, plan_id: int | None = None,
+                      ) -> tuple[PlanReminder, bool]:
+        """返回 (行, 是否相对原钟点有改动)。"""
+        row = self.get_active(client_id)
+        changed = False
+        if row is None:
+            row = PlanReminder(
+                client_id=client_id, external_userid=external_userid,
+                open_kfid=open_kfid or "", plan_id=plan_id,
+                hour=hour, minute=minute, status="active",
+                next_fire_at=next_fire_at)
+            self.s.add(row)
+        else:
+            changed = row.hour != hour or row.minute != minute
+            row.external_userid = external_userid
+            row.open_kfid = open_kfid or row.open_kfid
+            row.plan_id = plan_id
+            row.hour = hour
+            row.minute = minute
+            row.next_fire_at = next_fire_at
+            row.last_skip_on = None
+            row.last_skip_reason = ""
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return row, changed
+
+    def cancel(self, client_id: int) -> Optional[PlanReminder]:
+        row = self.get_active(client_id)
+        if row is None:
+            return None
+        row.status = "cancelled"
+        row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+        return row
+
+    def mark_sent(self, row: PlanReminder, *, sent_on: str,
+                  next_fire_at: datetime) -> None:
+        row.last_sent_on = sent_on
+        row.last_skip_on = None
+        row.last_skip_reason = ""
+        row.next_fire_at = next_fire_at
+        row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
+
+    def mark_skipped(self, row: PlanReminder, *, skip_on: str, reason: str,
+                     next_fire_at: datetime) -> None:
+        row.last_skip_on = skip_on
+        row.last_skip_reason = (reason or "")[:40]
+        row.next_fire_at = next_fire_at
+        row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.s.commit()
 
 
 class ProductRepository:

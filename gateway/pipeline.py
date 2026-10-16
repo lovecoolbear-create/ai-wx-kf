@@ -1526,6 +1526,46 @@ class KfPipeline:
             return fact + "\n" + gate_templates.NO_ASSIGNED_ADVISOR
         return fact + "\n" + receipt
 
+    def _apply_plan_reminder(self, session, profile, open_kfid: str,
+                             external_userid: str, text: str):
+        """客户要每天几点收打卡提醒：落库并确认。红线句不要进这里。
+
+        返回 (回复, gate_action)，不是这类话则 None。
+        """
+        from ai_platform.scheduler.engine import next_plan_reminder_fire
+        from persistence.repositories import PlanReminderRepository, PlanRepository
+        from shared.utils.reminder_pref import (
+            clock_label, parse_reminder_cancel, parse_reminder_preference,
+            render_cancel_ack, render_set_ack,
+        )
+        repo = PlanReminderRepository(session)
+        if parse_reminder_cancel(text):
+            row = repo.cancel(profile.id)
+            label = clock_label(row.hour, row.minute) if row is not None else ""
+            return render_cancel_ack(
+                had_schedule=row is not None, label=label), "plan_reminder_off"
+        pref = parse_reminder_preference(text)
+        if pref is None:
+            return None
+        plan = PlanRepository(session).get_active(profile.id)
+        _row, changed = repo.upsert_active(
+            client_id=profile.id,
+            external_userid=external_userid,
+            open_kfid=open_kfid,
+            hour=pref.hour,
+            minute=pref.minute,
+            next_fire_at=next_plan_reminder_fire(pref.hour, pref.minute),
+            plan_id=getattr(plan, "id", None) if plan is not None else None,
+        )
+        script = (getattr(plan, "reminder_script", None) or "") if plan else ""
+        title = (getattr(plan, "title", None) or "") if plan else ""
+        from datetime import datetime, timedelta, timezone as _tz
+        today = datetime.now(_tz(timedelta(hours=8))).date().isoformat()
+        reply = render_set_ack(
+            pref, script=script, plan_title=title, changed=changed,
+            already_sent_today=_row.last_sent_on == today)
+        return reply, "plan_reminder_set"
+
     # ---------- 前置分发：S16 身份披露 + S8 授权门（纯代码，不过 LLM） ----------
 
     def _pre_dispatch(self, open_kfid: str, external_userid: str, text: str,
@@ -1613,6 +1653,17 @@ class KfPipeline:
                     self._send(open_kfid, external_userid, reply)
                     logger.info("方案状态回复 -> %s has_plan=%s",
                                 external_userid[:8], plan is not None)
+                    return True
+                noted = self._apply_plan_reminder(
+                    session, profile, open_kfid, external_userid, text)
+                if noted is not None:
+                    reply, action = noted
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action=action)
+                    self._send(open_kfid, external_userid, reply)
+                    logger.info("定时提醒 -> %s action=%s",
+                                external_userid[:8], action)
                     return True
                 # 产品入库：口令 / 文字录入 → 待确认草稿（顾问账号或任何说出口令的人）
                 from ai_platform.understand.product_ocr import (
@@ -2005,6 +2056,16 @@ class KfPipeline:
             from shared.constants.redlines import input_redline_kind
             user_line = user_text_only(texts) or text
             redline_now = input_redline_kind(user_line)
+            if not redline_now and profile.consented_at is not None:
+                noted = self._apply_plan_reminder(
+                    session, profile, open_kfid, external_userid, user_line)
+                if noted is not None:
+                    reply, action = noted
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action=action)
+                    logger.info("定时提醒 -> %s action=%s",
+                                external_userid[:8], action)
+                    return reply
             if not redline_now and profile.consented_at is not None:
                 looked = self._record_lookup_reply(
                     session, profile, open_kfid, external_userid, user_line)
