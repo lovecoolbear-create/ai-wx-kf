@@ -25,7 +25,7 @@ from shared.config.settings import (
 )
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import UnderstandingOutput
-from shared.utils.checkin_warmth import enrich_checkin_reply
+from shared.utils.checkin_warmth import diet_log_receipt_text, enrich_checkin_reply
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +85,18 @@ CONTROLLED_NO_TRANSFER = (
     "这个问题涉及我们的服务或合规具体口径，为避免信息不准确，"
     "我这边不能替您确认。建议您向购买渠道或客服核实。"
 )
+
+
+def _diet_log_receipt(output) -> bool:
+    """纯饮食打卡回执。有指标或运动时留给原来的回执；餐评不在这里改。"""
+    if output is None or getattr(output, "reply_lock", None) == "meal_critique":
+        return False
+    ex = getattr(output, "extracted_data", None)
+    if ex is None or not ex.diet:
+        return False
+    if ex.metrics or ex.exercise:
+        return False
+    return True
 
 
 def is_threshold_question(text: str) -> bool:
@@ -164,8 +176,12 @@ class ReplyGenerator:
         # 打卡回执：基于档案事实补一句情绪价值（不另调 LLM）
         if intent == "input" and action == GateAction.ALLOW:
             ex = understanding_output.extracted_data if understanding_output else None
+            base = gate_result.reply or ""
+            # 纯饮食打卡：事实留下，模型自加的均衡/鼓励收尾拿掉。餐评锁在上面已返回。
+            if _diet_log_receipt(understanding_output):
+                base = diet_log_receipt_text(base, ex.diet if ex else [])
             return enrich_checkin_reply(
-                base=gate_result.reply or "",
+                base=base,
                 user_text=user_text,
                 metrics=list(ex.metrics) if ex else [],
                 exercise=list(ex.exercise) if ex else [],

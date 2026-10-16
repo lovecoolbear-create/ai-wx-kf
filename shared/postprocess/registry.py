@@ -141,6 +141,19 @@ REGISTRY: tuple[PostProcessor, ...] = (
         tests=("tests/test_exercise_dedup.py",),
     ),
     PostProcessor(
+        name="strip_input_receipt_praise",
+        target="shared.utils.checkin_warmth:strip_input_receipt_praise",
+        stage="generator（input 饮食打卡回执）",
+        purpose="饮食打卡回执只留记下了什么（已有热量可留），剥掉均衡判断和继续保持/加油类收尾。",
+        trigger="intent=input、抽出了饮食、且没有指标或运动、也不是餐评锁。"
+                "饮食问答和餐评不经过这里。剥空则用食材拼一句事实回执。",
+        call_sites=(
+            "ai_platform/generate/generator.py:base = diet_log_receipt_text(base, ex.diet if ex else [])",
+        ),
+        tests=("tests/test_prod_review_1016.py",),
+        added="2026-10-16",
+    ),
+    PostProcessor(
         name="resolve_false_claims",
         target="shared.utils.claims:resolve_false_claims",
         stage="pipeline（发送前）",
