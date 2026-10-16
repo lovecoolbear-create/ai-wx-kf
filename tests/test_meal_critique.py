@@ -1,6 +1,9 @@
 """餐图 211 点评：偏好识别、档案侧重点、规则兜底语气"""
 from __future__ import annotations
 
+import json
+import re
+
 from shared.utils.clarify_followup import already_critiqued_this_meal, is_meal_critique
 from shared.utils.meal_correction import foods_from_critique
 from shared.utils.meal_critique import (
@@ -90,9 +93,18 @@ def test_meal_prompt_is_structure_only():
     assert "JSON" in text
     for heading in ("这顿我看清楚了", "整体评价", "热量估算", "刚才那顿我记得", "建议："):
         assert heading not in text
-    # 结构骨架，不写油脂/吸油/主食的内容提示，也不把芝麻当油脂例子
-    for banned in ("吸油", "油大", "油脂", "主食", "芝麻", "黑胡椒"):
+    # 可以点主食/蛋白/蔬菜和菜名里看得见的糖醋，不写吸油例子，也不把芝麻当油脂
+    assert "主食" in text and "蛋白" in text and "蔬菜" in text
+    assert "糖醋" in text
+    for banned in ("吸油", "油大", "油脂", "芝麻", "黑胡椒", "少油少盐", "注意少油"):
         assert banned not in text
+    assert "默认空" not in text
+    assert "站不住" not in text
+    assert "按一人份估算、不是称过" in text
+    assert "不要单独成句" in text
+    assert "留空" in text
+    assert "怎么样" in text
+    assert "继续保持" in text and "禁止继续保持" in text
 
 
 def test_meal_payload_passes_facts_not_critique_instructions():
@@ -390,6 +402,155 @@ def test_already_critiqued_reads_prose_without_titles():
     assert already_critiqued_this_meal(
         [("out", "已记下这餐，有番茄和鸡蛋。\n大约 400 大卡。")], hint,
     ) is False
+
+
+def _sentences(text: str) -> list[str]:
+    flat = (text or "").replace("\n", "")
+    return [s.strip() for s in re.split(r"(?<=[。！？])", flat) if s.strip()]
+
+
+_FOUR_DISHES = ["炒花菜", "青椒炒肉", "糖醋里脊", "苦瓜炒蛋"]
+_FOUR_OVERALL = "蛋白和蔬菜都有，这顿照片里没看到主食。"
+_FOUR_TIP = "糖醋里脊从菜名看是甜口。"
+_FOUR_KCAL = "约400–600千卡，按一人份估算、不是称过"
+
+
+def test_clear_multi_dish_meal_renders_analysis_inside_kcal_line():
+    """四菜有糖醋：记下之后 2～3 句分析，免责嵌在热量句里，不另起口号。"""
+    raw = json.dumps({
+        "items": _FOUR_DISHES,
+        "overall": _FOUR_OVERALL,
+        "kcal": _FOUR_KCAL,
+        "tip": _FOUR_TIP,
+    }, ensure_ascii=False)
+    text = critique_text_from_model(raw, logged=True)
+    sentences = _sentences(text)
+    assert sentences[0].startswith("已记下这餐，有炒花菜、青椒炒肉、糖醋里脊和苦瓜炒蛋")
+    analysis = sentences[1:]
+    assert 2 <= len(analysis) <= 3, analysis
+    assert 3 <= len(sentences) <= 5
+    body = text.replace("\n", "").replace(" ", "")
+    assert 80 <= len(body) <= 150, len(body)
+    kcal_line = next(s for s in sentences if "千卡" in s or "大卡" in s)
+    assert "按一人份估算" in kcal_line and "不是称过" in kcal_line
+    assert "不是称过" not in sentences[-1]
+    assert text.count("不是称过") == 1
+    assert "按一个人吃，不是称过" not in text
+    assert "糖醋" in text and "主食" in text
+    for banned in (
+        "继续保持", "加油", "再接再厉", "整体评价", "热量估算", "建议：",
+        "少油少盐", "注意少油", "） 大卡", "。大卡",
+    ):
+        assert banned not in text, banned
+    assert "大卡" not in text
+
+
+def test_prompt_asks_for_analysis_and_does_not_default_fields_empty():
+    """认得出菜要写分析；看不清才留空。免责不要求单独成句。"""
+    payload = build_critique_user_payload(
+        "炒花菜、青椒炒肉、糖醋里脊、苦瓜炒蛋",
+        tags=["控糖"],
+        scene="meal",
+    )
+    blob = PHOTO_CRITIQUE_SYSTEM + "\n" + payload["framework"]
+    assert "默认空" not in blob
+    assert "站不住" not in blob
+    assert "认得出" in payload["framework"]
+    assert "空字符串" in payload["framework"]
+    assert "单独成句" in payload["framework"]
+    assert "控糖" in PHOTO_CRITIQUE_SYSTEM
+    assert "减重" in PHOTO_CRITIQUE_SYSTEM or "减脂" in PHOTO_CRITIQUE_SYSTEM
+    assert "followup" in PHOTO_CRITIQUE_SYSTEM
+    follow = build_critique_user_payload("糖醋里脊", followup=True, scene="meal")
+    assert follow["followup"] is True
+    assert "单独成句" in follow["framework"]
+
+
+def test_no_basis_leaves_overall_and_tip_empty():
+    """看不清、不是餐：不编分析，也不甩免责口号。"""
+    empty = critique_text_from_model(
+        '{"items":[],"overall":"","kcal":"","tip":""}', logged=True)
+    assert empty == "已记下这餐。"
+    assert "不是称过" not in empty
+    unclear = rule_fallback_critique("看不清", logged=True)
+    assert "不是称过" not in unclear
+    assert "少油" not in unclear
+    kept = render_critique_text(
+        items=["鱼"], overall="", kcal="大约 400–600 大卡", tip="", logged=True)
+    assert "不是称过" not in kept
+    assert "按一个人吃" not in kept
+    assert "按一人份" not in kept
+
+
+def test_kcal_unit_is_not_glued_after_qianka_or_paren():
+    """线上：千卡句末再补大卡，或免责括号外面粘「 大卡。」"""
+    paren = "约400–600千卡（按一个人吃，不是称过）"
+    out = render_critique_text(items=["鱼"], kcal=paren, logged=True)
+    assert "） 大卡" not in out
+    assert "大卡" not in out
+    assert "约400–600千卡（按一个人吃，不是称过）。" in out
+
+    period = "这一餐大约在500–700千卡之间，按一个人吃、不是称过。大卡。"
+    glued = render_critique_text(items=["鱼"], kcal=period, logged=True)
+    flat = glued.replace(" ", "").replace("\n", "")
+    assert "。大卡" not in flat
+    assert "大卡" not in glued
+    assert "千卡" in glued
+
+    spaced = "约400–600千卡（按一个人吃，不是称过） 大卡"
+    moved = render_critique_text(items=["鱼"], kcal=spaced, logged=True)
+    assert "） 大卡" not in moved
+    assert "大卡" not in moved
+    assert "千卡" in moved
+
+    # 没写单位、免责在括号里：单位放回括号前，不甩在最后
+    bare = "约400–600（按一个人吃，不是称过）"
+    placed = render_critique_text(items=["鱼"], kcal=bare, logged=True)
+    assert "） 大卡" not in placed
+    assert "。大卡" not in placed.replace(" ", "")
+    assert "400–600 大卡（按一个人吃，不是称过）。" in placed
+
+
+def test_fallback_disclaimer_stays_inside_the_kcal_sentence():
+    text = rule_fallback_critique(
+        "桌上有炒花菜、青椒炒肉、糖醋里脊、苦瓜炒蛋", logged=True)
+    assert "已记下这餐" in text
+    assert text.count("不是称过") == 1
+    assert "按一人份估算、不是称过" in text
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    assert "大卡" in lines[-1] and "不是称过" in lines[-1]
+    assert lines[-1] != "按一个人吃，不是称过。"
+    assert not lines[-1].startswith("按一个人吃")
+    for banned in ("继续保持", "少油少盐", "整体评价", "建议："):
+        assert banned not in text
+
+
+def test_diet_praise_strip_does_not_eat_meal_critique():
+    """PR #44 的饮食回执剥套话不吃餐评分析。"""
+    from ai_platform.generate.generator import ReplyGenerator
+    from ai_platform.safety_gate.gate import GateAction, GateResult
+    from shared.schemas.understanding import ExtractedData, Intent, UnderstandingOutput
+
+    draft = critique_text_from_model(
+        '{"items":["炒花菜","青椒炒肉","糖醋里脊","苦瓜炒蛋"],'
+        '"overall":"蛋白和蔬菜都有，这顿照片里没看到主食。",'
+        '"kcal":"约400–600千卡，按一人份估算、不是称过",'
+        '"tip":"糖醋里脊从菜名看是甜口。"}',
+        logged=True,
+    )
+    out = UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(),
+        draft_reply=draft,
+        reply_lock="meal_critique",
+    )
+    reply = ReplyGenerator().generate(
+        user_text="我今天的午饭",
+        gate_result=GateResult(action=GateAction.ALLOW, reply=draft),
+        understanding_output=out,
+    )
+    assert reply == draft
+    assert "主食" in reply and "糖醋" in reply and "不是称过" in reply
 
 
 def test_stale_glucose_is_dated_not_called_recent():
