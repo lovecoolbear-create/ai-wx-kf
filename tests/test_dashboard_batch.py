@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -18,6 +18,17 @@ from workbench.routes import (
 
 TOKEN = "n7b-token"
 UID_R = "wmN7routine000001"
+
+
+class _Kf:
+    """方案打卡在客服未接入时不得记为已发出；成功路径要有可调用的客服。"""
+
+    def send_text(self, external_userid, open_kfid, content):
+        return {}
+
+    def send_msgmenu(self, touser, open_kfid, *, head_content, clicks,
+                     tail_content=""):
+        return {}
 UID_C = "wmN7crit000000002"
 UID_W = "wmN7weekly000003"
 
@@ -35,10 +46,12 @@ def env(monkeypatch):
     for c in (cr, cc, cw):
         c.recompute_completeness()
     s.commit()
+    bj = datetime.now(timezone(timedelta(hours=8))).date()
     PlanRepository(s).upsert_active(
         cr.id, title="补充", items=[{"name": "鱼油", "dose": "1粒",
                                      "timing": "早餐后", "note": ""}],
-        reminder_script="今天鱼油吃了吗？回我一声～")
+        reminder_script="今天鱼油吃了吗？回我一声～",
+        starts_on=bj)
     # 48h 内来过消息 → 可发
     for uid in (UID_R, UID_C, UID_W):
         s.add(MessageLog(open_kfid="kf1", external_userid=uid, direction="in",
@@ -55,7 +68,7 @@ def env(monkeypatch):
     s.commit()
     s.close()
     app = FastAPI()
-    app.include_router(create_workbench_router(TOKEN))
+    app.include_router(create_workbench_router(TOKEN, kf=_Kf()))
     yield TestClient(app)
 
 
@@ -101,8 +114,9 @@ def test_batch_nudge_sends_routine_only(env):
         MessageLog.external_userid == UID_R, MessageLog.direction == "out")))
     s.close()
     assert len(outs) == 1
-    assert outs[0].gate_action == "batch_nudge"
+    assert outs[0].gate_action == "plan_checkin"
     assert "鱼油" in outs[0].content
+    assert "已吃 / 未吃" in outs[0].content
 
 
 def test_batch_weekly_send(env):

@@ -21,7 +21,7 @@ from ai_platform.shadow.howami import WINDOW_DAYS, slice_recent
 from persistence.repositories import (
     AdviceDraftRepository, AdvisorTaskRepository, AlertRepository,
     ClientRepository, MessageLogRepository, MonthlyReportRepository,
-    PlanRepository, ShadowRepository, WeeklyReportRepository,
+    PlanRepository, RecordRepository, ShadowRepository, WeeklyReportRepository,
 )
 
 logger = logging.getLogger(__name__)
@@ -239,6 +239,11 @@ def run_daily_advisor_tasks(session, *, task_date: str | None = None) -> dict[st
     arepo = AdviceDraftRepository(session)
     trepo = AdvisorTaskRepository(session)
     msglog = MessageLogRepository(session)
+    records = RecordRepository(session)
+    from ai_platform.shadow.today_queue import (
+        nudge_blocked_by_facts, open_window_keys,
+    )
+    open_windows = open_window_keys(session)
 
     created = updated = skipped_resolved = 0
     kinds_n: dict[str, int] = {}
@@ -269,6 +274,19 @@ def run_daily_advisor_tasks(session, *, task_date: str | None = None) -> dict[st
         for a in alerts:
             if a.flag == "PLAN_MISS":
                 plan = plans.get(c.id)
+                adh = records.today_adherence(c.id)
+                window_open = any(
+                    key_uid == uid for _kf, key_uid in open_windows)
+                if nudge_blocked_by_facts(
+                        adherence=adh, window_open=window_open):
+                    # 已吃/未吃/窗未关：事实队列接管，不再刷成一条新的该催
+                    existing = trepo.find_open(
+                        task_date, c.id, "plan_adherence")
+                    if existing is not None:
+                        trepo.set_status(existing.id, "skipped")
+                    if a.status == "open":
+                        AlertRepository(session).set_status(a.id, "acked")
+                    continue
                 script = _DEFAULT_NUDGE
                 if plan and (plan.reminder_script or "").strip():
                     script = plan.reminder_script.strip()
