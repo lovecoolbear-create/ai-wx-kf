@@ -121,6 +121,13 @@ def test_classify_follows_facts_not_memory():
     assert classify_followup(
         adherence="no", supervising=True, window="open",
         expiry_is_today=False) == "missed"
+    # 无方案 / 不在督导：当日未吃不进今日未吃，也不改判该催
+    assert classify_followup(
+        adherence="no", supervising=False, window="none",
+        expiry_is_today=False) is None
+    assert classify_followup(
+        adherence="no", supervising=False, window="open",
+        expiry_is_today=False) is None
     assert classify_followup(
         adherence=None, supervising=True, window="open",
         expiry_is_today=False) == "awaiting"
@@ -286,6 +293,74 @@ def test_confirm_outside_window_does_not_pretend_sent(monkeypatch):
         s.close()
     assert n is None
     assert pending is None
+
+
+def test_missed_without_plan_is_not_in_today_group(monkeypatch):
+    """无方案的当日未吃不进「今日未吃」；有方案且在督导的未吃仍在。"""
+    client = _boot(monkeypatch)
+    s = db.get_session()
+    try:
+        bare = ClientRepository(s).get_or_create("u_noplan", "kf1")
+        bare.nickname = "无方案"
+        s.commit()
+        bare_id = bare.id
+    finally:
+        s.close()
+    _adh(bare_id, "no")
+    planned = _client("u_plan_no", nick="有方案未吃")
+    _adh(planned, "no")
+    page = client.get(f"/workbench/dashboard?t={TOKEN}")
+    assert 'id="q-missed-u_noplan"' not in page.text
+    assert 'id="q-due-u_noplan"' not in page.text
+    assert 'id="q-taken-u_noplan"' not in page.text
+    assert 'id="q-missed-u_plan_no"' in page.text
+
+
+def test_plan_confirm_without_kf_is_not_sent(monkeypatch):
+    client = _boot(monkeypatch)
+    _client("u_nokf")
+    resp = client.post(
+        f"/workbench/dashboard/plan-confirm?t={TOKEN}",
+        data={"u": "u_nokf", "draft": "今天鱼油吃了吗？"},
+        follow_redirects=True)
+    assert "客服未接入，未发出" in resp.text
+    assert "已由客服发出" not in resp.text
+    s = db.get_session()
+    try:
+        n = s.scalar(select(MessageLog).where(
+            MessageLog.external_userid == "u_nokf",
+            MessageLog.direction == "out"))
+        pending = s.get(PendingState, (PENDING_NAMESPACE, "kf1", "u_nokf"))
+    finally:
+        s.close()
+    assert n is None
+    assert pending is None
+
+
+def test_followup_send_without_kf_is_not_sent(monkeypatch):
+    client = _boot(monkeypatch)
+    cid = _client("u_re_nokf", nick="未吃客户")
+    _adh(cid, "no")
+    resp = client.post(
+        f"/workbench/dashboard/followup-send?t={TOKEN}",
+        data={"u": "u_re_nokf", "draft": "方便说一下原因吗？"},
+        follow_redirects=True)
+    assert "客服未接入，未发出" in resp.text
+    assert "已由客服发出回访" not in resp.text
+    s = db.get_session()
+    try:
+        outs = list(s.scalars(select(MessageLog).where(
+            MessageLog.external_userid == "u_re_nokf",
+            MessageLog.direction == "out")))
+        pending = s.get(PendingState, (PENDING_NAMESPACE, "kf1", "u_re_nokf"))
+        revisit = s.scalar(select(AdviceDraft).where(
+            AdviceDraft.external_userid == "u_re_nokf",
+            AdviceDraft.kind == "plan_revisit"))
+    finally:
+        s.close()
+    assert outs == []
+    assert pending is None
+    assert revisit is None
 
 
 def test_taken_is_not_due_and_missed_is_visible(monkeypatch):

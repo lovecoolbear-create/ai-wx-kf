@@ -1915,19 +1915,21 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             return {"ok": False, "reason": copy["reason"],
                     "head": "", "visible": ""}
         okfid = client.open_kfid or ""
-        if kf is not None:
-            try:
-                kf.send_msgmenu(
-                    client.external_userid, okfid,
-                    head_content=copy["head"],
-                    clicks=adherence_menu_clicks(),
-                    tail_content=copy["tail"],
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("方案打卡催办失败 %s: %s",
-                               (client.external_userid or "")[:8], e)
-                return {"ok": False, "reason": f"客服接口错误：{e}",
-                        "head": "", "visible": ""}
+        if kf is None:
+            return {"ok": False, "reason": "客服未接入，未发出",
+                    "head": "", "visible": ""}
+        try:
+            kf.send_msgmenu(
+                client.external_userid, okfid,
+                head_content=copy["head"],
+                clicks=adherence_menu_clicks(),
+                tail_content=copy["tail"],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("方案打卡催办失败 %s: %s",
+                           (client.external_userid or "")[:8], e)
+            return {"ok": False, "reason": f"客服接口错误：{e}",
+                    "head": "", "visible": ""}
         mark_plan_checkin_sent(
             session, open_kfid=okfid,
             external_userid=client.external_userid,
@@ -2245,13 +2247,14 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             if closed:
                 return _redir("dashboard", t, err=closed)
             okfid = client.open_kfid or ""
-            if kf is not None:
-                try:
-                    kf.send_text(client.external_userid, okfid, text)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("未吃回访失败 %s: %s",
-                                   client.external_userid[:8], e)
-                    return _redir("dashboard", t, err=f"客服接口错误：{e}")
+            if kf is None:
+                return _redir("dashboard", t, err="客服未接入，未发出")
+            try:
+                kf.send_text(client.external_userid, okfid, text)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("未吃回访失败 %s: %s",
+                               client.external_userid[:8], e)
+                return _redir("dashboard", t, err=f"客服接口错误：{e}")
             MessageLogRepository(session).log(
                 okfid, client.external_userid, "out", text,
                 gate_action=FOLLOWUP_SEND_GATE)

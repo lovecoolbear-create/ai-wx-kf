@@ -18,6 +18,17 @@ from workbench.routes import (
 
 TOKEN = "n7b-token"
 UID_R = "wmN7routine000001"
+
+
+class _Kf:
+    """方案打卡在客服未接入时不得记为已发出；成功路径要有可调用的客服。"""
+
+    def send_text(self, external_userid, open_kfid, content):
+        return {}
+
+    def send_msgmenu(self, touser, open_kfid, *, head_content, clicks,
+                     tail_content=""):
+        return {}
 UID_C = "wmN7crit000000002"
 UID_W = "wmN7weekly000003"
 
@@ -57,7 +68,7 @@ def env(monkeypatch):
     s.commit()
     s.close()
     app = FastAPI()
-    app.include_router(create_workbench_router(TOKEN))
+    app.include_router(create_workbench_router(TOKEN, kf=_Kf()))
     yield TestClient(app)
 
 

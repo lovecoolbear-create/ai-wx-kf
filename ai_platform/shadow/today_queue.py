@@ -5,7 +5,7 @@
   awaiting 待客户回复 24h 打卡窗还开着，或今日依从不明
   expired  已超时     窗在今天关掉，仍没有吃/未吃
   taken    今日已吃
-  missed   今日未吃   醒目，跟进备注/回访草稿都不自动发给客户
+  missed   今日未吃   只收监督期内的未吃；无方案不进这组。备注/回访都不自动发
 
 硬规则：
   催办必须顾问确认后才走客服；本模块只准备文案和落库，不自己发。
@@ -163,11 +163,17 @@ def nudge_blocked_by_facts(*, adherence: str | None, window_open: bool) -> bool:
 def classify_followup(
         *, adherence: str | None, supervising: bool,
         window: str, expiry_is_today: bool) -> str | None:
-    """window: open | expired | none。已吃、未吃优先于窗状态。"""
+    """window: open | expired | none。已吃优先于窗状态。
+
+    未吃只在监督期（有启用方案且今日在督导）进「今日未吃」。
+    无方案的当日未吃不进该组，也不改判成该催。
+    """
     if adherence == "yes":
         return "taken"
     if adherence == "no":
-        return "missed"
+        if supervising:
+            return "missed"
+        return None
     if adherence == "unknown":
         return "awaiting"
     if window == "open":
