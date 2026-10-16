@@ -188,3 +188,269 @@ def draft_is_stale(draft_created_at: Optional[datetime],
                    newest_record_at: Optional[datetime]) -> bool:
     return bool(draft_created_at and newest_record_at
                 and newest_record_at > draft_created_at)
+
+
+def _as_naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _beijing_today(today: Optional[datetime] = None):
+    from datetime import date as date_cls
+    if isinstance(today, date_cls) and not isinstance(today, datetime):
+        return today
+    if isinstance(today, datetime):
+        return (_as_naive_utc(today) + _CST).date()
+    return (_utcnow() + _CST).date()
+
+
+def group_meals_by_day(meals: Iterable[dict], *,
+                       today: Optional[datetime] = None) -> list[dict]:
+    """把饮食条目按北京日历日分组。新的一天在前；同一天内从早到晚。
+
+    无时间的条目归到最后一组。day 为 YYYY-MM-DD（无时间则为空串）。
+    """
+    from datetime import date as date_cls, timedelta as td
+    today_d = _beijing_today(today)
+    buckets: dict[str, list] = {}
+    for m in meals or []:
+        if not isinstance(m, dict):
+            continue
+        at = m.get("at")
+        if isinstance(at, datetime):
+            day = (_as_naive_utc(at) + _CST).date().isoformat()
+        else:
+            day = ""
+        buckets.setdefault(day, []).append(m)
+
+    def _sort_at(item: dict):
+        at = item.get("at")
+        if isinstance(at, datetime):
+            return (0, _as_naive_utc(at))
+        return (1, datetime.min)
+
+    days = sorted((d for d in buckets if d), reverse=True)
+    if "" in buckets:
+        days.append("")
+    out = []
+    for day in days:
+        items = sorted(buckets[day], key=_sort_at)
+        if not day:
+            label = "更早提到"
+        else:
+            d = date_cls.fromisoformat(day)
+            if d == today_d:
+                label = "今天"
+            elif d == today_d - td(days=1):
+                label = "昨天"
+            else:
+                label = d.strftime("%m-%d")
+        out.append({"day": day, "label": label, "items": items})
+    return out
+
+
+def shadow_meals_as_entries(shadow_meals: Iterable[dict],
+                            existing_texts: Iterable[str]) -> list[dict]:
+    """聊天抽取的饮食，补进按天分组；与打卡菜名重复的不再列一次。"""
+    seen = [str(t).strip() for t in existing_texts if str(t).strip()]
+    out: list[dict] = []
+    for m in shadow_meals or []:
+        if not isinstance(m, dict):
+            continue
+        text = str(m.get("text") or "").strip()
+        if not text or _meal_text_dup(text, seen):
+            continue
+        at = _parse(m.get("recorded_at"))
+        out.append({
+            "at": at,
+            "time": _cst_label(at) if at else "",
+            "meal": str(m.get("time") or "").strip(),
+            "text": text,
+            "note": "",
+            "edited": False,
+        })
+        seen.append(text)
+    return out
+
+
+def _meal_text_dup(text: str, seen: list[str]) -> bool:
+    for other in seen:
+        if text == other:
+            return True
+        short, long = (text, other) if len(text) <= len(other) else (other, text)
+        if len(short) >= 2 and short in long:
+            return True
+    return False
+
+
+_TODAY_LABEL = {
+    "yes": "已吃",
+    "no": "未吃",
+    "not_yet": "还没说",
+    "unknown": "说不清",
+    "no_plan": "今天没有要跟的方案",
+    "paused": "方案已暂停",
+    "not_started": "方案还没开始",
+    "ended": "方案已结束",
+}
+
+
+def today_eat_status(plan, adherence: Optional[str], *,
+                     today: Optional[datetime] = None) -> dict:
+    """「今日该吃」只读一瞥。不写打卡。
+
+    code: yes | no | not_yet | unknown | no_plan | paused | not_started | ended
+    show_items 仅在方案当天确实要跟时为真，避免把还没开始的方案说成今天该吃。
+    """
+    today_d = _beijing_today(today)
+    title = ""
+    items: list[dict] = []
+    if plan is not None:
+        title = str(getattr(plan, "title", "") or "").strip()
+        for it in (getattr(plan, "items", None) or []):
+            if not isinstance(it, dict):
+                continue
+            name = str(it.get("name") or "").strip()
+            if not name:
+                continue
+            items.append({
+                "name": name,
+                "dose": str(it.get("dose") or "").strip(),
+                "timing": str(it.get("timing") or "").strip(),
+            })
+    status = str(getattr(plan, "status", "") or "") if plan is not None else ""
+    starts = getattr(plan, "starts_on", None) if plan is not None else None
+    if plan is None or status not in ("active", "paused"):
+        code = "no_plan"
+    elif status == "paused":
+        code = "paused"
+    else:
+        from persistence.repositories import PlanRepository
+        if PlanRepository.supervising_on(plan, today_d):
+            adh = str(adherence or "").strip().lower()
+            if adh == "yes":
+                code = "yes"
+            elif adh == "no":
+                code = "no"
+            elif adh == "unknown":
+                code = "unknown"
+            else:
+                code = "not_yet"
+        elif starts is not None and today_d < starts:
+            code = "not_started"
+        else:
+            code = "ended"
+    label = _TODAY_LABEL[code]
+    if code == "not_started" and starts is not None:
+        label = f"方案 {starts.isoformat()} 开始"
+    return {
+        "code": code,
+        "label": label,
+        "title": title,
+        "items": items,
+        "show_items": code in ("yes", "no", "not_yet", "unknown"),
+        "starts_on": starts.isoformat() if starts is not None else "",
+    }
+
+
+def relative_label(entry: dict) -> str:
+    name = str(entry.get("name") or "").strip()
+    relation = str(entry.get("relation") or "").strip()
+    if relation and name:
+        return f"{relation}·{name}"
+    if name:
+        return name
+    if relation:
+        return relation
+    return f"亲属{entry.get('slot') or ''}"
+
+
+def _slot_of(entry) -> Optional[int]:
+    raw = entry.get("slot") if isinstance(entry, dict) else getattr(entry, "slot", None)
+    try:
+        slot = int(raw or 0)
+    except (TypeError, ValueError):
+        return None
+    return slot if slot >= 1 else None
+
+
+def _field(entry, key: str):
+    if isinstance(entry, dict):
+        return entry.get(key)
+    return getattr(entry, key, None)
+
+
+def merge_relative_slots(shadow_rels: Iterable[dict] | None,
+                         profiles: Iterable | None = None) -> list[dict]:
+    """本人名下的亲属档：shadow_data.relatives 与 relative_profile 按 slot 合并。
+
+    不接受别人的 external_userid。profile_id 用来把体检报告挂回这一位。
+    """
+    by: dict[int, dict] = {}
+    for raw in shadow_rels or []:
+        if not isinstance(raw, dict):
+            continue
+        slot = _slot_of(raw)
+        if slot is None:
+            continue
+        row = dict(raw)
+        row["slot"] = slot
+        by[slot] = row
+    for prof in profiles or []:
+        slot = _slot_of(prof)
+        if slot is None:
+            continue
+        cur = by.get(slot) or {"slot": slot}
+        for key in ("relation", "name", "age", "gender"):
+            if cur.get(key) in (None, "") and _field(prof, key) not in (None, ""):
+                cur[key] = _field(prof, key)
+        pid = _field(prof, "id")
+        if pid is not None:
+            cur["profile_id"] = pid
+        cur["slot"] = slot
+        by[slot] = cur
+    return [by[s] for s in sorted(by)]
+
+
+def _who_slot(who: str) -> Optional[int]:
+    """self / 空 / 无法识别 → None（本人）。r1、rel:2、slot-1 取 slot。"""
+    raw = (who or "").strip().lower()
+    if raw in ("", "self", "me", "mine", "我", "我的"):
+        return None
+    token = raw
+    for prefix in ("relative", "slot", "rel", "r"):
+        if token.startswith(prefix):
+            token = token[len(prefix):].lstrip(":-_")
+            break
+    if token.isdigit():
+        slot = int(token)
+        return slot if slot >= 1 else None
+    return None
+
+
+def resolve_book_person(who: str, relatives: Iterable[dict] | None) -> dict:
+    """签名链接的主人在自己的档案之间切换。对不上的 who 回到本人，不查别人。"""
+    rels = merge_relative_slots(relatives)
+    options = [{
+        "key": "self", "kind": "self", "slot": None,
+        "label": "我", "relative": None,
+    }]
+    for r in rels:
+        slot = int(r["slot"])
+        options.append({
+            "key": f"r{slot}", "kind": "relative", "slot": slot,
+            "label": relative_label(r), "relative": r,
+        })
+    slot = _who_slot(who)
+    selected = options[0]
+    if slot is not None:
+        for opt in options:
+            if opt["slot"] == slot:
+                selected = opt
+                break
+    return {
+        "selected": selected,
+        "options": options,
+        "has_relatives": len(options) > 1,
+    }

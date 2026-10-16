@@ -23,6 +23,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Form, Request, Upload
 from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 
+from h5.sign import me_url
 from persistence.db import get_session
 from persistence.models import AlertLog, ClientProfile, MessageLog
 from persistence.repositories import (
@@ -3829,6 +3830,40 @@ def _render_client(t: str, c: ClientProfile, records: list,
       </details>
     </div>"""
 
+    book_url = me_url(c.external_userid)
+    share_html = f"""
+      <div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <button type="button" class="btn primary" id="copy-me-link"
+          data-url="{esc(book_url)}">复制健康本链接</button>
+        <a class="view" href="{esc(book_url)}" target="_blank" rel="noopener">预览客户健康本</a>
+        <span class="meta" id="copy-me-tip"></span>
+      </div>
+      <script>
+      (function(){{
+        var btn = document.getElementById("copy-me-link");
+        if (!btn) return;
+        btn.onclick = function(){{
+          var url = btn.getAttribute("data-url");
+          var tip = document.getElementById("copy-me-tip");
+          var done = function(){{ if (tip) tip.textContent = "已复制，贴到对话发给客户"; }};
+          var fallback = function(){{
+            var ta = document.createElement("textarea");
+            ta.value = url;
+            document.body.appendChild(ta);
+            ta.select();
+            try {{ document.execCommand("copy"); }} catch (e) {{}}
+            ta.remove();
+            done();
+          }};
+          if (navigator.clipboard && navigator.clipboard.writeText) {{
+            navigator.clipboard.writeText(url).then(done).catch(fallback);
+          }} else {{
+            fallback();
+          }}
+        }};
+      }})();
+      </script>"""
+
     open_alerts = sum(1 for a in alerts if a.status == "open")
     jump = f"""
     <div class="backlink"><a href="/workbench/clients?{_adv_q(t)}">← 客户列表</a></div>
@@ -3863,6 +3898,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
         <div class="it" style="min-width:100%"><b>慢病标签</b><span>{tags}</span></div>
         <div class="it" style="min-width:100%"><b>用药</b><span>{meds}</span></div>
       </div>
+      {share_html}
     </div>
     {plan_card}
     {adh_card}
