@@ -511,19 +511,55 @@ def _timeline_line_time(line: str) -> datetime | None:
     return day.replace(tzinfo=timezone.utc)
 
 
+
+_TEXT_MEAL_ACK = re.compile(
+    r"已记下(?:今天的)?(?:这餐|早餐|午餐|晚餐|早饭|午饭|晚饭)[:：]\s*(.+)$"
+)
+_TEXT_MEAL_ACK_YOU = re.compile(
+    r"已记下这餐，有(.+?)[。．]?$"
+)
+
+
+def latest_assistant_meal_ack(history: list) -> tuple[str, datetime | None]:
+    """最近一条纯文字记账回执里的菜名（「已记下今天的晚餐：…」）。
+
+    文字晚饭的回执不是 is_meal_critique，旧逻辑会回退到更早的餐图点评，
+    再和 recent_diet 比时间时，若 diet 只剩最后一道汤就会评错餐。
+    """
+    for m in reversed(history or []):
+        if _message_direction(m) != "out":
+            continue
+        content = _message_content(m)
+        if not content or is_meal_critique(content):
+            continue
+        for pat in (_TEXT_MEAL_ACK, _TEXT_MEAL_ACK_YOU):
+            hit = pat.search(content.strip())
+            if not hit:
+                continue
+            dishes = hit.group(1).strip().rstrip("。．")
+            if dishes and "大卡" not in dishes:
+                return dishes, _message_time(m)
+    return "", None
+
+
 def followup_meal_hint(history: list, health: dict | None = None) -> str:
     """无新图追问时，要点评的那一餐。
 
-    会话餐图全文仍优先于同一次的 recent_diet 菜名。
-    但要比时间：更新的文字饮食记录可以盖过更早的助手餐评。
+    会话餐图全文仍优先于同一次的 recent_diet 菜名；
+    没有餐图时用文字记账回执（「已记下今天的晚餐：…」），再退回旧餐评。
+    但要比时间：更新的文字饮食记录可以盖过更早的助手餐评/回执。
     recent_diet 只在 36 小时内才可作回退，避免拿 90 天前的一餐来评。
     recent_timeline 约定为最新在前。
     """
     health = health or {}
     image, image_at = _latest_meal_image(history)
     critique, critique_at = _latest_meal_critique(history)
+    ack, ack_at = latest_assistant_meal_ack(history)
+    # 会话优先：餐图全文 > 文字记账回执 > 旧餐评
     if image:
         session_text, session_at = image, image_at
+    elif ack:
+        session_text, session_at = ack, ack_at
     else:
         session_text, session_at = critique, critique_at
 

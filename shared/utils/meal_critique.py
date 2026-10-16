@@ -301,6 +301,8 @@ def _drop_glued_daka(text: str) -> str:
         return f"{head} 大卡{note}" if head else t
     if re.search(r"千[\s\u200b]*卡|kcal", t, re.I):
         t = _GLUED_DAKA_AFTER_PERIOD.sub(r"\1", t)
+        # 免责括号删掉后可能剩「千卡 大卡」
+        t = re.sub(r"(千[\s\u200b]*卡)\s*大卡\s*[。．.]*\s*$", r"\1", t, flags=re.I)
     return t
 
 
@@ -321,9 +323,40 @@ def _with_kcal_unit(text: str) -> str:
     return f"{t}{note}" if note else t
 
 
+
+_KCAL_HEDGE = re.compile(
+    r"[，,]?\s*"
+    r"(?:"
+    r"按一人份估算[、，,]?\s*不是称过|"
+    r"按一个人吃[、，,]?\s*不是称过|"
+    r"按一人份[、，,]?\s*不是称过"
+    r")"
+    r"(?=\s|[。．.!！）)]|$)"
+)
+_KCAL_HEDGE_PAREN = re.compile(
+    r"\s*[（(]\s*"
+    r"(?:"
+    r"按一人份估算[、，,]?\s*不是称过|"
+    r"按一个人吃[、，,]?\s*不是称过|"
+    r"按一人份[、，,]?\s*不是称过"
+    r")"
+    r"\s*[）)]\s*"
+)
+
+
+def _strip_kcal_hedge(text: str) -> str:
+    """客户侧禁词：称重免责套话不再出现在热量句里。"""
+    t = text or ""
+    t = _KCAL_HEDGE_PAREN.sub("", t)
+    t = _KCAL_HEDGE.sub("", t)
+    t = re.sub(r"[，,]{2,}", "，", t)
+    t = re.sub(r"\s{2,}", " ", t)
+    return t.strip(" ，,")
+
+
 def _kcal_sentence(kcal: str) -> str:
     """热量必须是大约或区间。任一数字不在 (0, 5000] 就整句不说。"""
-    t = _strip_label(kcal)
+    t = _strip_kcal_hedge(_strip_label(kcal))
     t = re.sub(r"^(热量)\s*[:：]\s*", "", t).strip()
     if not t or not re.search(r"\d", t):
         return ""
@@ -555,8 +588,8 @@ def rule_fallback_critique(
     # 细描述已经给出的叫法优先，避免「像红烧肉」被收成字表里的「肉」。
     items = vl_food_lines(desc) or _recognized_dishes(desc)
     # 认得出菜才给一个量级；没有菜名就不编一个总热量。
-    # 免责写在热量这句里。兜底没有模型，不另编分析句。
-    kcal = "大约 500–800 大卡，按一人份估算、不是称过" if items else ""
+    # 兜底没有模型，不另编分析句，也不再塞「按一人份估算、不是称过」。
+    kcal = "大约 500–800 大卡" if items else ""
     return render_critique_text(
         items=items, kcal=kcal, logged=logged, followup=followup, scene="meal",
     )
@@ -622,7 +655,7 @@ def build_critique_user_payload(
         "meal": (
             "只填 JSON 的 items、overall、kcal、tip。"
             "这餐认得出菜时 overall 写一句，还有依据再写 tip；看不清或不是餐才用空字符串。"
-            "kcal 用约或区间。不是称重的说明写进 kcal 这一句，不要单独成句。"
+            "kcal 用约或区间。不要写「按一人份估算、不是称过」或同类免责套话。"
         ),
         "exercise": "items 写看得见的活动。不要编组数或重量。",
         "other": "overall 一句。items 与 kcal 可空。",
@@ -670,7 +703,7 @@ PHOTO_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的图片点�
 
 - items：这张图里认得出的食物，或看得见的活动。没有就 []。不要编没看到的菜、重量、组数或时长。描述里的叫法原样写，叫不准时保留「像」，不要改成确定的菜名。
 - overall：这餐认得出菜时写一句。看主食、蛋白、蔬菜齐不齐，缺的点出来。菜名里有糖醋、红烧、油炸、腌制时可以点出糖、油或盐；从菜名看不出来就不要猜。看不清或不是餐就用空字符串。不要加小标题。
-- kcal：meal 且认得出菜时写大约总区间，含「约」或数字区间。要说明不是称重时，把「按一人份估算、不是称过」写进这一句，不要单独成句，也不要拿它当收尾。看不清或不是餐就用空字符串。单位用千卡或大卡其中一个。
+- kcal：meal 且认得出菜时写大约总区间，含「约」或数字区间。不要写「按一人份估算、不是称过」「按一个人吃，不是称过」或任何称重免责套话；数字带「约」即可。看不清或不是餐就用空字符串。单位用千卡或大卡其中一个。
 - tip：还有一句依据时再写，只针对这一餐。profile_focus 里有控糖、减重、减脂、高血压这类目标或标签时，用这一句接到那个事实；没有这类目标就不要空喊健康，没有第二句依据就用空字符串。不要列清单。
 
 没有依据就留空，不要硬编。

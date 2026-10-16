@@ -133,3 +133,27 @@ def test_followup_fallback_strips_timeline_date_and_caps():
     assert len(inner_plain) == 80
     assert inner_plain.endswith("…")
     assert "刚才那顿是。" not in capped_plain
+
+
+def test_text_dinner_ack_beats_older_photo_critique():
+    """文字晚饭回执优先于更早的餐图点评，追问拿到整顿饭。"""
+    from datetime import datetime, timezone, timedelta
+    from types import SimpleNamespace
+    UTC = timezone.utc
+    lunch = datetime(2026, 10, 16, 3, 47, tzinfo=UTC)
+    dinner = datetime(2026, 10, 16, 13, 55, tzinfo=UTC)
+    history = [
+        SimpleNamespace(
+            direction="out",
+            content="已记下这餐，有炒花菜、青椒炒肉、糖醋里脊和苦瓜炒蛋。约400–600千卡。",
+            created_at=lunch,
+        ),
+        SimpleNamespace(
+            direction="out",
+            content="已记下今天的晚餐：一碗米饭，一个桃子，一杯酸奶，一点牛肉，一点鸡肉和一碗牛肉汤。",
+            created_at=dinner,
+        ),
+    ]
+    hint = followup_meal_hint(history, {"recent_diet": []})
+    assert "米饭" in hint and "桃子" in hint and "牛肉汤" in hint
+    assert hint.startswith("一碗米饭") or "米饭" in hint
