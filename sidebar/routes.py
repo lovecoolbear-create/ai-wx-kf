@@ -355,6 +355,19 @@ code {{ font-size:12px; background:#eee; padding:2px 5px; border-radius:3px;
 </header>
 <main>{content}</main>
 <script>
+function copyPlain(id, tipId) {{
+  const el = document.getElementById(id);
+  if (!el) return;
+  const done = () => {{
+    const tip = document.getElementById(tipId);
+    if (tip) {{ tip.textContent = '已复制，贴到对话发给客户'; tip.style.display = 'block'; }}
+  }};
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    navigator.clipboard.writeText(el.innerText.trim()).then(done).catch(() => fallbackCopy(el, done));
+  }} else {{
+    fallbackCopy(el, done);
+  }}
+}}
 function copyDraft(id) {{
   const el = document.getElementById(id);
   if (!el) return;
@@ -431,6 +444,21 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
     parts: list[str] = []
     if flash:
         parts.append(f"<div class='flash'>{html.escape(flash)}</div>")
+
+    # 一键复制已有签名健康本链接，顾问贴到企微发给客户。不新开登录。
+    me_share = me_url(u)
+    parts.append(
+        "<section id='share-me'><h2>发给客户</h2>"
+        "<div class='row'>"
+        "<button type='button' class='primary' id='copy-me-link' "
+        "onclick=\"copyPlain('me-link','me-copy-tip')\">复制健康本链接</button>"
+        f"<a class='btn' href='{html.escape(me_share)}' target='_blank'>预览</a>"
+        "</div>"
+        f"<p class='hint' id='me-link' style='word-break:break-all;margin-top:8px'>"
+        f"{html.escape(me_share)}</p>"
+        "<p class='hint' id='me-copy-tip' style='display:none'></p>"
+        "</section>"
+    )
 
     # 1) 禁忌红条置顶（P3）+ 画像用药芯片 — 有数据才显示
     if safety or meds:
