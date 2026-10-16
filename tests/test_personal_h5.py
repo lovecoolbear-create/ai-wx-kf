@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
+from h5.personal import _today_html
 from h5.sign import me_url, sign_uid
 from persistence import db
 from persistence.repositories import ClientRepository, PlanRepository, RecordRepository, ShadowRepository
@@ -200,6 +201,35 @@ def _seed_meals_plan_and_relative(uid: str):
         s.close()
 
 
+def test_today_card_title_is_plan_name_not_adherence_placeholder():
+    """大字是方案名。原始 title 若是「还没说」也不进今日卡。"""
+    card = _today_html({
+        "code": "not_yet",
+        "label": "还没说",
+        "title": "还没说",
+        "display_name": "E2E补剂测试",
+        "items": [{"name": "鱼油", "dose": "1粒", "timing": "早餐后"}],
+        "show_items": True,
+    })
+    assert "<div class='state'>E2E补剂测试</div>" in card
+    assert "还没说" not in card
+    assert "未命名" not in card
+    assert "鱼油" in card and "1粒" in card and "早餐后" in card
+
+    banned = _today_html({
+        "code": "not_yet",
+        "label": "",
+        "title": "未命名",
+        "display_name": "今日补剂",
+        "items": [],
+        "show_items": True,
+    })
+    assert "<div class='state'>今日补剂</div>" in banned
+    assert "未命名" not in banned
+    assert "暂无" not in banned
+    assert "待填写" not in banned
+
+
 def test_me_groups_meals_by_day_and_shows_today_status(app_client):
     uid = f"u_{uuid.uuid4().hex[:8]}"
     _seed_meals_plan_and_relative(uid)
@@ -215,7 +245,8 @@ def test_me_groups_meals_by_day_and_shows_today_status(app_client):
 
     today = _section(page.text, "me-today")
     assert "data-status='not_yet'" in page.text
-    assert "还没说" in today
+    assert "还没说" not in today
+    assert "<div class='state'>控糖营</div>" in today
     assert "鱼油" in today
     assert "1粒" in today
 
@@ -259,7 +290,10 @@ def test_me_today_status_follows_existing_adherence(app_client):
         s.close()
     yes = app_client.get(f"/h5/me?u={uid}&sig={sign_uid(uid)}")
     assert "data-status='yes'" in yes.text
-    assert "已吃" in _section(yes.text, "me-today")
+    yes_today = _section(yes.text, "me-today")
+    assert "已吃" in yes_today
+    assert "<div class='state'>控糖营</div>" in yes_today
+    assert "还没说" not in yes_today
 
     s = db.get_session()
     try:
@@ -272,7 +306,10 @@ def test_me_today_status_follows_existing_adherence(app_client):
         s.close()
     no = app_client.get(f"/h5/me?u={uid}&sig={sign_uid(uid)}")
     assert "data-status='no'" in no.text
-    assert "未吃" in _section(no.text, "me-today")
+    no_today = _section(no.text, "me-today")
+    assert "未吃" in no_today
+    assert "<div class='state'>控糖营</div>" in no_today
+    assert "还没说" not in no_today
 
 
 def test_me_no_plan_says_nothing_due(app_client):
