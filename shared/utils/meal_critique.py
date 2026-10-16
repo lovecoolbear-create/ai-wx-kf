@@ -1,7 +1,7 @@
 """健康相关图片点评：路由只分大类，内容交给模型（不靠你逐图定规则）。
 
 模型只回 JSON（items / overall / kcal / tip）。代码拼成客户看到的话：
-记下了什么、认得出什么、大约热量、可选一句。不出现分段标题。
+记下了什么、大约热量、一两句有依据的分析。不出现分段标题。
 不诊断、不改药。
 """
 from __future__ import annotations
@@ -184,6 +184,22 @@ _KCAL_NUM = re.compile(r"(?<![\d.])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _KCAL_RANGE = re.compile(
     r"(\d+(?:\.\d+)?)\s*([-–~～到至])\s*(\d+(?:\.\d+)?)"
 )
+# 千卡、大卡、kcal、数字后的「卡」都算已经有单位。菜名里的字不算。
+_KCAL_UNIT = re.compile(
+    r"千[\s\u200b]*卡|大[\s\u200b]*卡|卡路里|kcal"
+    r"|(?<![\u4e00-\u9fff])卡(?![\u4e00-\u9fff])",
+    re.I,
+)
+_TRAILING_PAREN = re.compile(
+    r"\s*([（(][^（）()]{0,48}[）)])\s*[。！？….!]*\s*$"
+)
+# 句号或右括号后面再粘一个大卡：线上「不是称过。大卡。」「不是称过） 大卡。」
+_GLUED_DAKA_AFTER_PAREN = re.compile(
+    r"([（(][^（）()]{0,48}[）)])\s*大卡\s*[。！？….!]*\s*$"
+)
+_GLUED_DAKA_AFTER_PERIOD = re.compile(
+    r"([。．.])\s*大卡\s*[。．.]*\s*$"
+)
 
 
 def _format_kcal_number(n: float) -> str:
@@ -272,6 +288,39 @@ def _normalize_kcal_ranges(text: str) -> str:
     return _KCAL_RANGE.sub(repl, text)
 
 
+def _drop_glued_daka(text: str) -> str:
+    """千卡句末多粘的大卡删掉；没单位却粘在右括号外的，挪回括号前。"""
+    t = text or ""
+    paren = _GLUED_DAKA_AFTER_PAREN.search(t)
+    if paren:
+        head = t[:paren.start()]
+        note = paren.group(1)
+        if _KCAL_UNIT.search(head):
+            return head + note
+        head = head.rstrip().rstrip("。！？….!").rstrip()
+        return f"{head} 大卡{note}" if head else t
+    if re.search(r"千[\s\u200b]*卡|kcal", t, re.I):
+        t = _GLUED_DAKA_AFTER_PERIOD.sub(r"\1", t)
+    return t
+
+
+def _with_kcal_unit(text: str) -> str:
+    """有单位就不再补。要补时放在免责括号前面，避免「） 大卡。」"""
+    t = _drop_glued_daka(text)
+    if _KCAL_UNIT.search(t):
+        return t
+    note = ""
+    paren = _TRAILING_PAREN.search(t)
+    if paren:
+        note = paren.group(1)
+        t = t[:paren.start()]
+    t = t.rstrip().rstrip("。！？….!").rstrip()
+    if not t:
+        return ""
+    t = f"{t} 大卡"
+    return f"{t}{note}" if note else t
+
+
 def _kcal_sentence(kcal: str) -> str:
     """热量必须是大约或区间。任一数字不在 (0, 5000] 就整句不说。"""
     t = _strip_label(kcal)
@@ -290,11 +339,7 @@ def _kcal_sentence(kcal: str) -> str:
     t = _normalize_kcal_ranges(t)
     if not re.search(r"约|大概|左右", t):
         t = "大约 " + t
-    # 千卡和大卡是同一单位。已写出任一单位就不再补。
-    # 要补时先收掉句末标点，避免句号后面再接出孤立的「大卡。」
-    if "大卡" not in t and "千卡" not in t:
-        t = t.rstrip().rstrip("。！？…").rstrip()
-        t += " 大卡"
+    t = _with_kcal_unit(t)
     return _sentence(t)
 
 
@@ -510,7 +555,8 @@ def rule_fallback_critique(
     # 细描述已经给出的叫法优先，避免「像红烧肉」被收成字表里的「肉」。
     items = vl_food_lines(desc) or _recognized_dishes(desc)
     # 认得出菜才给一个量级；没有菜名就不编一个总热量。
-    kcal = "大约 500–800 大卡，按一个人吃来估，不是称过" if items else ""
+    # 免责写在热量这句里。兜底没有模型，不另编分析句。
+    kcal = "大约 500–800 大卡，按一人份估算、不是称过" if items else ""
     return render_critique_text(
         items=items, kcal=kcal, logged=logged, followup=followup, scene="meal",
     )
@@ -574,9 +620,9 @@ def build_critique_user_payload(
         focus = profile_focus_lines(tags=tags, meds=meds, health=health)
     frameworks = {
         "meal": (
-            "只填 JSON 的 items、overall、kcal、tip。kcal 用约或区间。"
-            "overall 和 tip 没有依据就留空，默认空字符串。"
-            "只有离开这餐认出来的食物或 profile_focus 里的事实这句话就站不住，才各写一句。"
+            "只填 JSON 的 items、overall、kcal、tip。"
+            "这餐认得出菜时 overall 写一句，还有依据再写 tip；看不清或不是餐才用空字符串。"
+            "kcal 用约或区间。不是称重的说明写进 kcal 这一句，不要单独成句。"
         ),
         "exercise": "items 写看得见的活动。不要编组数或重量。",
         "other": "overall 一句。items 与 kcal 可空。",
@@ -617,17 +663,20 @@ def _metric_hint(health: dict | None) -> str:
 
 PHOTO_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的图片点评搭子（非医生，不诊断、不改药）。
 
-只输出一个 JSON 对象，不要 markdown，不要其它文字：
-{"items":[],"overall":"","kcal":"","tip":""}
+只输出一个 JSON 对象，不要 markdown，不要其它文字。下面是字段形状，空字符串不是填写范例：
+{"items":["…"],"overall":"…","kcal":"…","tip":"…"}
+
+代码会先写一句记下了什么，再接 kcal、overall、tip。发餐图这一轮就要带轻量分析，不要等客户再问怎么样。算上记下的那句，全文大约 3～5 句、80～150 字；记下之后是 2～3 句分析。每句短，不要小作文，也不要只剩菜名。
 
 - items：这张图里认得出的食物，或看得见的活动。没有就 []。不要编没看到的菜、重量、组数或时长。描述里的叫法原样写，叫不准时保留「像」，不要改成确定的菜名。
-- overall：默认空字符串。没有依据就留空。只有离开这餐认出来的食物或 profile_focus 里的事实这句话就站不住，才写一句，不要加小标题。
-- kcal：meal 时写这一餐的大约总区间，必须含「约」或数字区间，并写明按一个人吃、不是称过。看不清或不是餐就 ""。
-- tip：默认空字符串。没有依据就留空。有依据才写一句，只针对这一餐或这一次。不要列清单。
+- overall：这餐认得出菜时写一句。看主食、蛋白、蔬菜齐不齐，缺的点出来。菜名里有糖醋、红烧、油炸、腌制时可以点出糖、油或盐；从菜名看不出来就不要猜。看不清或不是餐就用空字符串。不要加小标题。
+- kcal：meal 且认得出菜时写大约总区间，含「约」或数字区间。要说明不是称重时，把「按一人份估算、不是称过」写进这一句，不要单独成句，也不要拿它当收尾。看不清或不是餐就用空字符串。单位用千卡或大卡其中一个。
+- tip：还有一句依据时再写，只针对这一餐。profile_focus 里有控糖、减重、减脂、高血压这类目标或标签时，用这一句接到那个事实；没有这类目标就不要空喊健康，没有第二句依据就用空字符串。不要列清单。
 
-禁止诊断、改药、承诺疗效，禁止把指标说成正常、危险或达标。
+没有依据就留空，不要硬编。
+followup 为 true 时不要写「已记下」，可以比默认稍具体，仍然是短评，不要转成顾问。
+禁止诊断、改药、承诺疗效，禁止把指标说成正常、危险或达标，禁止继续保持、加油、再接再厉。
 profile_focus、recent_metrics_hint 里的日期是记录日，对照 as_of 判断新旧；不要把较早的读数说成近期。
-followup 为 true 时不要写「已记下」。
 不要输出分段标题。"""
 
 # 兼容旧 import 名

@@ -44,7 +44,8 @@ def test_meal_vl_prompt_asks_for_everyday_names():
     for field in ("items", "overall", "kcal", "tip"):
         assert field in PHOTO_CRITIQUE_SYSTEM
     assert "留空" in PHOTO_CRITIQUE_SYSTEM
-    assert "默认空" in PHOTO_CRITIQUE_SYSTEM
+    assert "默认空" not in PHOTO_CRITIQUE_SYSTEM
+    assert "认得出" in PHOTO_CRITIQUE_SYSTEM
     for heading in ("这顿我看清楚了", "整体评价", "热量估算"):
         assert heading not in PHOTO_CRITIQUE_SYSTEM
 
