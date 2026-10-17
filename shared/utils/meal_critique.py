@@ -11,6 +11,8 @@ import math
 import re
 from typing import Any, Optional
 
+from shared.utils.advice_evidence import ADVICE_EVIDENCE_RULE
+
 # 客户要分析/点评（餐食或运动图都适用）
 _ANALYSIS_ASK = re.compile(
     r"(211|二一一|分析|点评|评价|怎么样|改进|建议|怎么吃|吃得?如何|"
@@ -603,6 +605,50 @@ def diet_item_for_record(texts: list[str], hint: str) -> tuple[str, list[str] | 
     return hint, None
 
 
+# 餐评 tip 里这几类是把读数升级成目标，或空喊「有助于…」。不判断读数高低。
+# 客户标签、方案名或这一轮原话里已经有同样的字，则整句保留。
+_MEAL_TIP_INVENTION = re.compile(
+    r"控制目标"
+    r"|有助于(?:平稳|控制)"
+    r"|帮助(?:平稳|控制)"
+    r"|(?:血糖|血压|体重|血脂).{0,8}偏高"
+    r"|偏高.{0,8}(?:血糖|血压|体重|血脂)"
+)
+
+
+def _hook_text(hooks: dict | None) -> str:
+    if not isinstance(hooks, dict):
+        return ""
+    parts: list[str] = []
+    for key in ("tags", "goal_hooks"):
+        for item in hooks.get(key) or []:
+            text = str(item).strip()
+            if text:
+                parts.append(text)
+    for key in ("plan_name", "user_utterance"):
+        text = str(hooks.get(key) or "").strip()
+        if text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def ground_meal_advice(text: str, hooks: dict | None = None) -> str:
+    """丢掉餐评 overall/tip 里编出来的控制目标、指标偏高、有助于控制/平稳。
+
+    整句丢掉，不改写成另一句医学判断。其余句子保留。运动点评不走这里。
+    """
+    text = text or ""
+    if not text.strip() or not _MEAL_TIP_INVENTION.search(text):
+        return text
+    if _MEAL_TIP_INVENTION.search(_hook_text(hooks)):
+        return text
+    kept = [
+        part for part in re.split(r"(?<=[。！？!?])", text)
+        if part.strip() and not _MEAL_TIP_INVENTION.search(part)
+    ]
+    return "".join(kept).strip()
+
+
 def critique_text_from_model(
     raw: str,
     *,
@@ -610,11 +656,13 @@ def critique_text_from_model(
     followup: bool = False,
     scene: Scene = "meal",
     meal_desc: str = "",
+    tip_hooks: dict | None = None,
 ) -> str:
     """模型 JSON → 客户正文。不是 JSON 就返回空，调用方走薄兜底，不把旧分段原文发出去。
 
     餐食细描述已经写出的菜名原样进回执，模型 items 不能把它改成确定的叫法。
-    overall 和 tip 照模型所写拼上；有没有依据只由提示词约束，这里不删句子。
+    餐评 overall 和 tip 里把读数说成控制目标、偏高，或写成
+    「有助于控制/平稳」的句子丢掉；没有这些说法的句子仍保留。
     """
     data = _parse_critique_json(raw)
     if not data:
@@ -625,11 +673,16 @@ def critique_text_from_model(
         named = vl_food_lines(meal_desc)
         if named:
             items = named
+    overall = _scalar_item(data.get("overall"))
+    tip = _scalar_item(data.get("tip"))
+    if scene_name == "meal":
+        overall = ground_meal_advice(overall, tip_hooks)
+        tip = ground_meal_advice(tip, tip_hooks)
     text = render_critique_text(
         items=items,
-        overall=_scalar_item(data.get("overall")),
+        overall=overall,
         kcal=_kcal_field(data.get("kcal")),
-        tip=_scalar_item(data.get("tip")),
+        tip=tip,
         logged=logged,
         followup=followup,
         scene=scene_name,
@@ -700,13 +753,21 @@ def _rule_fallback_exercise(
     return render_critique_text(items=[short], logged=logged, scene="exercise")
 
 
+def _plan_title(health: dict | None) -> str:
+    """方案名原文。没有方案就是空字符串，不把方案说成别的目标。"""
+    plan = (health or {}).get("plan")
+    if not isinstance(plan, dict):
+        return ""
+    return str(plan.get("title") or "").strip()[:80]
+
+
 def _meal_profile_facts(
     *,
     tags: list | None = None,
     meds: list | None = None,
     health: dict | None = None,
 ) -> list[str]:
-    """餐图只附档案原样事实，不写该点评什么。"""
+    """餐图只附档案原样事实。标签、方案名和读数分开，读数不写成目标。"""
     health = health or {}
     facts: list[str] = []
     age = health.get("age")
@@ -715,6 +776,9 @@ def _meal_profile_facts(
     tag_s = [str(t).strip() for t in (tags or []) if str(t).strip()]
     if tag_s:
         facts.append("标签 " + "、".join(tag_s))
+    title = _plan_title(health)
+    if title:
+        facts.append(f"方案 {title}")
     med_s = [str(m).strip() for m in (meds or []) if str(m).strip()]
     if med_s:
         facts.append("在用 " + "、".join(med_s[:8]))
@@ -727,7 +791,7 @@ def _meal_profile_facts(
     ):
         fact = _dated_reading(label, metrics.get(key) or {})
         if fact:
-            facts.append(fact)
+            facts.append(f"读数 {fact}")
     return facts
 
 
@@ -763,7 +827,7 @@ def build_critique_user_payload(
     tag_list = [str(t) for t in (tags or []) if t]
     if scene == "meal":
         focus = _meal_profile_facts(tags=tags, meds=meds, health=health)
-        hint = _metric_hint(health)
+        hint = _metric_hint(health, marked_reading=True)
     elif scene == "exercise":
         focus = profile_focus_lines(
             tags=tag_list, meds=meds, health=health, user_text=user_text)
@@ -776,8 +840,12 @@ def build_critique_user_payload(
     frameworks = {
         "meal": (
             "只填 JSON 的 items、overall、kcal、tip。"
-            "这餐认得出菜时 overall 写一句，还有依据再写 tip；看不清或不是餐才用空字符串。"
+            "这餐认得出菜时 overall 写一句，只评看得见的搭配；看不清或不是餐才用空字符串。"
             "kcal 用约或区间。不要写「按一人份估算、不是称过」或同类免责套话。"
+            "tip 可有可无。可引用 tags 或 goal_hooks 的原文、profile_focus 里的读数、"
+            "plan_name、user_utterance。写了就点出那条事实，再落到这餐的搭配上。"
+            "有事实也不必硬写；接不上这餐就留空。档案里没有的数字不要编。"
+            + ADVICE_EVIDENCE_RULE
         ),
         "exercise": _EXERCISE_FRAMEWORK,
         "other": "overall 一句。items 与 kcal 可空。",
@@ -803,12 +871,18 @@ def build_critique_user_payload(
         payload["user_utterance"] = (user_text or "").strip()[:400]
         payload["goal_hooks"] = exercise_goal_hooks(tag_list)
         payload["recent_exercise"] = recent_exercise_lines(health)
+    elif scene == "meal":
+        payload["user_utterance"] = (user_text or "").strip()[:400]
+        payload["goal_hooks"] = exercise_goal_hooks(tag_list)
+        payload["plan_name"] = _plan_title(health)
     return payload
 
 
 def _metric_hint(
     health: dict | None,
     keys: list[tuple[str, str]] | None = None,
+    *,
+    marked_reading: bool = False,
 ) -> str:
     health = health or {}
     m = health.get("metrics") or {}
@@ -821,7 +895,7 @@ def _metric_hint(
     for key, label in spec:
         fact = _dated_reading(label, m.get(key) or {})
         if fact:
-            bits.append(fact)
+            bits.append(f"读数 {fact}" if marked_reading else fact)
     if bits:
         return "；".join(bits)
     # 运动场景主动没附的读数，不能说成没有记录。
@@ -838,9 +912,10 @@ PHOTO_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的图片点�
 代码会先写一句记下了什么，再接 kcal、overall、tip。发餐图这一轮就要带轻量分析，不要等客户再问怎么样。算上记下的那句，全文大约 3～5 句、80～150 字；记下之后是 2～3 句分析。每句短，不要小作文，也不要只剩菜名。
 
 - items：这张图里认得出的食物，或看得见的活动。没有就 []。不要编没看到的菜、重量、组数或时长。描述里的叫法原样写，叫不准时保留「像」，不要改成确定的菜名。
-- overall：这餐认得出菜时写一句。看主食、蛋白、蔬菜齐不齐，缺的点出来。菜名里有糖醋、红烧、油炸、腌制时可以点出糖、油或盐；从菜名看不出来就不要猜。看不清或不是餐就用空字符串。不要加小标题。
+- overall：这餐认得出菜时写一句，只评这餐看得见的搭配。看主食、蛋白、蔬菜齐不齐，缺的点出来。菜名里有糖醋、红烧、油炸、腌制时可以点出糖、油或盐；从菜名看不出来就不要猜。看不清或不是餐就用空字符串。不要加小标题。不要在这句里编控制目标，也不要空喊「有助于…」。
 - kcal：meal 且认得出菜时写大约总区间，含「约」或数字区间。不要写「按一人份估算、不是称过」「按一个人吃，不是称过」或任何称重免责套话；数字带「约」即可。看不清或不是餐就用空字符串。单位用千卡或大卡其中一个。
-- tip：还有一句依据时再写，只针对这一餐。profile_focus 里有控糖、减重、减脂、高血压这类目标或标签时，用这一句接到那个事实；没有这类目标就不要空喊健康，没有第二句依据就用空字符串。不要列清单。
+- tip：认完这餐之后可以再写一句，没有依据就用空字符串。可引用 tags 或 goal_hooks 的原文、profile_focus 里标成读数的指标、plan_name 的方案名、user_utterance 这一轮原话。写了就落到这餐认得出的搭配上。有事实也不必硬写；和这餐接不上就留空。方案名和标签只按原文引用。档案里没有的数字不要编。不要列清单。
+""" + ADVICE_EVIDENCE_RULE + """
 
 没有依据就留空，不要硬编。
 followup 为 true 时不要写「已记下」，可以比默认稍具体，仍然是短评，不要转成顾问。
@@ -848,7 +923,7 @@ followup 为 true 时不要写「已记下」，可以比默认稍具体，仍�
 profile_focus、recent_metrics_hint 里的日期是记录日，对照 as_of 判断新旧；不要把较早的读数说成近期。
 不要输出分段标题。"""
 
-# 运动图不用餐评那条「接到控糖/减重」的 tip。餐评提示词保持不动。
+# 运动 tip 落到这次活动的数字上。餐评 tip 落到这餐搭配上。两边都是有依据才写。
 EXERCISE_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的运动图片点评搭子（非医生，不诊断、不改药）。
 
 只输出一个 JSON 对象，不要 markdown，不要其它文字。下面是字段形状，空字符串不是填写范例：

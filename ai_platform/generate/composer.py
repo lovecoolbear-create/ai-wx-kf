@@ -25,6 +25,7 @@ import httpx
 
 # 复用理解层的 DashScope 调用口径（同端点、同鉴权头、同重试集合），不另起一套。
 from ai_platform.understand.understander import DASHSCOPE_URL, _RETRYABLE_STATUS
+from shared.utils.advice_evidence import ADVICE_EVIDENCE_RULE
 
 logger = logging.getLogger("composer")
 
@@ -64,6 +65,10 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 - 前后一致：不与前面轮次已经给出的结论自相矛盾。前面点评过"这顿有 5 道菜"，后面不能说成"只有一道汤"；前面说过"已记进健康本"，后面不要再问"要不要记下"。
 - 记住已发生的事实：history 里出现过的"已记账/已点评/已转人工"，后续轮次直接当事实用，不重复做（不重复点评同一餐、不重复记账）。
 - 鼓励节制：history 里上一轮已经鼓励过（"继续保持"之类），本轮不要再写鼓励句；鼓励只在有新进展时给，不要每轮结尾都来一句。
+
+【建议依据】
+- """ + ADVICE_EVIDENCE_RULE + """
+- 通识问答没有这些事实时，直接讲一般知识，不要为了个性化编一个目标。
 
 【个性化举证】
 - 写"根据您的情况/你的档案/结合你的"时，后面必须跟至少一条 profile_card 或 history 里的具体事实（标签、用药、目标、最近打卡/指标）；材料里没有事实支撑时不许写这句，改说"一般来说"。

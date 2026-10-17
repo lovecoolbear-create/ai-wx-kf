@@ -2363,7 +2363,8 @@ class KfPipeline:
                                 diet=[_diet_from_texts(texts, hint, slot)]),
                             draft_reply=self._compose_meal_critique(
                                 critique_image_text(texts) or hint,
-                                profile, health, logged=True),
+                                profile, health, logged=True,
+                                user_text=user_text_only(texts)),
                             risk_flags=["NONE"],
                             reply_lock="meal_critique",
                         ),
@@ -2410,7 +2411,8 @@ class KfPipeline:
                                 draft_reply=self._compose_photo_critique(
                                     critique_image_text(texts) or hint,
                                     profile, health, logged=True,
-                                    scene="meal"),
+                                    scene="meal",
+                                    user_text=user_text_only(texts)),
                                 risk_flags=["NONE"],
                                 reply_lock="meal_critique",
                             ),
@@ -2451,7 +2453,8 @@ class KfPipeline:
                             critique = self._compose_photo_critique(
                                 critique_image_text(texts) or hint,
                                 profile, health, logged=False,
-                                scene="meal")
+                                scene="meal",
+                                user_text=user_text_only(texts))
                             ask = critique.rstrip() + sm.PHOTO_DIET_ASK_TAIL
                             self._pending_confirm[key] = {
                                 "kind": "diet",
@@ -2525,7 +2528,8 @@ class KfPipeline:
                 label = meal_label_cn(slot)
                 draft = self._compose_meal_critique(
                     critique_image_text(texts) or hint,
-                    profile, health, logged=True)
+                    profile, health, logged=True,
+                    user_text=user_text_only(texts))
                 result.output = result.output.model_copy(update={
                     "intent": Intent.INPUT,
                     "qa_subtype": None,
@@ -2646,14 +2650,16 @@ class KfPipeline:
                     result.output.clarification_question = None
                     result.output.draft_reply = self._compose_photo_critique(
                         critique_image_text(texts) or hint,
-                        profile, health, logged=True, scene="meal")
+                        profile, health, logged=True, scene="meal",
+                        user_text=user_text_only(texts))
                     result.output.risk_flags = ["NONE"]
                     result.output.reply_lock = "meal_critique"
                     logger.info("餐图自动分析记账 -> %s", external_userid[:8])
                 else:
                     critique = self._compose_photo_critique(
                         critique_image_text(texts) or hint,
-                        profile, health, logged=False, scene="meal")
+                        profile, health, logged=False, scene="meal",
+                        user_text=user_text_only(texts))
                     reply = critique.rstrip() + sm.PHOTO_DIET_ASK_TAIL
                     result.output.extracted_data.diet = []
                     result.output.intent = Intent.CHAT
@@ -2694,7 +2700,8 @@ class KfPipeline:
                     result.output.qa_subtype = None
                     result.output.clarification_needed = False
                     result.output.draft_reply = self._compose_photo_critique(
-                        seen, profile, health, logged=True, scene="meal")
+                        seen, profile, health, logged=True, scene="meal",
+                        user_text=user_text_only(texts))
                     result.output.reply_lock = "meal_critique"
                     logger.info("餐图点评增强 -> %s", external_userid[:8])
                 # 餐食细描述的原文优先写入健康本，模型回执里的确定菜名不能覆盖。
@@ -2746,7 +2753,8 @@ class KfPipeline:
                     result.output.qa_subtype = QaSubtype.LIFESTYLE
                     result.output.draft_reply = self._compose_photo_critique(
                         meal_hint, profile, health, logged=False,
-                        scene="meal", followup=True)
+                        scene="meal", followup=True,
+                        user_text=user_text_only(texts))
                     if not (result.output.draft_reply or "").strip():
                         fallback = followup_fallback_text(meal_hint)
                         if fallback:
@@ -3410,7 +3418,8 @@ class KfPipeline:
             desc = f"客户更正后的这餐：{'、'.join(new_foods)}。"
             try:
                 redo = self._compose_photo_critique(
-                    desc, profile, None, logged=True, scene="meal", followup=True)
+                    desc, profile, None, logged=True, scene="meal",
+                    followup=True, user_text=user_text)
             except Exception:
                 logger.exception("更正后重算点评失败 -> %s", uid8)
                 redo = ""
@@ -3433,10 +3442,12 @@ class KfPipeline:
         health: dict | None = None,
         *,
         logged: bool = True,
+        user_text: str = "",
     ) -> str:
         """兼容旧调用 → meal scene。"""
         return self._compose_photo_critique(
-            meal_desc, profile, health, logged=logged, scene="meal")
+            meal_desc, profile, health, logged=logged, scene="meal",
+            user_text=user_text)
 
     def _compose_photo_critique(
         self,
@@ -3546,7 +3557,8 @@ class KfPipeline:
         hint = diet_hint_from_texts(texts)
         critique = self._compose_photo_critique(
             critique_image_text(texts) or hint,
-            profile, health, logged=False, scene="meal")
+            profile, health, logged=False, scene="meal",
+            user_text=user_text_only(texts))
         body = without_false_claims((critique or "").strip())
         note = sm.THIRD_PARTY_MEAL_NOTE
         if body in ("", NEUTRAL_ACK) or note in body:
