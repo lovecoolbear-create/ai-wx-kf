@@ -103,33 +103,19 @@ def _dated_reading(label: str, blob: dict | None, *, default_unit: str = "") -> 
     return text
 
 
-# 这一轮原话在问，才把对应读数算成「被问到」。
-_GLUCOSE_ASK = re.compile(r"血糖|控糖|降糖|blood\s*sugar", re.I)
-_WEIGHT_ASK = re.compile(r"体重|减重|减肥|减脂|控重|增重")
-# 客户自己设过的目标，进 goal_hooks。病情标签不是管理目标，但能决定要不要附读数。
+# 客户自己设过的目标，进 goal_hooks。病情标签不是目标，标签原文仍留在档案里。
 _GLUCOSE_GOAL = ("控糖", "降糖", "稳血糖", "血糖管理", "管理血糖")
-# 病情标签不是管理目标。糖尿病前期含「糖尿病」；糖耐量、高血糖另列。有这些标签就附血糖读数。
-_GLUCOSE_CONDITION = ("糖尿病", "糖耐量", "高血糖", "血糖偏高", "血糖异常")
 _WEIGHT_GOAL = (
     "减重", "减肥", "减脂", "控重", "增重", "增肌", "体脂", "体重", "塑形",
 )
-_BP_CONDITION = ("高血压", "血压偏高", "血压异常")
 _TRAINING_GOAL = ("增肌", "力量训练", "备赛", "马拉松", "配速")
 _EXERCISE_TIMELINE = re.compile(r"运动[:：]\s*([^；;\n]+)")
-# 化验单模板空腹血糖参考上限 6.1（GLU 3.9-6.1）。只决定要不要把原样数字放进运动 payload。
-_GLUCOSE_EXERCISE_ABOVE = 6.1
-
-
-def utterance_asks_glucose(text: str) -> bool:
-    return bool(_GLUCOSE_ASK.search(text or ""))
-
-
-def utterance_asks_weight(text: str) -> bool:
-    return bool(_WEIGHT_ASK.search(text or ""))
-
-
-def _tag_matches(tags: list[str], marks: tuple[str, ...]) -> bool:
-    return any(mark in tag for tag in tags for mark in marks)
+# 运动第二句可以引用的档案读数。有记录就原样附上，不按临床界值决定哪一项能出现。
+_EXERCISE_METRICS = (
+    ("blood_glucose", "血糖", "mmol/L"),
+    ("blood_pressure", "血压", "mmHg"),
+    ("weight", "体重", "kg"),
+)
 
 
 def exercise_goal_hooks(tags: list | None) -> list[str]:
@@ -151,48 +137,15 @@ def _has_reading(metrics: dict | None, key: str) -> bool:
     return _metric_blob(metrics, key).get("latest") not in (None, "")
 
 
-def _reading_number(metrics: dict | None, key: str) -> float | None:
-    raw = _metric_blob(metrics, key).get("latest")
-    if isinstance(raw, bool) or raw in (None, ""):
-        return None
-    if isinstance(raw, (int, float)):
-        return float(raw)
-    match = re.match(r"^[<>]?\s*(-?\d+(?:\.\d+)?)", str(raw).strip().replace(",", ""))
-    if not match:
-        return None
-    return float(match.group(1))
-
-
-def _glucose_for_exercise(
-    tags: list[str], user_text: str, metrics: dict | None,
-) -> bool:
-    """血糖要不要进这次运动的档案。
-
-    控糖目标、这一轮问到、糖尿病/控糖相关标签，或高出空腹参考上限的读数，才附。
-    窗口里一条普通旧血糖不够。高出上限只用于挑选，不在文案里判高或下诊断。
-    """
-    if utterance_asks_glucose(user_text) or _tag_matches(tags, _GLUCOSE_GOAL):
-        return True
-    if _tag_matches(tags, _GLUCOSE_CONDITION):
-        return True
-    value = _reading_number(metrics, "blood_glucose")
-    return value is not None and value > _GLUCOSE_EXERCISE_ABOVE
-
-
 def _exercise_metric_rows(
-    tags: list[str],
-    user_text: str,
     metrics: dict | None = None,
 ) -> list[tuple[str, str, str]]:
-    """运动场景附给模型的指标。没有对应事实就不附，避免空喊控糖或体重。"""
-    rows: list[tuple[str, str, str]] = []
-    if _glucose_for_exercise(tags, user_text, metrics):
-        rows.append(("blood_glucose", "血糖", "mmol/L"))
-    if utterance_asks_weight(user_text) or _tag_matches(tags, _WEIGHT_GOAL):
-        rows.append(("weight", "体重", "kg"))
-    if _tag_matches(tags, _BP_CONDITION) or _has_reading(metrics, "blood_pressure"):
-        rows.append(("blood_pressure", "血压", "mmHg"))
-    return rows
+    """档案里实际有的读数。没有记录就不附，也不按高低筛选。"""
+    return [
+        (key, label, unit)
+        for key, label, unit in _EXERCISE_METRICS
+        if _has_reading(metrics, key)
+    ]
 
 
 def profile_focus_lines(
@@ -202,7 +155,11 @@ def profile_focus_lines(
     health: dict | None = None,
     user_text: str = "",
 ) -> list[str]:
-    """运动图用的档案事实。只留原样标签、用得上的指标和用药红线，不写该怎么练。"""
+    """运动图用的档案事实。标签和已有读数原样留下，不写该怎么练，也不评判高低。
+
+    user_text 不在这里筛读数。这一轮原话由运动 payload 的 user_utterance 另给，
+    作为第二句的依据之一。参数留着，是为了旧的关键字调用还能对上。
+    """
     tags = [str(t) for t in (tags or []) if t]
     meds = [str(m) for m in (meds or []) if m]
     health = health or {}
@@ -210,19 +167,19 @@ def profile_focus_lines(
     lines: list[str] = []
     if tags:
         lines.append("标签 " + "、".join(tags))
-    for key, label, unit in _exercise_metric_rows(tags, user_text, metrics):
+    for key, label, unit in _exercise_metric_rows(metrics):
         fact = _dated_reading(label, metrics.get(key) or {}, default_unit=unit)
         # 「高血压」里含「血压」，不能因此把读数行丢掉。只跳过已经写过的同一条指标。
         if fact and not any(x.startswith(f"{label} ") for x in lines):
             lines.append(fact)
-    # 用药红线留在读数后面。多附一条血糖时也不要把它截掉。
+    # 用药红线留在读数后面。多附一条记录时也不要把它截掉。
     if meds:
         lines.append("有在服药物：只给饮食生活方式建议，不评价、不调整用药")
     return lines[:6]
 
 
 def recent_exercise_lines(health: dict | None, *, limit: int = 3) -> list[str]:
-    """更早的运动记录，供和这次比较。不把同一行里的血糖数字带进来。"""
+    """更早的运动记录，供和这次比较。同行的指标数字不带进来。"""
     health = health or {}
     out: list[str] = []
 
@@ -524,7 +481,7 @@ def render_critique_text(
     scene = scene if scene in ("meal", "exercise", "other") else "meal"
     if scene == "exercise":
         # 图上活动是第一句。overall 是强度/负荷，有 items 时也不能丢掉。
-        # tip 可以空；这里不补「有助于控糖」这类话。
+        # tip 可以空；这里不补「有助于…」这类话。
         seen = _join_items(items)
         parts: list[str] = []
         if logged:
@@ -777,18 +734,17 @@ def _meal_profile_facts(
 _EXERCISE_FRAMEWORK = (
     "只填 JSON 的 items、overall、kcal、tip。"
     "先评这次活动：items 保留图上关键数字（距离、时长、功率、配速、爬升、训练负荷），没有的不要编。"
-    "overall 用这些看得见的数字写一句这次的强度或负荷；看不清就用空字符串。"
-    "overall 不要写成「有助于控制血糖」或「有助于控制体重」。"
-    "tip 是可有可无的第二句，没有依据就用空字符串。"
-    "依据可以是：goal_hooks 里客户自己设过的训练、减重减脂或控糖目标；"
-    "recent_exercise 里能对上的更早一次运动（比距离、时长或负荷）；"
-    "user_utterance 这一轮在问血糖、控糖、体重或减脂；"
-    "以及 profile_focus 里已经写明、和这次运动有关的档案事实"
-    "（糖尿病、糖尿病前期或控糖相关标签，和附上的血糖读数；高血压标签或血压读数；减重减脂目标配上的体重）。"
-    "写 tip 要点出档案里的指标名和数字，有记录日就写记录日，再落到这次的距离、功率、配速、爬升或训练负荷上。"
-    "profile_focus 里没有的血糖、血压或体重不要提，也不要编数字。"
-    "不要新下诊断，不要把读数说成偏高、超标、正常、危险或达标。"
-    "不要写「有助于控制血糖和体重」或任何没有点出档案事实的同类空话。"
+    "overall 只用这些看得见的数字写一句这次的强度或负荷；看不清就用空字符串。"
+    "overall 不要写成空泛的「有助于…」。"
+    "tip 是可有可无的第二句。任何建议都要有依据，没有依据就用空字符串。"
+    "依据只能是已经给到的事实：profile_focus 里的标签或指标，"
+    "goal_hooks 里客户自己设过的目标，recent_exercise 里能对上的更早一次运动，"
+    "或 user_utterance 这一轮自己问到的事。"
+    "写了就要点出那条事实：标签写原文；指标写名称、数字，有记录日就写记录日。"
+    "再落到这次的距离、时长、功率、配速、爬升或训练负荷上。"
+    "有事实也不必硬写；接不上这次活动的数字就留空。"
+    "档案里没有的数字不要编。不要新下诊断，不要把读数说成偏高、超标、正常、危险或达标。"
+    "不要写「有助于…」这种没有点出具体事实的空话，血糖、体重、血压或笼统的健康都一样。"
 )
 
 
@@ -812,7 +768,7 @@ def build_critique_user_payload(
         focus = profile_focus_lines(
             tags=tag_list, meds=meds, health=health, user_text=user_text)
         metrics = (health or {}).get("metrics") or {}
-        rows = _exercise_metric_rows(tag_list, user_text, metrics)
+        rows = _exercise_metric_rows(metrics)
         hint = _metric_hint(health, keys=[(key, label) for key, label, _unit in rows])
     else:
         focus = profile_focus_lines(tags=tag_list, meds=meds, health=health)
@@ -901,9 +857,9 @@ EXERCISE_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的运动�
 代码会先写一句记下了什么，再接 overall、tip。先让人看出这次活动本身。算上记下的那句，全文大约 2～4 句。每句短。
 
 - items：图上看得见的活动，保留关键数字（距离、时长、功率、配速、爬升、训练负荷，图上有才写）。没有就 []。不要编没看到的组数、重量、时长、功率或消耗。
-- overall：有看得见的数字时写一句，读这次活动的强度或负荷，只用图上的功率、配速、爬升、训练负荷、时长或距离。看不清或没有数字就用空字符串。不要加小标题。不要把这句写成「有助于控制血糖」或「有助于控制体重」。
+- overall：有看得见的数字时写一句，读这次活动的强度或负荷，只用图上的功率、配速、爬升、训练负荷、时长或距离。看不清或没有数字就用空字符串。不要加小标题。不要把这句写成空泛的「有助于…」。
 - kcal：图上写了消耗才填，否则用空字符串。不要编。
-- tip：评完这次活动之后可以再写一句，但只有和这次运动有关的档案依据时才写，否则用空字符串。依据可以是：goal_hooks 里客户设过的训练、减重减脂或控糖目标；recent_exercise 里能对上的更早一次运动；user_utterance 这一轮在问血糖、控糖、体重或减脂；以及 profile_focus 里已经写明的事实——糖尿病、糖尿病前期或控糖相关标签，和附上的血糖读数；高血压标签或血压读数；减重减脂目标配上的体重。血糖、血压、体重可以写，但要点出档案里的指标名和数字，有记录日就写记录日，并落到这次的距离、功率、配速、爬升或训练负荷上。有日期的读数优先于空泛的「有助于」。profile_focus 里没有的指标不要提，也不要编数字。不要新下诊断，不要把读数说成偏高、超标、正常、危险或达标。不要写「有助于控制血糖和体重」或任何没有点出档案事实的同类空话。不要列清单。
+- tip：评完这次活动之后可以再写一句。任何建议都要有依据，否则用空字符串。依据只能是已经给到的事实：profile_focus 里的标签或指标，goal_hooks 里客户自己设过的目标，recent_exercise 里能对上的更早一次运动，或 user_utterance 这一轮自己问到的事。写了就要点出那条事实：标签写原文；指标写名称、数字，有记录日就写记录日，并落到这次的距离、时长、功率、配速、爬升或训练负荷上。有事实也不必硬写，接不上这次活动的数字就留空。档案里没有的数字不要编。不要新下诊断，不要把读数说成偏高、超标、正常、危险或达标。不要写「有助于…」这种没有点出具体事实的空话，血糖、体重、血压或笼统的健康都一样。不要列清单。
 
 没有依据就留空，不要硬编。
 followup 为 true 时不要写「已记下」。
