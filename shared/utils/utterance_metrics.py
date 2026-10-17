@@ -173,6 +173,15 @@ def _number_is_duration(text: str, match: re.Match, group: int = 1) -> bool:
     return bool(_TIME_UNIT_TAIL.match(text[end:end + 6]))
 
 
+def _slash_pair_is_workout(text: str, match: re.Match) -> bool:
+    """运动截图里的「1:30:41 / 149W」不是血压。120/80、190/130 仍算。"""
+    start = match.start(1)
+    if start > 0 and text[start - 1] == ":":
+        return True
+    tail = text[match.end(2):match.end(2) + 4]
+    return re.match(r"\s*[Ww](?![A-Za-z])", tail) is not None
+
+
 _GLUCOSE_DELTA = re.compile(
     r"(?:均值|环比|较|相比|差值|变化|波动|\+|＋|−|－|-)"
 )
@@ -463,7 +472,7 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
                     _glucose_context_at(text, match.start(1))))
 
     for match in re.finditer(r"(\d{2,3})\s*[/／]\s*(\d{2,3})", text):
-        if _number_is_duration(text, match, 1):
+        if _number_is_duration(text, match, 1) or _slash_pair_is_workout(text, match):
             continue
         _add_span(found, spans, match.start(1), match.end(1), ExplicitMetric(
             "blood_pressure_sys", float(match.group(1)), "mmHg"))

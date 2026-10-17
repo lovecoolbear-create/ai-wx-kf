@@ -105,7 +105,7 @@ def build_health_book(records: Iterable[Any], shadow: dict | None = None, *,
             if not isinstance(e, dict):
                 continue
             bits = [str(e.get("activity") or "运动")]
-            for k in ("distance_text", "duration_text"):
+            for k in ("distance_text", "duration_text", "measured_at"):
                 if e.get(k):
                     bits.append(str(e[k]))
             exercise.append({"at": at, "time": _cst_label(at), "text": " · ".join(bits)})

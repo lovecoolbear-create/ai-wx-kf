@@ -357,8 +357,10 @@ def build_health_context(profile, records: list, plan=None,
         for e in (getattr(r, "exercise", None) or []):
             act = (e.get("activity") or "").strip()
             feel = (e.get("feeling") or "").strip()
-            if act and feel:
-                parts.append(f"运动:{act}（{feel}）")
+            when = (e.get("measured_at") or "").strip()
+            notes = "，".join(bit for bit in (when, feel) if bit)
+            if act and notes:
+                parts.append(f"运动:{act}（{notes}）")
             elif act:
                 parts.append(f"运动:{act}")
         if adh:

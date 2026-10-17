@@ -2132,9 +2132,7 @@ class KfPipeline:
 
             pending_c = self._pending_confirm.pop(key, None)
             if pending_c is not None and not redline_now:
-                from shared.schemas.understanding import (
-                    DietItem, ExerciseItem, ExtractedData,
-                )
+                from shared.schemas.understanding import DietItem, ExtractedData
                 decision = confirm_decision(text)
                 # 餐图/运动图：明确说「分析完记下/下次直接记下」才视为确认记账。
                 # 2026-10-11 🔴-2：疑问句式（这个汤怎么样）一律不视为确认，
@@ -2145,6 +2143,12 @@ class KfPipeline:
                         and (explicit_confirm_combo(text)
                              or wants_photo_auto(text))):
                     decision = "yes"
+                if (decision is None
+                        and pending_c.get("kind") == "exercise"
+                        and not looks_like_question(text)):
+                    from shared.utils.exercise_log import wants_exercise_archive
+                    if wants_exercise_archive(text):
+                        decision = "yes"
                 if decision == "yes":
                     kind = pending_c.get("kind")
                     # 挂起的是别人的餐：不能落进当前客户健康本，也不能说已记下。
@@ -2157,11 +2161,11 @@ class KfPipeline:
                     self._maybe_enable_photo_auto(clients, profile, text)
                     # 点评已在发图时给出；确认后只记账，短回执
                     if kind == "exercise":
-                        act = pending_c.get("activity") or "运动"
-                        guessed = infer_exercise(user_text_only(texts) or text)
-                        if guessed:
-                            act = guessed[0].activity
-                        ex = ExtractedData(exercise=[ExerciseItem(activity=act)])
+                        from shared.utils.exercise_log import (
+                            exercise_log_label, item_from_pending,
+                        )
+                        item = item_from_pending(pending_c, user_line or text)
+                        ex = ExtractedData(exercise=[item])
                         records.save_input(
                             client_id=profile.id,
                             raw_text=pending_c.get("raw_text") or text,
@@ -2172,7 +2176,8 @@ class KfPipeline:
                         )
                         reply = (sm.CONFIRM_LOG_DONE_SHORT
                                  if pending_c.get("analyzed")
-                                 else sm.CONFIRM_LOG_DONE.format(label=act))
+                                 else sm.CONFIRM_LOG_DONE.format(
+                                     label=exercise_log_label(item)))
                     else:
                         item = pending_c.get("diet_item") or "饮食"
                         foods = pending_c.get("diet_foods") or None
@@ -2302,6 +2307,13 @@ class KfPipeline:
                                gate_action="clarify_followup")
                     logger.info("澄清续接不打转 -> %s", external_userid[:8])
                     return follow
+                archived = self._archive_prior_exercise(
+                    history, user_line, profile, records, msgid, texts)
+                if archived:
+                    msglog.log(open_kfid, external_userid, "out", archived,
+                               gate_action="exercise_archive")
+                    logger.info("运动档案补记 -> %s", external_userid[:8])
+                    return archived
             from shared.utils.portrait import build_portrait_facts
             portrait = build_portrait_facts(
                 client, health,
@@ -2419,11 +2431,18 @@ class KfPipeline:
                             ask = (critique.rstrip()
                                    + sm.PHOTO_EXERCISE_ASK_TAIL.format(
                                        activity=act))
-                            self._pending_confirm[key] = {
+                            from shared.utils.exercise_log import (
+                                pending_measure_fields,
+                            )
+                            pending_ex = {
                                 "kind": "exercise", "activity": act,
                                 "raw_text": text, "msgid": msgid,
                                 "analyzed": True,
                             }
+                            pending_ex.update(pending_measure_fields(
+                                "\n".join(image_lines(texts)),
+                                user_text_only(texts)))
+                            self._pending_confirm[key] = pending_ex
                         elif desc_suggests_diet(texts):
                             hint = diet_hint_from_texts(texts)
                             named = _diet_from_texts(texts, hint)
@@ -2493,6 +2512,7 @@ class KfPipeline:
 
             # 配图 +「我今天的早餐」等：明确饮食打卡 + 档案向 211 点评
             # 2026-10-11 🔴-3：咨询问句（晚饭吃什么好）不强制打卡，走正常链路
+            exercise_caption_logged = False
             if (result.output is not None
                     and image_lines(texts)
                     and is_meal_log_caption(texts)
@@ -2517,6 +2537,38 @@ class KfPipeline:
                 })
                 logger.info("餐次配图强制饮食打卡 -> %s %s",
                             external_userid[:8], label)
+
+            # 「这是我前天的运动」配运动图：与餐次配文一样直接记账。
+            # 距离/时长取图，发生日取「前天」。没写库之前点评不得说已记下。
+            from shared.utils.exercise_log import (
+                exercise_item_from_sources, is_exercise_log_caption,
+            )
+            if (result.output is not None
+                    and image_lines(texts)
+                    and not is_meal_log_caption(texts)
+                    and is_exercise_log_caption(texts)
+                    and desc_suggests_exercise(texts)
+                    and not is_photo_opinion_ask(texts)):
+                from shared.schemas.understanding import ExtractedData
+                seen = "\n".join(image_lines(texts))
+                item = exercise_item_from_sources(seen, user_text_only(texts))
+                if item is not None:
+                    draft = self._compose_photo_critique(
+                        critique_image_text(texts) or item.activity,
+                        profile, health, logged=True, scene="exercise")
+                    result.output = result.output.model_copy(update={
+                        "intent": Intent.INPUT,
+                        "qa_subtype": None,
+                        "extracted_data": ExtractedData(exercise=[item]),
+                        "clarification_needed": False,
+                        "clarification_question": None,
+                        "draft_reply": draft,
+                        "risk_flags": ["NONE"],
+                    })
+                    exercise_caption_logged = True
+                    logger.info("运动配图明确记账 -> %s %s %s",
+                                external_userid[:8], item.activity,
+                                item.measured_at or "-")
 
             if (result.output is not None
                     and is_image_only_batch(texts)
@@ -2553,13 +2605,20 @@ class KfPipeline:
                     result.output.qa_subtype = None
                     result.output.draft_reply = reply
                     if not redline_now:
-                        self._pending_confirm[key] = {
+                        from shared.utils.exercise_log import (
+                            pending_measure_fields,
+                        )
+                        pending_ex = {
                             "kind": "exercise",
                             "activity": act,
                             "raw_text": text,
                             "msgid": msgid,
                             "analyzed": True,
                         }
+                        pending_ex.update(pending_measure_fields(
+                            "\n".join(image_lines(texts)),
+                            user_text_only(texts)))
+                        self._pending_confirm[key] = pending_ex
                         msglog.log(open_kfid, external_userid, "out", reply,
                                    gate_action="photo_ex_analyze_ask")
                         logger.info("运动图先分析再问记 -> %s %s",
@@ -2647,6 +2706,7 @@ class KfPipeline:
                     if _foods:
                         row.foods = _foods
             if (result.output is not None
+                    and not exercise_caption_logged
                     and image_lines(texts)
                     and desc_suggests_exercise(texts)
                     and result.output.extracted_data.exercise
@@ -3165,6 +3225,50 @@ class KfPipeline:
             return out_text
         finally:
             session.close()
+
+    def _archive_prior_exercise(
+        self, history, user_text: str, profile, records, msgid: str,
+        texts: list[str],
+    ) -> str | None:
+        """「记在我的运动档案里」绑到上一张运动图，写库之后才说已记下。
+
+        已经有同一条（活动+距离）就说明在档案里，不再写第二条，也不再说已记下。
+        没有运动图则不编记录，交给后面的声称剥离。
+        """
+        from shared.constants import service_messages as sm
+        from shared.schemas.understanding import ExtractedData
+        from shared.utils.exercise_log import (
+            ALREADY_IN_ARCHIVE, exercise_item_from_sources, exercise_log_label,
+            find_saved_exercise, prior_exercise_from_history,
+            wants_exercise_archive,
+        )
+        from shared.utils.photo_intent import (
+            desc_suggests_exercise, image_lines, user_text_only,
+        )
+
+        if not wants_exercise_archive(user_text):
+            return None
+        item = None
+        raw = ""
+        if image_lines(texts) and desc_suggests_exercise(texts):
+            raw = "\n".join(image_lines(texts))
+            item = exercise_item_from_sources(
+                raw, user_text_only(texts) or user_text)
+        if item is None:
+            item, raw = prior_exercise_from_history(history, user_text)
+        if item is None:
+            return None
+        if find_saved_exercise(records, profile.id, item) is not None:
+            return ALREADY_IN_ARCHIVE
+        records.save_input(
+            client_id=profile.id,
+            raw_text=raw or user_text,
+            extracted=ExtractedData(exercise=[item]),
+            normalized_metrics=[],
+            confidence=0.85,
+            msgid=msgid or "",
+        )
+        return sm.CONFIRM_LOG_DONE.format(label=exercise_log_label(item))
 
     def _resolve_clarify_followup(
         self, history, user_text: str, profile, records, msgid: str,

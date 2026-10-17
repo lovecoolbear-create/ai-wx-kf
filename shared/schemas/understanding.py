@@ -106,9 +106,11 @@ class ExerciseItem(BaseModel):
     """单条运动记录（轻量）：类型 + 时长/距离原文，不做卡路里估算"""
 
     activity: str  # 骑车/跑步/游泳/走路/徒步/瑜伽/力量训练/球类/跳绳/运动…
-    duration_text: Optional[str] = None  # 原文时长，如「40分钟」「1小时」
+    duration_text: Optional[str] = None  # 原文时长，如「40分钟」「1小时」「1:30:41」
     distance_text: Optional[str] = None  # 原文距离，如「八十多公里」「5km」
     feeling: Optional[str] = None  # 可选主观感受
+    # 客户说的发生日（北京时间 YYYY-MM-DD）。没说则空，展示用记下时间。
+    measured_at: Optional[str] = None
 
 
 class AdherenceStatus(str, Enum):
