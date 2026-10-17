@@ -38,17 +38,21 @@ def test_diet_photo_auto_pref_roundtrip():
 
 
 def test_profile_focus_diabetes():
-    """病情标签加上窗口里的血糖数字，运动档案焦点不因此附上读数。"""
+    """糖尿病相关标签配上血糖读数时，运动档案附上这条原样数字，不另写方子。"""
     lines = profile_focus_lines(
         tags=["糖尿病前期"],
-        meds=[],
+        meds=["二甲双胍"],
         health={"metrics": {"blood_glucose": {
-            "latest": "6.8", "unit": "mmol/L"}}},
+            "latest": "6.8", "unit": "mmol/L", "latest_on": "2026-09-30"}}},
     )
     blob = " ".join(lines)
     assert "糖尿病前期" in blob
-    assert "6.8" not in blob
-    assert "血糖" not in blob
+    assert "6.8" in blob
+    assert "血糖" in blob
+    assert "2026-09-30" in blob
+    assert "近期" not in blob
+    assert "不调整用药" in blob
+    assert "油脂" not in blob
 
 
 def test_weight_only_focus_does_not_mention_oil():
@@ -596,9 +600,11 @@ def test_stale_glucose_is_dated_not_called_recent():
         health=health,
     )
     joined = " ".join(lines)
-    assert "6.8" not in joined
-    assert "血糖" not in joined
-    # 客户自己设了控糖，读数可以附上，但必须带记录日，不能叫成近期。
+    assert "6.8" in joined
+    assert "血糖" in joined
+    assert "2026-09-30" in joined
+    assert "近期" not in joined
+    # 客户自己设了控糖，读数同样附上，但必须带记录日，不能叫成近期。
     goal = profile_focus_lines(tags=["控糖"], health=health)
     goal_blob = " ".join(goal)
     assert "6.8" in goal_blob
@@ -643,48 +649,149 @@ def test_exercise_render_keeps_overall_and_optional_tip():
     assert "控制血糖" not in via_model
 
 
-def test_exercise_profile_focus_omits_glucose_by_default():
-    """旧血糖数字本身不进运动 payload。餐评仍保留饮食相关读数。"""
+def test_exercise_profile_focus_omits_unrelated_glucose():
+    """没有相关标签、读数也未高出参考上限时，不把血糖塞进运动 payload。餐评仍保留。"""
+    health = {
+        "as_of": "2026-10-17",
+        "metrics": {
+            "blood_glucose": {
+                "latest": "5.2", "unit": "mmol/L", "latest_on": "2026-09-30",
+            },
+            "weight": {"latest": "80", "unit": "kg"},
+            "blood_pressure": {"latest": "130/80", "unit": "mmHg"},
+        },
+        "recent_timeline": ["2026-10-01 运动:骑行 20公里；血糖5.2"],
+    }
+    lines = profile_focus_lines(tags=[], health=health)
+    blob = " ".join(lines)
+    assert "5.2" not in blob
+    assert "血糖" not in blob
+    assert "体重" not in blob
+    assert "130/80" in blob
+    payload = build_critique_user_payload(
+        "晨间骑行 34.07公里",
+        tags=[],
+        health=health,
+        scene="exercise",
+        user_text="记下这次骑行",
+    )
+    focus = "\n".join(payload["profile_focus"])
+    assert "5.2" not in focus
+    assert "血糖" not in focus
+    assert "体重" not in focus
+    assert "5.2" not in payload["recent_metrics_hint"]
+    assert "血糖" not in payload["recent_metrics_hint"]
+    assert "130/80" in payload["recent_metrics_hint"]
+    assert payload["goal_hooks"] == []
+    assert payload["recent_exercise"] == ["2026-10-01 骑行 20公里"]
+    assert "5.2" not in " ".join(payload["recent_exercise"])
+    guidance = critique_system_prompt("exercise") + "\n" + payload["framework"]
+    assert "空字符串" in guidance
+    assert "没有的指标不要提" in guidance or "profile_focus 里没有" in guidance
+    meal = build_critique_user_payload(
+        "米饭", tags=["糖尿病前期"], health=health, scene="meal",
+    )
+    assert "5.2" in "\n".join(meal["profile_focus"])
+    assert "goal_hooks" not in meal
+
+
+def test_exercise_diabetes_tag_brings_dated_glucose():
+    """糖尿病标签加有日期的血糖，可以进运动档案，tip 只能按这条事实写。"""
     health = {
         "as_of": "2026-10-17",
         "metrics": {
             "blood_glucose": {
                 "latest": "6.8", "unit": "mmol/L", "latest_on": "2026-09-30",
             },
-            "weight": {"latest": "80", "unit": "kg"},
-            "blood_pressure": {"latest": "130/80", "unit": "mmHg"},
         },
-        "recent_timeline": ["2026-10-01 运动:骑行 20公里；血糖6.8"],
     }
-    lines = profile_focus_lines(tags=["糖尿病前期"], health=health)
-    blob = " ".join(lines)
-    assert "糖尿病前期" in blob
-    assert "6.8" not in blob
-    assert "血糖" not in blob
-    assert "体重" not in blob
-    assert "130/80" in blob
     payload = build_critique_user_payload(
-        "晨间骑行 34.07公里",
+        "晨间骑行 34.07公里，平均功率 86瓦，训练负荷 53",
         tags=["糖尿病前期"],
+        meds=["二甲双胍"],
         health=health,
         scene="exercise",
         user_text="记下这次骑行",
     )
     focus = "\n".join(payload["profile_focus"])
-    assert "6.8" not in focus
-    assert "血糖" not in focus
-    assert "体重" not in focus
-    assert "6.8" not in payload["recent_metrics_hint"]
-    assert "血糖" not in payload["recent_metrics_hint"]
-    assert "130/80" in payload["recent_metrics_hint"]
+    assert "糖尿病前期" in focus
+    assert "血糖" in focus
+    assert "6.8" in focus
+    assert "2026-09-30" in focus
+    assert "近期" not in focus
+    assert "不调整用药" in focus
     assert payload["goal_hooks"] == []
-    assert payload["recent_exercise"] == ["2026-10-01 骑行 20公里"]
-    assert "6.8" not in " ".join(payload["recent_exercise"])
-    meal = build_critique_user_payload(
-        "米饭", tags=["糖尿病前期"], health=health, scene="meal",
+    assert "6.8" in payload["recent_metrics_hint"]
+    assert "2026-09-30" in payload["recent_metrics_hint"]
+    guidance = critique_system_prompt("exercise") + "\n" + payload["framework"]
+    assert "血糖读数" in guidance
+    assert "记录日" in guidance
+    assert "糖尿病前期" in guidance
+    assert "功率" in guidance and "训练负荷" in guidance
+    assert "可以写" in guidance
+    assert "不要写「有助于控制血糖和体重」" in guidance
+    assert "不要新下诊断" in guidance
+    assert "疾病标签不算" not in guidance
+    assert critique_system_prompt("meal") == PHOTO_CRITIQUE_SYSTEM
+
+
+def test_exercise_elevated_glucose_without_tag_is_included():
+    """没有病情标签时，高出参考上限的血糖才附上；上限以内的不附。"""
+    high = profile_focus_lines(
+        tags=[],
+        health={"metrics": {"blood_glucose": {
+            "latest": "7.2", "unit": "mmol/L", "latest_on": "2026-10-01",
+        }}},
     )
-    assert "6.8" in "\n".join(meal["profile_focus"])
-    assert "goal_hooks" not in meal
+    high_blob = " ".join(high)
+    assert "7.2" in high_blob
+    assert "血糖" in high_blob
+    assert "2026-10-01" in high_blob
+    borderline = profile_focus_lines(
+        tags=[],
+        health={"metrics": {"blood_glucose": {"latest": "6.1", "unit": "mmol/L"}}},
+    )
+    assert "6.1" not in " ".join(borderline)
+    assert "血糖" not in " ".join(borderline)
+    ordinary = profile_focus_lines(
+        tags=[],
+        health={"metrics": {"blood_glucose": {"latest": "5.4", "unit": "mmol/L"}}},
+    )
+    assert "5.4" not in " ".join(ordinary)
+    assert "血糖" not in " ".join(ordinary)
+    # 标签本身就够：读数在参考范围内，糖尿病档案仍然要看见这条数字。
+    tagged = profile_focus_lines(
+        tags=["2型糖尿病"],
+        health={"metrics": {"blood_glucose": {
+            "latest": "5.4", "unit": "mmol/L", "latest_on": "2026-10-02",
+        }}},
+    )
+    tagged_blob = " ".join(tagged)
+    assert "2型糖尿病" in tagged_blob
+    assert "5.4" in tagged_blob
+    assert "2026-10-02" in tagged_blob
+    # 「高血糖」里含「血糖」，读数行仍要留下。
+    named = profile_focus_lines(
+        tags=["高血糖"],
+        health={"metrics": {"blood_glucose": {
+            "latest": "8.1", "unit": "mmol/L", "latest_on": "2026-10-04",
+        }}},
+    )
+    named_blob = " ".join(named)
+    assert "高血糖" in named_blob
+    assert "8.1" in named_blob
+    assert "2026-10-04" in named_blob
+    pressure = profile_focus_lines(
+        tags=["高血压"],
+        health={"metrics": {"blood_pressure": {
+            "latest": "145/92", "unit": "mmHg", "latest_on": "2026-10-03",
+        }}},
+    )
+    pressure_blob = " ".join(pressure)
+    assert "高血压" in pressure_blob
+    assert "145/92" in pressure_blob
+    assert "2026-10-03" in pressure_blob
+    assert "血糖" not in pressure_blob
 
 
 def test_exercise_tip_guidance_does_not_require_glucose_hook():
@@ -702,6 +809,11 @@ def test_exercise_tip_guidance_does_not_require_glucose_hook():
     assert "用这一句接到那个事实" not in guidance
     assert "profile_focus 里有控糖" not in guidance
     assert "有助于控制血糖和体重" in guidance
+    assert "不要写「有助于控制血糖和体重」" in guidance
+    assert "血糖读数" in guidance
+    assert "血压读数" in guidance
+    assert "体重" in guidance
+    assert "记录日" in guidance
     assert "空字符串" in guidance
     assert "goal_hooks" in guidance
     assert "recent_exercise" in guidance
@@ -718,14 +830,14 @@ def test_exercise_tip_guidance_does_not_require_glucose_hook():
 def test_exercise_ask_or_weight_goal_selects_archive_facts():
     health = {"metrics": {
         "blood_glucose": {
-            "latest": "6.8", "unit": "mmol/L", "latest_on": "2026-09-30",
+            "latest": "5.2", "unit": "mmol/L", "latest_on": "2026-09-30",
         },
         "weight": {"latest": "80", "unit": "kg"},
     }}
     asked = build_critique_user_payload(
         "骑行", scene="exercise", user_text="这次对控糖有帮助吗", health=health,
     )
-    assert "6.8" in "\n".join(asked["profile_focus"])
+    assert "5.2" in "\n".join(asked["profile_focus"])
     assert "80" not in "\n".join(asked["profile_focus"])
     assert "控糖" in asked["user_utterance"]
     assert asked["goal_hooks"] == []
@@ -734,12 +846,12 @@ def test_exercise_ask_or_weight_goal_selects_archive_facts():
     )
     assert fat["goal_hooks"] == ["减脂"]
     assert "80" in "\n".join(fat["profile_focus"])
-    assert "6.8" not in "\n".join(fat["profile_focus"])
+    assert "5.2" not in "\n".join(fat["profile_focus"])
     number_only = build_critique_user_payload(
         "骑行", scene="exercise", tags=[], user_text="晨间骑行", health=health,
     )
     hint = number_only["recent_metrics_hint"]
-    assert "6.8" not in hint
+    assert "5.2" not in hint
     assert "80" not in hint
     assert "暂无" not in hint
 
@@ -765,14 +877,14 @@ def test_exercise_critique_sends_split_prompt(monkeypatch):
         "晨间骑行截图",
         scene="exercise",
         user_text="记下这次骑行",
-        health={"metrics": {"blood_glucose": {"latest": "6.8", "unit": "mmol/L"}}},
+        health={"metrics": {"blood_glucose": {"latest": "5.2", "unit": "mmol/L"}}},
     )
     assert len(seen) == 1
     system = seen[0]["messages"][0]["content"]
     assert system == critique_system_prompt("exercise")
     assert "用这一句接到那个事实" not in system
     user = json.loads(seen[0]["messages"][1]["content"])
-    assert "6.8" not in "\n".join(user["profile_focus"])
+    assert "5.2" not in "\n".join(user["profile_focus"])
     assert "记下这次骑行" in user["user_utterance"]
     assert "34.07" in text
     assert "强度中等" in text
