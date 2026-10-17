@@ -9,6 +9,7 @@ from shared.utils.meal_correction import foods_from_critique
 from shared.utils.meal_critique import (
     PHOTO_CRITIQUE_SYSTEM,
     build_critique_user_payload,
+    critique_system_prompt,
     critique_text_from_model,
     diet_photo_auto_enabled, photo_auto_enabled, profile_focus_lines,
     render_critique_text,
@@ -37,18 +38,28 @@ def test_diet_photo_auto_pref_roundtrip():
 
 
 def test_profile_focus_diabetes():
+    """病情标签加上窗口里的血糖数字，运动档案焦点不因此附上读数。"""
     lines = profile_focus_lines(
         tags=["糖尿病前期"],
         meds=[],
         health={"metrics": {"blood_glucose": {
             "latest": "6.8", "unit": "mmol/L"}}},
     )
-    assert any("血糖" in x or "餐后" in x for x in lines)
+    blob = " ".join(lines)
+    assert "糖尿病前期" in blob
+    assert "6.8" not in blob
+    assert "血糖" not in blob
 
 
 def test_weight_only_focus_does_not_mention_oil():
-    lines = profile_focus_lines(
+    """没设体重目标时不附体重；设了减重才附数字，仍然不写油脂方子。"""
+    bare = profile_focus_lines(
         tags=[],
+        health={"metrics": {"weight": {"latest": "80"}}},
+    )
+    assert "80" not in " ".join(bare)
+    lines = profile_focus_lines(
+        tags=["减重"],
         health={"metrics": {"weight": {"latest": "80"}}},
     )
     blob = " ".join(lines)
@@ -585,6 +596,187 @@ def test_stale_glucose_is_dated_not_called_recent():
         health=health,
     )
     joined = " ".join(lines)
-    assert "2026-09-30" in joined
-    assert "近期" not in joined
-    assert "少油" not in joined and "主食" not in joined
+    assert "6.8" not in joined
+    assert "血糖" not in joined
+    # 客户自己设了控糖，读数可以附上，但必须带记录日，不能叫成近期。
+    goal = profile_focus_lines(tags=["控糖"], health=health)
+    goal_blob = " ".join(goal)
+    assert "6.8" in goal_blob
+    assert "2026-09-30" in goal_blob
+    assert "近期" not in goal_blob
+    assert "少油" not in goal_blob and "主食" not in goal_blob
+
+
+def test_exercise_render_keeps_overall_and_optional_tip():
+    """运动回执要留下强度这句；有依据的第二句也留，没有就不编。"""
+    text = render_critique_text(
+        items=["晨间骑行 34.07公里，1:33:54，平均功率 86瓦，训练负荷 53"],
+        overall="平均功率 86 瓦、训练负荷 53，这次是中等强度。",
+        tip="",
+        logged=True,
+        scene="exercise",
+    )
+    assert text.startswith("已记下这次运动。")
+    assert "34.07" in text
+    assert "中等强度" in text
+    assert "控制血糖" not in text
+    assert "体重" not in text
+    compared = render_critique_text(
+        items=["晨间骑行 34.07公里"],
+        overall="平均功率 86 瓦，训练负荷 53，强度中等。",
+        tip="上次 10 月 1 日是 20 公里，这次距离更长。",
+        logged=True,
+        scene="exercise",
+    )
+    assert "34.07" in compared
+    assert "强度中等" in compared
+    assert "20 公里" in compared
+    raw = json.dumps({
+        "items": ["晨间骑行 34.07公里，平均功率 86瓦"],
+        "overall": "训练负荷 53，这次强度中等。",
+        "kcal": "",
+        "tip": "",
+    }, ensure_ascii=False)
+    via_model = critique_text_from_model(raw, logged=True, scene="exercise")
+    assert "34.07" in via_model
+    assert "训练负荷 53" in via_model
+    assert "控制血糖" not in via_model
+
+
+def test_exercise_profile_focus_omits_glucose_by_default():
+    """旧血糖数字本身不进运动 payload。餐评仍保留饮食相关读数。"""
+    health = {
+        "as_of": "2026-10-17",
+        "metrics": {
+            "blood_glucose": {
+                "latest": "6.8", "unit": "mmol/L", "latest_on": "2026-09-30",
+            },
+            "weight": {"latest": "80", "unit": "kg"},
+            "blood_pressure": {"latest": "130/80", "unit": "mmHg"},
+        },
+        "recent_timeline": ["2026-10-01 运动:骑行 20公里；血糖6.8"],
+    }
+    lines = profile_focus_lines(tags=["糖尿病前期"], health=health)
+    blob = " ".join(lines)
+    assert "糖尿病前期" in blob
+    assert "6.8" not in blob
+    assert "血糖" not in blob
+    assert "体重" not in blob
+    assert "130/80" in blob
+    payload = build_critique_user_payload(
+        "晨间骑行 34.07公里",
+        tags=["糖尿病前期"],
+        health=health,
+        scene="exercise",
+        user_text="记下这次骑行",
+    )
+    focus = "\n".join(payload["profile_focus"])
+    assert "6.8" not in focus
+    assert "血糖" not in focus
+    assert "体重" not in focus
+    assert "6.8" not in payload["recent_metrics_hint"]
+    assert "血糖" not in payload["recent_metrics_hint"]
+    assert "130/80" in payload["recent_metrics_hint"]
+    assert payload["goal_hooks"] == []
+    assert payload["recent_exercise"] == ["2026-10-01 骑行 20公里"]
+    assert "6.8" not in " ".join(payload["recent_exercise"])
+    meal = build_critique_user_payload(
+        "米饭", tags=["糖尿病前期"], health=health, scene="meal",
+    )
+    assert "6.8" in "\n".join(meal["profile_focus"])
+    assert "goal_hooks" not in meal
+
+
+def test_exercise_tip_guidance_does_not_require_glucose_hook():
+    """运动 tip 不要求接到控糖。有目标才可以写第二句，空话仍然禁止。"""
+    payload = build_critique_user_payload(
+        "晨间骑行 34.07公里 功率 86瓦",
+        tags=["控糖", "减重"],
+        health={"metrics": {
+            "blood_glucose": {"latest": "6.8", "unit": "mmol/L"},
+            "weight": {"latest": "80", "unit": "kg"},
+        }},
+        scene="exercise",
+    )
+    guidance = critique_system_prompt("exercise") + "\n" + payload["framework"]
+    assert "用这一句接到那个事实" not in guidance
+    assert "profile_focus 里有控糖" not in guidance
+    assert "有助于控制血糖和体重" in guidance
+    assert "空字符串" in guidance
+    assert "goal_hooks" in guidance
+    assert "recent_exercise" in guidance
+    assert "功率" in payload["framework"]
+    assert "训练负荷" in payload["framework"]
+    assert critique_system_prompt("meal") == PHOTO_CRITIQUE_SYSTEM
+    assert "用这一句接到那个事实" in PHOTO_CRITIQUE_SYSTEM
+    assert payload["goal_hooks"] == ["控糖", "减重"]
+    focus = "\n".join(payload["profile_focus"])
+    assert "6.8" in focus
+    assert "80" in focus
+
+
+def test_exercise_ask_or_weight_goal_selects_archive_facts():
+    health = {"metrics": {
+        "blood_glucose": {
+            "latest": "6.8", "unit": "mmol/L", "latest_on": "2026-09-30",
+        },
+        "weight": {"latest": "80", "unit": "kg"},
+    }}
+    asked = build_critique_user_payload(
+        "骑行", scene="exercise", user_text="这次对控糖有帮助吗", health=health,
+    )
+    assert "6.8" in "\n".join(asked["profile_focus"])
+    assert "80" not in "\n".join(asked["profile_focus"])
+    assert "控糖" in asked["user_utterance"]
+    assert asked["goal_hooks"] == []
+    fat = build_critique_user_payload(
+        "骑行", scene="exercise", tags=["减脂"], user_text="记下", health=health,
+    )
+    assert fat["goal_hooks"] == ["减脂"]
+    assert "80" in "\n".join(fat["profile_focus"])
+    assert "6.8" not in "\n".join(fat["profile_focus"])
+    number_only = build_critique_user_payload(
+        "骑行", scene="exercise", tags=[], user_text="晨间骑行", health=health,
+    )
+    hint = number_only["recent_metrics_hint"]
+    assert "6.8" not in hint
+    assert "80" not in hint
+    assert "暂无" not in hint
+
+
+def test_exercise_critique_sends_split_prompt(monkeypatch):
+    """运动点评不把餐评系统提示词发给模型，也不打真实接口。"""
+    from ai_platform.understand.understander import Understander
+
+    understander = Understander(api_key="test-key")
+    seen: list[dict] = []
+
+    def fake_post(payload, retries=1):
+        seen.append(payload)
+        return json.dumps({
+            "items": ["晨间骑行 34.07公里"],
+            "overall": "平均功率 86 瓦，训练负荷 53，强度中等。",
+            "kcal": "",
+            "tip": "",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(understander, "_post_content", fake_post)
+    text = understander.critique_photo(
+        "晨间骑行截图",
+        scene="exercise",
+        user_text="记下这次骑行",
+        health={"metrics": {"blood_glucose": {"latest": "6.8", "unit": "mmol/L"}}},
+    )
+    assert len(seen) == 1
+    system = seen[0]["messages"][0]["content"]
+    assert system == critique_system_prompt("exercise")
+    assert "用这一句接到那个事实" not in system
+    user = json.loads(seen[0]["messages"][1]["content"])
+    assert "6.8" not in "\n".join(user["profile_focus"])
+    assert "记下这次骑行" in user["user_utterance"]
+    assert "34.07" in text
+    assert "强度中等" in text
+
+    seen.clear()
+    understander.critique_photo("米饭和青菜", scene="meal")
+    assert seen[0]["messages"][0]["content"] == PHOTO_CRITIQUE_SYSTEM

@@ -2388,7 +2388,8 @@ class KfPipeline:
                                 draft_reply=self._compose_photo_critique(
                                     critique_image_text(texts) or hint,
                                     profile, health, logged=True,
-                                    scene="exercise"),
+                                    scene="exercise",
+                                    user_text=user_text_only(texts)),
                                 risk_flags=["NONE"],
                             ),
                             parse_error=False,
@@ -2427,7 +2428,8 @@ class KfPipeline:
                             critique = self._compose_photo_critique(
                                 critique_image_text(texts) or hint,
                                 profile, health, logged=False,
-                                scene="exercise")
+                                scene="exercise",
+                                user_text=user_text_only(texts))
                             ask = (critique.rstrip()
                                    + sm.PHOTO_EXERCISE_ASK_TAIL.format(
                                        activity=act))
@@ -2555,7 +2557,8 @@ class KfPipeline:
                 if item is not None:
                     draft = self._compose_photo_critique(
                         critique_image_text(texts) or item.activity,
-                        profile, health, logged=True, scene="exercise")
+                        profile, health, logged=True, scene="exercise",
+                        user_text=user_text_only(texts))
                     result.output = result.output.model_copy(update={
                         "intent": Intent.INPUT,
                         "qa_subtype": None,
@@ -2589,7 +2592,8 @@ class KfPipeline:
                     result.output.clarification_question = None
                     result.output.draft_reply = self._compose_photo_critique(
                         critique_image_text(texts) or hint,
-                        profile, health, logged=True, scene="exercise")
+                        profile, health, logged=True, scene="exercise",
+                        user_text=user_text_only(texts))
                     result.output.risk_flags = ["NONE"]
                     logger.info("运动图自动分析记账 -> %s %s",
                                 external_userid[:8], act)
@@ -2597,7 +2601,8 @@ class KfPipeline:
                     # 默认：先点评，再问是否记账（发图即期望分析）
                     critique = self._compose_photo_critique(
                         critique_image_text(texts) or hint,
-                        profile, health, logged=False, scene="exercise")
+                        profile, health, logged=False, scene="exercise",
+                        user_text=user_text_only(texts))
                     ask_tail = sm.PHOTO_EXERCISE_ASK_TAIL.format(activity=act)
                     reply = critique.rstrip() + ask_tail
                     result.output.extracted_data.exercise = []
@@ -2718,7 +2723,8 @@ class KfPipeline:
                 result.output.qa_subtype = None
                 result.output.clarification_needed = False
                 result.output.draft_reply = self._compose_photo_critique(
-                    seen, profile, health, logged=True, scene="exercise")
+                    seen, profile, health, logged=True, scene="exercise",
+                    user_text=user_text_only(texts))
                 logger.info("运动图点评增强 -> %s", external_userid[:8])
 
             # 无新图但客户在评价刚吃的一餐：用餐评层重写，整段发给客户。
@@ -3441,6 +3447,7 @@ class KfPipeline:
         logged: bool = True,
         scene: str = "meal",
         followup: bool = False,
+        user_text: str = "",
     ) -> str:
         """LLM 点评优先；失败则薄规则兜底。scene: meal|exercise|other。
         followup=True 表示追问旧餐（无新图），正文用「刚才那顿是…」，不写分段标题。"""
@@ -3454,7 +3461,8 @@ class KfPipeline:
         try:
             text = self.understander.critique_photo(
                 image_desc, tags=tags, meds=meds, health=health,
-                logged=logged, scene=scene, followup=followup)
+                logged=logged, scene=scene, followup=followup,
+                user_text=user_text)
             if text:
                 hit = SafetyGate._check_output_redlines(text)
                 if hit is None:

@@ -103,13 +103,65 @@ def _dated_reading(label: str, blob: dict | None, *, default_unit: str = "") -> 
     return text
 
 
+# 这一轮原话在问，才把对应读数算成「被问到」。疾病标签、窗口里的旧数字都不算问。
+_GLUCOSE_ASK = re.compile(r"血糖|控糖|降糖|blood\s*sugar", re.I)
+_WEIGHT_ASK = re.compile(r"体重|减重|减肥|减脂|控重|增重")
+# 客户自己设过的目标。糖尿病、高血压是病情标签，不是管理目标。
+_GLUCOSE_GOAL = ("控糖", "降糖", "稳血糖", "血糖管理", "管理血糖")
+_WEIGHT_GOAL = (
+    "减重", "减肥", "减脂", "控重", "增重", "增肌", "体脂", "体重", "塑形",
+)
+_TRAINING_GOAL = ("增肌", "力量训练", "备赛", "马拉松", "配速")
+_EXERCISE_TIMELINE = re.compile(r"运动[:：]\s*([^；;\n]+)")
+
+
+def utterance_asks_glucose(text: str) -> bool:
+    return bool(_GLUCOSE_ASK.search(text or ""))
+
+
+def utterance_asks_weight(text: str) -> bool:
+    return bool(_WEIGHT_ASK.search(text or ""))
+
+
+def _tag_matches(tags: list[str], marks: tuple[str, ...]) -> bool:
+    return any(mark in tag for tag in tags for mark in marks)
+
+
+def exercise_goal_hooks(tags: list | None) -> list[str]:
+    """和这次运动有关、客户自己设过的目标。只返回标签原文。"""
+    marks = _GLUCOSE_GOAL + _WEIGHT_GOAL + _TRAINING_GOAL
+    hooks: list[str] = []
+    for tag in (str(t).strip() for t in (tags or []) if str(t).strip()):
+        if any(mark in tag for mark in marks) and tag not in hooks:
+            hooks.append(tag)
+    return hooks
+
+
+def _exercise_metric_rows(
+    tags: list[str], user_text: str,
+) -> list[tuple[str, str, str]]:
+    """运动场景附给模型的指标。
+
+    血糖不因 90 天窗口里有个数就附上，只在客户设了控糖类目标，或这一轮问到血糖/控糖时附。
+    体重只在减重减脂类目标，或这一轮问到体重/减脂时附。血压仍作为档案事实。
+    """
+    rows: list[tuple[str, str, str]] = []
+    if utterance_asks_glucose(user_text) or _tag_matches(tags, _GLUCOSE_GOAL):
+        rows.append(("blood_glucose", "血糖", "mmol/L"))
+    if utterance_asks_weight(user_text) or _tag_matches(tags, _WEIGHT_GOAL):
+        rows.append(("weight", "体重", "kg"))
+    rows.append(("blood_pressure", "血压", "mmHg"))
+    return rows
+
+
 def profile_focus_lines(
     *,
     tags: list | None = None,
     meds: list | None = None,
     health: dict | None = None,
+    user_text: str = "",
 ) -> list[str]:
-    """运动图用的档案事实。只留原样标签、指标和用药红线，不写该怎么吃。"""
+    """运动图用的档案事实。只留原样标签、用得上的指标和用药红线，不写该怎么练。"""
     tags = [str(t) for t in (tags or []) if t]
     meds = [str(m) for m in (meds or []) if m]
     health = health or {}
@@ -117,17 +169,54 @@ def profile_focus_lines(
     lines: list[str] = []
     if tags:
         lines.append("标签 " + "、".join(tags))
-    for key, label, unit in (
-        ("blood_glucose", "血糖", "mmol/L"),
-        ("blood_pressure", "血压", "mmHg"),
-        ("weight", "体重", "kg"),
-    ):
+    for key, label, unit in _exercise_metric_rows(tags, user_text):
         fact = _dated_reading(label, metrics.get(key) or {}, default_unit=unit)
         if fact and not any(label in x for x in lines):
             lines.append(fact)
     if meds:
         lines.append("有在服药物：只给饮食生活方式建议，不评价、不调整用药")
     return lines[:4]
+
+
+def recent_exercise_lines(health: dict | None, *, limit: int = 3) -> list[str]:
+    """更早的运动记录，供和这次比较。不把同一行里的血糖数字带进来。"""
+    health = health or {}
+    out: list[str] = []
+
+    def add(line: str) -> None:
+        text = (line or "").strip()
+        if text and text not in out:
+            out.append(text)
+
+    explicit = health.get("recent_exercise")
+    if isinstance(explicit, list):
+        for item in explicit:
+            if isinstance(item, str):
+                add(item)
+            elif isinstance(item, dict):
+                body = str(item.get("text") or item.get("activity") or "").strip()
+                when = str(
+                    item.get("time") or item.get("measured_at")
+                    or item.get("recorded_at") or ""
+                ).strip()
+                add(f"{when} {body}".strip() if when and body else body or when)
+            if len(out) >= limit:
+                return out[:limit]
+        if out:
+            return out[:limit]
+    for row in health.get("recent_timeline") or []:
+        text = str(row or "").strip()
+        if not text:
+            continue
+        day = text[:10] if re.match(r"\d{4}-\d{2}-\d{2}", text) else ""
+        for match in _EXERCISE_TIMELINE.finditer(text):
+            piece = match.group(1).strip()
+            if not piece:
+                continue
+            add(f"{day} {piece}".strip() if day else piece)
+            if len(out) >= limit:
+                return out[:limit]
+    return out[:limit]
 
 
 def _hits(desc: str, words: tuple[str, ...]) -> list[str]:
@@ -391,15 +480,21 @@ def render_critique_text(
         tip = ""
     scene = scene if scene in ("meal", "exercise", "other") else "meal"
     if scene == "exercise":
-        seen = _join_items(items) or _strip_label(overall)
-        parts = []
+        # 图上活动是第一句。overall 是强度/负荷，有 items 时也不能丢掉。
+        # tip 可以空；这里不补「有助于控糖」这类话。
+        seen = _join_items(items)
+        parts: list[str] = []
         if logged:
             parts.append("已记下这次运动。")
-        if seen:
-            parts.append(_sentence(seen))
-        extra = _sentence(tip)
-        if extra:
-            parts.append(extra)
+        seen_s = _sentence(seen) if seen else ""
+        if seen_s:
+            parts.append(seen_s)
+        overall_s = _sentence(overall)
+        if overall_s and overall_s != seen_s:
+            parts.append(overall_s)
+        tip_s = _sentence(tip)
+        if tip_s and tip_s not in (seen_s, overall_s):
+            parts.append(tip_s)
         return _SECTION_LABEL_ANY.sub("", "\n".join(parts)).strip()
     if scene == "other":
         body = _sentence(overall or tip or "和健康相关的信息有限")
@@ -636,6 +731,20 @@ def _meal_profile_facts(
     return facts
 
 
+_EXERCISE_FRAMEWORK = (
+    "只填 JSON 的 items、overall、kcal、tip。"
+    "先评这次活动：items 保留图上关键数字（距离、时长、功率、配速、爬升、训练负荷），没有的不要编。"
+    "overall 用这些看得见的数字写一句这次的强度或负荷；看不清就用空字符串。"
+    "tip 是可有可无的第二句，只在有清楚依据时才写，否则用空字符串。"
+    "依据只限这三类：goal_hooks 里客户自己设过的训练、减重减脂或控糖目标；"
+    "recent_exercise 里能对上的更早一次运动（比距离、时长或负荷）；"
+    "user_utterance 这一轮在问血糖、控糖、体重或减脂。"
+    "写了就要落到这次活动的数字上，不要另起一套建议。"
+    "疾病标签，或档案里仅有的一条旧血糖、体重数字，都不是依据。"
+    "不要写「有助于控制血糖和体重」或同类空话。"
+)
+
+
 def build_critique_user_payload(
     meal_desc: str,
     *,
@@ -645,53 +754,76 @@ def build_critique_user_payload(
     logged: bool = True,
     scene: Scene = "meal",
     followup: bool = False,
+    user_text: str = "",
 ) -> dict[str, Any]:
     scene = scene if scene in ("meal", "exercise", "other") else "meal"
+    tag_list = [str(t) for t in (tags or []) if t]
     if scene == "meal":
         focus = _meal_profile_facts(tags=tags, meds=meds, health=health)
+        hint = _metric_hint(health)
+    elif scene == "exercise":
+        focus = profile_focus_lines(
+            tags=tag_list, meds=meds, health=health, user_text=user_text)
+        rows = _exercise_metric_rows(tag_list, user_text)
+        hint = _metric_hint(health, keys=[(key, label) for key, label, _unit in rows])
     else:
-        focus = profile_focus_lines(tags=tags, meds=meds, health=health)
+        focus = profile_focus_lines(tags=tag_list, meds=meds, health=health)
+        hint = _metric_hint(health)
     frameworks = {
         "meal": (
             "只填 JSON 的 items、overall、kcal、tip。"
             "这餐认得出菜时 overall 写一句，还有依据再写 tip；看不清或不是餐才用空字符串。"
             "kcal 用约或区间。不要写「按一人份估算、不是称过」或同类免责套话。"
         ),
-        "exercise": "items 写看得见的活动。不要编组数或重量。",
+        "exercise": _EXERCISE_FRAMEWORK,
         "other": "overall 一句。items 与 kcal 可空。",
     }
     # 餐图细描述大约 150～400 字；多图拼在一起后仍要留给点评，不能卡在 400。
     # 内部标记不进模型，避免它把标记抄进菜名。
     from shared.utils.photo_intent import strip_meal_vl_mark
     desc = strip_meal_vl_mark((meal_desc or "").strip())[:1200]
-    return {
+    payload: dict[str, Any] = {
         "scene": scene,
         "image_description": desc,
         "meal_description": desc,  # 兼容旧字段
         "profile_focus": focus,
         "tags": list(tags or []),
         "meds": list(meds or [])[:8],
-        "recent_metrics_hint": _metric_hint(health),
+        "recent_metrics_hint": hint,
         "as_of": str((health or {}).get("as_of") or ""),
         "already_logged": bool(logged),
         "framework": frameworks[scene],
         "followup": bool(followup),
     }
+    if scene == "exercise":
+        payload["user_utterance"] = (user_text or "").strip()[:400]
+        payload["goal_hooks"] = exercise_goal_hooks(tag_list)
+        payload["recent_exercise"] = recent_exercise_lines(health)
+    return payload
 
 
-def _metric_hint(health: dict | None) -> str:
+def _metric_hint(
+    health: dict | None,
+    keys: list[tuple[str, str]] | None = None,
+) -> str:
     health = health or {}
     m = health.get("metrics") or {}
-    bits = []
-    for key, label in (
+    spec = keys if keys is not None else (
         ("blood_glucose", "血糖"),
         ("blood_pressure", "血压"),
         ("weight", "体重"),
-    ):
+    )
+    bits = []
+    for key, label in spec:
         fact = _dated_reading(label, m.get(key) or {})
         if fact:
             bits.append(fact)
-    return "；".join(bits) if bits else "暂无指标记录"
+    if bits:
+        return "；".join(bits)
+    # 运动场景主动没附的读数，不能说成没有记录。
+    if keys is not None:
+        return ""
+    return "暂无指标记录"
 
 
 PHOTO_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的图片点评搭子（非医生，不诊断、不改药）。
@@ -711,6 +843,33 @@ followup 为 true 时不要写「已记下」，可以比默认稍具体，仍�
 禁止诊断、改药、承诺疗效，禁止把指标说成正常、危险或达标，禁止继续保持、加油、再接再厉。
 profile_focus、recent_metrics_hint 里的日期是记录日，对照 as_of 判断新旧；不要把较早的读数说成近期。
 不要输出分段标题。"""
+
+# 运动图不用餐评那条「接到控糖/减重」的 tip。餐评提示词保持不动。
+EXERCISE_CRITIQUE_SYSTEM = """你是「小助」，私域健康助理的运动图片点评搭子（非医生，不诊断、不改药）。
+
+只输出一个 JSON 对象，不要 markdown，不要其它文字。下面是字段形状，空字符串不是填写范例：
+{"items":["…"],"overall":"…","kcal":"…","tip":"…"}
+
+代码会先写一句记下了什么，再接 overall、tip。先让人看出这次活动本身。算上记下的那句，全文大约 2～4 句。每句短。
+
+- items：图上看得见的活动，保留关键数字（距离、时长、功率、配速、爬升、训练负荷，图上有才写）。没有就 []。不要编没看到的组数、重量、时长、功率或消耗。
+- overall：有看得见的数字时写一句，读这次活动的强度或负荷，只用图上的功率、配速、爬升、训练负荷、时长或距离。看不清或没有数字就用空字符串。不要加小标题。不要把这句写成「有助于控制血糖」或「有助于控制体重」。
+- kcal：图上写了消耗才填，否则用空字符串。不要编。
+- tip：评完这次活动之后，可以再写一句和客户自己的档案有关的话，但只有依据时才写。依据只限三类：goal_hooks 里客户设过的训练、减重减脂或控糖目标；recent_exercise 里能对上的更早一次运动；user_utterance 这一轮在问血糖、控糖、体重或减脂。这句要落到这次的数字上。三类都没有就用空字符串。疾病标签不算目标。档案里只有一条旧血糖或体重数字，不是依据，不要因此写「有助于控制血糖和体重」或同类空话。不要列清单。
+
+没有依据就留空，不要硬编。
+followup 为 true 时不要写「已记下」。
+禁止诊断、改药、承诺疗效，禁止把指标说成正常、危险或达标，禁止继续保持、加油、再接再厉。
+profile_focus、recent_metrics_hint 里的日期是记录日，对照 as_of 判断新旧；不要把较早的读数说成近期。
+不要输出分段标题。"""
+
+
+def critique_system_prompt(scene: str = "meal") -> str:
+    """餐评与运动评的 tip/overall 分开。餐评仍用 PHOTO_CRITIQUE_SYSTEM。"""
+    if scene == "exercise":
+        return EXERCISE_CRITIQUE_SYSTEM
+    return PHOTO_CRITIQUE_SYSTEM
+
 
 # 兼容旧 import 名
 MEAL_CRITIQUE_SYSTEM = PHOTO_CRITIQUE_SYSTEM

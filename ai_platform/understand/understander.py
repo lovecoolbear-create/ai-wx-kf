@@ -199,11 +199,12 @@ class Understander:
         health: dict | None = None,
         logged: bool = True,
         scene: str = "meal",
+        user_text: str = "",
     ) -> Optional[str]:
         """图片文字描述 → 顾问语气点评（meal/exercise/other）。失败返回 None。"""
         return self.critique_photo(
             meal_desc, tags=tags, meds=meds, health=health,
-            logged=logged, scene=scene)
+            logged=logged, scene=scene, user_text=user_text)
 
     def critique_photo(
         self,
@@ -215,17 +216,19 @@ class Understander:
         logged: bool = True,
         scene: str = "meal",
         followup: bool = False,
+        user_text: str = "",
     ) -> Optional[str]:
         if not self.available or not (image_desc or "").strip():
             return None
-        # 点评仍只吃文字。qwen-max 不看图；把原图再送进点评会多一次多模态，
-        # 也容易改掉固定口吻。原图直送留作后续，且必须沿用 PHOTO_CRITIQUE_SYSTEM。
+        # 点评仍只吃文字。qwen-max 不看图。餐评用 PHOTO_CRITIQUE_SYSTEM，
+        # 运动评用运动提示词，避免餐评那条控糖钩子套到骑行上。
         from shared.utils.meal_critique import (
-            PHOTO_CRITIQUE_SYSTEM, build_critique_user_payload,
+            build_critique_user_payload, critique_system_prompt,
         )
         payload_obj = build_critique_user_payload(
             image_desc, tags=tags, meds=meds, health=health,
-            logged=logged, scene=scene, followup=followup)
+            logged=logged, scene=scene, followup=followup,
+            user_text=user_text)
         user_payload = json.dumps(payload_obj, ensure_ascii=False)
         last_err: Exception | None = None
         for model in (PRIMARY_MODEL, FALLBACK_MODEL):
@@ -233,7 +236,7 @@ class Understander:
                 raw = self._post_content({
                     "model": model,
                     "messages": [
-                        {"role": "system", "content": PHOTO_CRITIQUE_SYSTEM},
+                        {"role": "system", "content": critique_system_prompt(scene)},
                         {"role": "user", "content": user_payload},
                     ],
                     "response_format": {"type": "json_object"},
