@@ -31,7 +31,8 @@ _LEXICON_GROUPS = (
     (re.compile(r"(加进去了|加上了|补上了)"), {"updated_meal"}),
     (re.compile(r"去掉了"), {"updated_meal", "revoked"}),
     (re.compile(
-        r"(帮你记录好了|已帮你记下|记下来了|已记录|记下了|已记下|记上了|记好了|记进去了)"),
+        r"(帮你记录好了|已帮你记下|记下来了|已记录|记下了|已经记下|已记下|"
+        r"记上了|记好了|记进去了)"),
      {"logged_metric", "logged_meal", "logged_exercise", "logged_adherence",
       "corrected_metric"}),
 )
@@ -101,6 +102,19 @@ _COMPLETION_MARKER = re.compile(r"已经|已|我会")
 _SOFT_ADVISOR_CONTACT = re.compile(
     r"(?:顾问|营养师).{0,12}(?:会|将)"
     r"(?:尽快|马上|立刻|及时)?(?:联系|回复|关心|介入)"
+)
+
+# 「已经记下」中间有「经」，子串匹配不到「已记下」。必须单独列出。
+# 点名骑行/运动档案时，只认 logged_exercise。记了一餐不能撑住这句。
+_EXERCISE_LOG_CLAIM = re.compile(
+    r"(?<![没未不])(?<!没有)"
+    r"(?:"
+    r"(?:已经记下|已记下|记下了|记上了|记好了|记下来了|已帮你记下|帮你记下)"
+    r".{0,24}(?:模拟骑行|骑行|骑车|跑步|游泳|徒步|瑜伽|运动档案|运动记录|这次运动)"
+    r"|"
+    r"(?:模拟骑行|骑行|骑车|跑步|游泳|徒步|瑜伽|运动档案|运动记录)"
+    r".{0,16}(?:已经记下|已记下|记下了|记上了|记好了)"
+    r")"
 )
 
 _METRIC_BODY = (
@@ -413,6 +427,10 @@ def unmet_claims(claims: list | None, reply: str, succeeded: set[str],
     for pattern, needed in _METRIC_BODY:
         if pattern.search(reply or "") and not _metric_type_present(needed, metrics):
             missing.append(needed)
+    if (_EXERCISE_LOG_CLAIM.search(reply or "")
+            and "logged_exercise" not in done
+            and "logged_exercise" not in missing):
+        missing.append("logged_exercise")
     if claims is None:
         for pattern, options in _LEXICON_GROUPS:
             if pattern.search(reply or "") and not (options & done):

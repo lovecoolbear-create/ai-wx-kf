@@ -86,7 +86,7 @@ class HealthRecord(Base):
     raw_text: Mapped[str] = mapped_column(Text)
     metrics: Mapped[list] = mapped_column(JSON, default=list)   # 归一化后 [{type,value,unit,raw_value,raw_unit,context,measured_at}]
     diet: Mapped[list] = mapped_column(JSON, default=list)      # [{item,amount_text,meal}]
-    exercise: Mapped[list] = mapped_column(JSON, default=list)  # [{activity,duration_text,distance_text,feeling}]
+    exercise: Mapped[list] = mapped_column(JSON, default=list)  # [{activity,duration_text,distance_text,feeling,measured_at}]
     symptoms: Mapped[list] = mapped_column(JSON, default=list)
     # 方案依从：yes=按时吃了 / no=没吃或漏吃 / unknown=提到了但说不清；无则 null
     adherence: Mapped[str | None] = mapped_column(String(12), nullable=True, index=True)
