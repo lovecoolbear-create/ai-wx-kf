@@ -220,8 +220,7 @@ class Understander:
     ) -> Optional[str]:
         if not self.available or not (image_desc or "").strip():
             return None
-        # 点评仍只吃文字。qwen-max 不看图。餐评用 PHOTO_CRITIQUE_SYSTEM，
-        # 运动评用运动提示词，避免餐评那条控糖钩子套到骑行上。
+        # 点评仍只吃文字。qwen-max 不看图。餐评和运动评各用自己的提示词。
         from shared.utils.meal_critique import (
             build_critique_user_payload, critique_system_prompt,
         )
@@ -251,6 +250,12 @@ class Understander:
             text = critique_text_from_model(
                 raw, logged=logged, followup=followup, scene=scene,
                 meal_desc=image_desc,
+                tip_hooks={
+                    "tags": payload_obj.get("tags") or [],
+                    "goal_hooks": payload_obj.get("goal_hooks") or [],
+                    "plan_name": payload_obj.get("plan_name") or "",
+                    "user_utterance": payload_obj.get("user_utterance") or "",
+                },
             )
             if text:
                 return text

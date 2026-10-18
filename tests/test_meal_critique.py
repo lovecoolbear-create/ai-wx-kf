@@ -479,8 +479,9 @@ def test_prompt_asks_for_analysis_and_does_not_default_fields_empty():
     assert "认得出" in payload["framework"]
     assert "空字符串" in payload["framework"]
     assert "按一人份估算" in payload["framework"] or "免责" in payload["framework"]
-    assert "控糖" in PHOTO_CRITIQUE_SYSTEM
-    assert "减重" in PHOTO_CRITIQUE_SYSTEM or "减脂" in PHOTO_CRITIQUE_SYSTEM
+    assert "任何建议都要有依据" in PHOTO_CRITIQUE_SYSTEM
+    assert "profile_focus 里有控糖" not in PHOTO_CRITIQUE_SYSTEM
+    assert "用这一句接到那个事实" not in PHOTO_CRITIQUE_SYSTEM
     assert "followup" in PHOTO_CRITIQUE_SYSTEM
     follow = build_critique_user_payload("糖醋里脊", followup=True, scene="meal")
     assert follow["followup"] is True
@@ -695,7 +696,9 @@ def test_exercise_recorded_facts_are_available_and_tip_is_optional():
         "米饭", tags=["糖尿病前期"], health=health, scene="meal",
     )
     assert "5.2" in "\n".join(meal["profile_focus"])
-    assert "goal_hooks" not in meal
+    assert "读数" in "\n".join(meal["profile_focus"])
+    assert meal["goal_hooks"] == []
+    assert meal["plan_name"] == ""
     empty = build_critique_user_payload(
         "晨间骑行", tags=[], health={}, scene="exercise", user_text="记下",
     )
@@ -828,7 +831,8 @@ def test_exercise_tip_guidance_is_an_evidence_gate():
     assert "功率" in payload["framework"]
     assert "训练负荷" in payload["framework"]
     assert critique_system_prompt("meal") == PHOTO_CRITIQUE_SYSTEM
-    assert "用这一句接到那个事实" in PHOTO_CRITIQUE_SYSTEM
+    assert "用这一句接到那个事实" not in PHOTO_CRITIQUE_SYSTEM
+    assert "任何建议都要有依据" in PHOTO_CRITIQUE_SYSTEM
     assert payload["goal_hooks"] == ["控糖", "减重"]
     focus = "\n".join(payload["profile_focus"])
     assert "6.8" in focus
@@ -906,3 +910,186 @@ def test_exercise_critique_sends_split_prompt(monkeypatch):
     seen.clear()
     understander.critique_photo("米饭和青菜", scene="meal")
     assert seen[0]["messages"][0]["content"] == PHOTO_CRITIQUE_SYSTEM
+
+
+_DINNER_ITEMS = ["紫米饭", "西兰花", "鸡胸肉", "水煮蛋", "小番茄", "黄瓜", "玉米粒"]
+_DINNER_HEALTH = {
+    "as_of": "2026-10-17",
+    "metrics": {
+        "blood_glucose": {
+            "latest": "6.8", "unit": "mmol/L", "latest_on": "2026-10-01",
+        },
+        "weight": {"latest": "70", "unit": "kg", "latest_on": "2026-10-14"},
+    },
+    "plan": {"title": "E2E补剂测试", "items": [{"name": "鱼油"}]},
+}
+
+
+def test_meal_reading_alone_is_not_a_control_goal():
+    """大熊 2026-10-17 晚餐：tags 空，只有血糖读数。读数不是控制目标。"""
+    payload = build_critique_user_payload(
+        "紫米饭、西兰花、鸡胸肉、水煮蛋、小番茄、黄瓜、玉米粒",
+        tags=[],
+        meds=[],
+        health=_DINNER_HEALTH,
+        scene="meal",
+        user_text="我的晚餐",
+    )
+    assert payload["tags"] == []
+    assert payload["goal_hooks"] == []
+    assert payload["plan_name"] == "E2E补剂测试"
+    assert payload["user_utterance"] == "我的晚餐"
+    focus = "\n".join(payload["profile_focus"])
+    assert "读数 血糖 6.8mmol/L（记录于 2026-10-01）" in focus
+    assert "读数 体重 70kg（记录于 2026-10-14）" in focus
+    assert "方案 E2E补剂测试" in focus
+    assert "控制目标" not in focus
+    assert "偏高" not in focus
+    assert "有助于" not in focus
+    hint = payload["recent_metrics_hint"]
+    assert hint.startswith("读数 ")
+    assert "6.8" in hint and "2026-10-01" in hint
+    guidance = critique_system_prompt("meal") + "\n" + payload["framework"]
+    assert "任何建议都要有依据" in guidance
+    assert "控制目标" in guidance
+    assert "偏高" in guidance
+    assert "有助于…" in guidance
+    assert "血糖、体重、血压" in guidance
+    assert "记录日" in guidance
+    assert "空字符串" in guidance
+    assert "profile_focus 里有控糖" not in guidance
+    assert "用这一句接到那个事实" not in guidance
+    invented = critique_text_from_model(json.dumps({
+        "items": _DINNER_ITEMS,
+        "overall": "这餐主食、蛋白质和蔬菜搭配均衡，营养全面。",
+        "kcal": "约400–500千卡",
+        "tip": "考虑到您的血糖控制目标，这餐的低糖高纤维食物有助于平稳血糖。",
+    }, ensure_ascii=False), logged=True, scene="meal", tip_hooks={
+        "tags": [],
+        "goal_hooks": [],
+        "plan_name": payload["plan_name"],
+        "user_utterance": payload["user_utterance"],
+    })
+    assert "血糖控制目标" not in invented
+    assert "有助于平稳血糖" not in invented
+    assert "偏高" not in invented
+    assert "紫米饭" in invented
+    assert "均衡" in invented
+    assert "400" in invented or "千卡" in invented
+    # 同一条禁令不单盯血糖：血压读数也不能升成控制目标。
+    pressure = critique_text_from_model(json.dumps({
+        "items": ["清炒青菜", "米饭"],
+        "overall": "这餐有主食和蔬菜。",
+        "kcal": "约400–500千卡",
+        "tip": "考虑到您的血压控制目标，这餐有助于控制血压。",
+    }, ensure_ascii=False), logged=True, scene="meal")
+    assert "血压控制目标" not in pressure
+    assert "有助于控制血压" not in pressure
+    assert "清炒青菜" in pressure
+    # 同一句若写进 overall，也不能把读数升成控制目标。搭配本身的评价留下。
+    overall_invented = critique_text_from_model(json.dumps({
+        "items": ["紫米饭", "西兰花"],
+        "overall": "考虑到您的血糖控制目标，这餐有助于平稳血糖。",
+        "kcal": "约400–500千卡",
+        "tip": "",
+    }, ensure_ascii=False), logged=True, scene="meal")
+    assert "血糖控制目标" not in overall_invented
+    assert "有助于平稳血糖" not in overall_invented
+    assert "紫米饭" in overall_invented
+    composition = critique_text_from_model(json.dumps({
+        "items": ["紫米饭", "西兰花", "鸡胸肉"],
+        "overall": "这餐主食、蛋白质和蔬菜搭配均衡，营养全面。",
+        "kcal": "约400–500千卡",
+        "tip": "",
+    }, ensure_ascii=False), logged=True, scene="meal")
+    assert "搭配均衡" in composition
+    assert "控制目标" not in composition
+
+
+def test_meal_tip_may_cite_a_real_tag_or_reading_and_may_be_empty():
+    """有标签就可以点出标签原文。只引用读数的数字和日期也可以。空 tip 可以。"""
+    payload = build_critique_user_payload(
+        "紫米饭、西兰花",
+        tags=["控糖"],
+        health=_DINNER_HEALTH,
+        scene="meal",
+        user_text="我的晚餐",
+    )
+    assert payload["goal_hooks"] == ["控糖"]
+    assert "控糖" in "\n".join(payload["profile_focus"])
+    cited = critique_text_from_model(json.dumps({
+        "items": ["紫米饭", "西兰花"],
+        "overall": "这餐有主食和蔬菜。",
+        "kcal": "约400–500千卡",
+        "tip": "您的标签是控糖，这餐蔬菜和主食都有。",
+    }, ensure_ascii=False), logged=True, scene="meal", tip_hooks={
+        "tags": ["控糖"],
+        "goal_hooks": ["控糖"],
+        "plan_name": "E2E补剂测试",
+        "user_utterance": "我的晚餐",
+    })
+    assert "控糖" in cited
+    assert "血糖控制目标" not in cited
+    reading = critique_text_from_model(json.dumps({
+        "items": ["紫米饭", "西兰花"],
+        "overall": "这餐有主食和蔬菜。",
+        "kcal": "约400–500千卡",
+        "tip": "血糖 6.8mmol/L（记录于 2026-10-01），这餐主食是紫米饭。",
+    }, ensure_ascii=False), logged=True, scene="meal")
+    assert "6.8" in reading
+    assert "2026-10-01" in reading
+    assert "紫米饭" in reading
+    assert "控制目标" not in reading
+    assert "偏高" not in reading
+    empty = critique_text_from_model(json.dumps({
+        "items": ["紫米饭"],
+        "overall": "这餐有主食。",
+        "kcal": "约400千卡",
+        "tip": "",
+    }, ensure_ascii=False), logged=True, scene="meal")
+    assert "控制目标" not in empty
+    assert "有助于" not in empty
+    assert "紫米饭" in empty
+    # 病情标签按原文引用，不升成控制目标。
+    condition = critique_text_from_model(json.dumps({
+        "items": ["紫米饭"],
+        "overall": "这餐有主食。",
+        "kcal": "约400千卡",
+        "tip": "标签是糖尿病前期，这餐主食是紫米饭。考虑到您的血糖控制目标，有助于平稳血糖。",
+    }, ensure_ascii=False), logged=True, scene="meal", tip_hooks={
+        "tags": ["糖尿病前期"],
+        "goal_hooks": [],
+    })
+    assert "糖尿病前期" in condition
+    assert "血糖控制目标" not in condition
+    assert "有助于平稳血糖" not in condition
+
+
+def test_meal_tip_keeps_phrase_when_the_user_said_it():
+    """这一轮原话里已经有的字，不算编出来的目标。"""
+    text = critique_text_from_model(json.dumps({
+        "items": ["紫米饭"],
+        "overall": "这餐有主食。",
+        "kcal": "约400千卡",
+        "tip": "您这轮问到血糖控制目标，这餐主食是紫米饭。",
+    }, ensure_ascii=False), logged=True, scene="meal", tip_hooks={
+        "tags": [],
+        "goal_hooks": [],
+        "plan_name": "",
+        "user_utterance": "按我的血糖控制目标看看这餐",
+    })
+    assert "血糖控制目标" in text
+    assert "紫米饭" in text
+
+
+def test_exercise_tip_is_not_subject_to_the_meal_invention_gate():
+    """餐评这条硬闸不套到运动点评上。"""
+    text = critique_text_from_model(json.dumps({
+        "items": ["晨间骑行 34.07公里"],
+        "overall": "训练负荷 53，这次强度中等。",
+        "kcal": "",
+        "tip": "有助于控制血糖",
+    }, ensure_ascii=False), logged=True, scene="exercise")
+    assert "34.07" in text
+    assert "训练负荷 53" in text
+    assert "有助于控制血糖" in text
