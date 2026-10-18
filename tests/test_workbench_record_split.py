@@ -112,3 +112,50 @@ def test_log_span_today_filters(client):
     assert r.status_code == 200
     assert "生活记录" in r.text
     assert "log_span=today" in r.text
+
+
+def _section(html: str, start: str, end: str) -> str:
+    i = html.find(start)
+    j = html.find(end, i + 1)
+    assert i != -1 and j != -1, (start, end)
+    return html[i:j]
+
+
+def test_life_log_filters_apply_without_submit_button(client):
+    """类别、日期一改就提交；生活记录不再靠「筛选」按钮。"""
+    page = client.get(f"/workbench/client?t={TOKEN}&u={UID}&log_span=today")
+    assert page.status_code == 200
+    log = _section(page.text, 'id="sec-log"', 'id="sec-msg"')
+    adh = _section(page.text, 'id="sec-adh"', 'id="sec-log"')
+
+    assert ">筛选<" not in log
+    assert ">清除<" in log
+    assert "log_span=today" in log and "log_span=week" in log
+    assert 'name="log_span" value="today"' in log
+    assert 'name="log_day"' in log
+    assert "this.form.log_span.value='';this.form.submit()" in log
+    assert 'name="log_type"' in log
+    assert 'onchange="this.form.submit()"' in log
+    assert 'action="/workbench/client#sec-log"' in log
+    # 方案打卡仍是点「筛选」才查，不跟着生活记录改
+    assert ">筛选<" in adh
+    assert "onchange" not in adh
+
+    meal = client.get(f"/workbench/client?t={TOKEN}&u={UID}&log_type=meal")
+    meal_log = _section(meal.text, 'id="sec-log"', 'id="sec-msg"')
+    assert "面" in meal_log
+    assert "暂无生活记录" not in meal_log
+    assert 'value="meal" selected' in meal_log
+
+    empty = client.get(
+        f"/workbench/client?t={TOKEN}&u={UID}&log_type=exercise")
+    empty_log = _section(empty.text, 'id="sec-log"', 'id="sec-msg"')
+    assert "暂无生活记录" in empty_log
+    assert ">面<" not in empty_log and "面" not in empty_log
+
+    both = client.get(
+        f"/workbench/client?t={TOKEN}&u={UID}&log_span=today&log_type=meal")
+    both_log = _section(both.text, 'id="sec-log"', 'id="sec-msg"')
+    assert "面" in both_log
+    assert 'name="log_span" value="today"' in both_log
+    assert 'value="meal" selected' in both_log

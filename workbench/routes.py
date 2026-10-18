@@ -3554,12 +3554,14 @@ def _render_client(t: str, c: ClientProfile, records: list,
     if adh_plan == "in_window" and plan is not None:
         adh_records = [r for r in adh_records if _in_plan_window(r, plan)]
 
-    def _sel(name: str, cur: str, options: list[tuple[str, str]]) -> str:
+    def _sel(name: str, cur: str, options: list[tuple[str, str]],
+             *, onchange: str = "") -> str:
         opts = "".join(
             f'<option value="{esc(v)}"{" selected" if v == cur else ""}>'
             f'{esc(lab)}</option>'
             for v, lab in options)
-        return (f'<select name="{esc(name)}" style="padding:5px 8px;'
+        extra = f' onchange="{esc(onchange)}"' if onchange else ""
+        return (f'<select name="{esc(name)}"{extra} style="padding:5px 8px;'
                 f'border:1px solid var(--line);border-radius:6px;font-size:12px">'
                 f'{opts}</select>')
 
@@ -3711,9 +3713,10 @@ def _render_client(t: str, c: ClientProfile, records: list,
         f'href="/workbench/client?{log_all_q}#sec-log">全部</a>'
         f'</div>')
 
+    # 类别改动保留今天/本周；选具体日期则改走日期，不再套用时段标签。
     log_filter_form = f"""
       {log_quick}
-      <form method="get" action="/workbench/client" class="filters"
+      <form method="get" action="/workbench/client#sec-log" class="filters"
             style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;
                    margin:0 0 10px;padding:8px 10px;background:#f6f9fc;
                    border-radius:8px">
@@ -3724,15 +3727,16 @@ def _render_client(t: str, c: ClientProfile, records: list,
         <input type="hidden" name="adh_slot" value="{esc(adh_slot)}">
         <input type="hidden" name="adh_st" value="{esc(adh_st)}">
         <input type="hidden" name="adh_plan" value="{esc(adh_plan)}">
-        <input type="hidden" name="log_span" value="">
+        <input type="hidden" name="log_span" value="{esc(log_span)}">
         <label class="meta" style="margin:0">日期
           <input type="date" name="log_day" value="{esc(log_day if not log_span else '')}"
+                 onchange="this.form.log_span.value='';this.form.submit()"
                  style="padding:4px 6px;border:1px solid var(--line);border-radius:6px">
         </label>
         {_sel("log_type", log_type, [
             ("", "全部类型"), ("meal", "三餐"), ("exercise", "运动"),
-            ("vital", "指标"), ("symptom", "症状/心情"), ("other", "其他")])}
-        <button class="btn" type="submit">筛选</button>
+            ("vital", "指标"), ("symptom", "症状/心情"), ("other", "其他")],
+            onchange="this.form.submit()")}
         <a class="view" href="/workbench/client?{base_q}#sec-log">清除</a>
       </form>"""
 
