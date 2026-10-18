@@ -563,9 +563,20 @@ def test_body_comp_report_is_not_a_meal(monkeypatch):
     assert all(not row.diet for row in _records())
     compared = compare_report_numbers("\n".join(_REPORT_BATCH))
     assert "→" in compared
+    s = db.get_session()
+    try:
+        drafts = AdviceDraftRepository(s).list_for_client(USER)
+        flags = [row.flag for row in AlertRepository(s).list_for_client(USER)]
+    finally:
+        s.close()
+    assert any(row.kind == "report_compare" and "70.2" in row.draft_text
+               for row in drafts)
+    assert "ESCALATE_HANDOFF" not in flags
+    assert reply != sm.REPORT_COMPARE_HOLD
 
 
-def test_advisor_bound_report_goes_to_draft(monkeypatch):
+def test_advisor_bound_report_sends_compare_and_keeps_draft(monkeypatch):
+    """两种模式都直发整理读数。草稿只备份，不说交给顾问，也不建告警。"""
     pipe, stub = _pipe(monkeypatch)
     s = db.get_session()
     try:
@@ -573,16 +584,21 @@ def test_advisor_bound_report_goes_to_draft(monkeypatch):
     finally:
         s.close()
     reply = pipe._reply(_REPORT_BATCH, KF, USER, "rpt-adv")
-    assert reply == sm.REPORT_COMPARE_HOLD
+    assert reply != sm.REPORT_COMPARE_HOLD
+    assert "交给顾问" not in reply
+    assert "70.2" in reply and "69.4" in reply
+    assert "28.5" in reply and "27.6" in reply
     assert "已记下" not in reply
     assert stub.calls == 0
     s = db.get_session()
     try:
         drafts = AdviceDraftRepository(s).list_for_client(USER)
+        flags = [row.flag for row in AlertRepository(s).list_for_client(USER)]
     finally:
         s.close()
     assert any(row.kind == "report_compare" and "70.2" in row.draft_text
                for row in drafts)
+    assert "ESCALATE_HANDOFF" not in flags
     assert all(not row.diet for row in _records())
 
 

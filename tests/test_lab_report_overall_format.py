@@ -215,6 +215,56 @@ def test_composer_fallback_to_template(monkeypatch):
     assert "【影像】" in reply
 
 
+def test_composer_redline_falls_back_to_template(monkeypatch):
+    """终审改写命中输出红线时，退回结构化模板，不把诊断句发出去。"""
+    from ai_platform.safety_gate.gate import SafetyGate
+    from ai_platform.understand.understander import Understander
+    from gateway.pipeline import CursorStore, KfPipeline
+    from persistence import db
+    from persistence.repositories import ClientRepository, DraftRepository
+    from shared.constants import service_messages as sm
+    import ai_platform.generate.composer as composer_mod
+
+    bad = (
+        "按这份报告来看，你患有糖尿病，这就是糖尿病的典型表现，"
+        "需要马上处理，不能当成普通说明发给客户看。"
+    )
+    assert SafetyGate._check_output_redlines(bad) is not None
+    assert len(bad) >= 40
+    ask = "整体分析这份体检报告"
+    workdir = tempfile.mkdtemp(prefix="t_overall_red_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.setattr(composer_mod, "compose", lambda *a, **k: bad)
+    db.reset_for_tests()
+    db.init_db()
+
+    user, open_kf = "u_red", "kf1"
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(user, open_kf, sm.CONSENT_VERSION)
+        DraftRepository(s).save_draft(user, open_kf, SAMPLE_PAYLOAD)
+    finally:
+        s.close()
+
+    class _FakeKf:
+        def send_text(self, *a, **k):
+            return {"errcode": 0}
+
+        def send_msg_on_event(self, *a, **k):
+            return {"errcode": 0}
+
+    pipe = KfPipeline(
+        kf=_FakeKf(), understander=Understander(api_key=""),
+        cursor_store=CursorStore(Path(workdir) / "c.json"))
+    reply = pipe._reply([ask], open_kf, user, "fmt-red")
+    assert "【血糖血脂】" in reply
+    assert "9.09" in reply
+    assert "患有糖尿病" not in reply
+    assert "典型表现" not in reply
+
+
 def test_named_overall_ask_not_body_comp():
     """分析与报告之间可插入 1–8 字姓名；体成分对比仍不误判。"""
     ask = "整体分析下张华斌的体检报告"

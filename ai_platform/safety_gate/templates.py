@@ -65,8 +65,14 @@ def escalate_handoff_reply() -> str:
     from shared.utils.handoff_copy import escalate_text
     return escalate_text()
 
-# 没挂顾问：不说已经转给真人。告警可以留，这句话不许诺有人接手。
-NO_ASSIGNED_ADVISOR = "您这边还没有指定顾问，我不能转给真人。"
+# 没挂顾问：不建单、不说已经转给真人。请客户自己去联系，不许诺有人会接手。
+NO_ASSIGNED_ADVISOR = "您这边还没有指定顾问，请联系营养师或顾问。"
+
+# 用药冲突、且没有绑定顾问：留下评估原因，不说已转交，也不落告警。
+DRUG_CONFLICT_SELF_REPLY = (
+    "您正在服用药物，营养素或保健品的补充方案需要结合用药情况评估。"
+    + NO_ASSIGNED_ADVISOR
+)
 
 REDLINE_PRODUCT_RECOMMEND_REPLY = (
     "我这边不能推荐具体品牌或某款保健品哈～"

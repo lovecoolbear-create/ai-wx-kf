@@ -98,13 +98,28 @@ def test_qa_without_subtype_sends_as_general():
 
 
 def test_lifestyle_truncates_long_reply():
+    """自用截短不能把客户指向一个不存在的顾问。"""
     long = "甲" * 400
     d = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="lifestyle",
         alerts=[], reply=long)
     assert d.mode == "send"
     assert len(d.client_reply) < 320
-    assert "顾问" in d.client_reply
+    assert "想细聊可以接着问我" in d.client_reply
+    assert "顾问" not in d.client_reply
+    assert "可再问顾问" not in d.client_reply
+    assert len(d.draft_text) == 400
+
+
+def test_lifestyle_truncates_long_reply_for_bound_advisor():
+    long = "甲" * 400
+    d = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="lifestyle",
+        alerts=[], reply=long, service_mode="advisor_bound",
+        advisor_userid="adv_1")
+    assert d.mode == "send"
+    assert "可再问顾问" in d.client_reply
+    assert "想细聊可以接着问我" not in d.client_reply
     assert len(d.draft_text) == 400
 
 

@@ -1417,7 +1417,11 @@ class KfPipeline:
 
     @staticmethod
     def _mark_plan_change(output, text: str) -> None:
-        """改方案不是通识问答。模型漏标时也交给顾问，不把方案草稿直发给客户。"""
+        """改方案不是通识问答。已挂顾问时模型漏标也建单。
+
+        未绑定客户不在这里决定话术：发送前整段换成「请联系营养师或顾问」，
+        不把模型写的方案调整发出去，也不建空单。
+        """
         from shared.utils.plan_status import is_plan_change_request
         if output is None or not is_plan_change_request(text or ""):
             return
@@ -1445,24 +1449,18 @@ class KfPipeline:
     def _report_compare_reply(
         self, session, profile, open_kfid: str, external_userid: str, text: str,
     ) -> str:
+        """体成分读数对比：两种模式都直发整理结果。草稿只备份，不暂缓、不建告警。"""
         from persistence.repositories import AdviceDraftRepository
-        from shared.constants.service_mode import (
-            MODE_ADVISOR_BOUND, normalize_service_mode,
-        )
         body = compare_report_numbers(text)
-        bound = normalize_service_mode(
-            getattr(profile, "service_mode", None)) == MODE_ADVISOR_BOUND
-        if bound:
+        if profile is not None:
             AdviceDraftRepository(session).save(
                 client_id=profile.id, external_userid=external_userid,
                 open_kfid=open_kfid, kind="report_compare",
                 user_text=text, draft_text=body)
-            reply = sm.REPORT_COMPARE_HOLD
-        else:
-            reply = body
+        reply = body
         MessageLogRepository(session).log(
             open_kfid, external_userid, "out", reply, gate_action="report_compare")
-        logger.info("报告对比 -> %s bound=%s", external_userid[:8], bound)
+        logger.info("报告对比直发 -> %s", external_userid[:8])
         return reply
 
     def _hold_advisor_model_failure(
@@ -3137,7 +3135,7 @@ class KfPipeline:
 
             # 发送策略：问答直出。挂顾问不再按 lifestyle/medical 整段暂缓。
             # needs_human、红线、点名转人工才进草稿。记录查询即使漏进模型也不暂缓。
-            from shared.utils.send_policy import decide_client_send
+            from shared.utils.send_policy import SendDecision, decide_client_send
             from persistence.repositories import AdviceDraftRepository
             intent_val = (result.output.intent.value
                           if result.output is not None else None)
@@ -3169,6 +3167,24 @@ class KfPipeline:
                 record_lookup=_lookup is not None,
                 advisor_userid=advisor_userid,
             )
+            # 未绑定客户要求改方案：不发模型写的调整，不存这份草稿，不建空单。
+            # 档案不完备会把方案正文包进补档话术，这里同样换掉。危急和红线不盖。
+            from shared.utils.plan_status import is_plan_change_request
+            _plan_flags = set(gate_result.alerts or [])
+            _plan_redline = [
+                flag for flag in _plan_flags
+                if str(flag).startswith(("REDLINE_", "CRITICAL_"))
+                or flag == "DRUG_CONFLICT_TRANSFER"
+            ]
+            unbound_plan_change = (
+                not advisor_userid
+                and is_plan_change_request(user_line)
+                and gate_result.action.value not in ("alert", "transfer_human")
+                and not _plan_redline
+            )
+            if unbound_plan_change:
+                decision = SendDecision(
+                    "send", gate_templates.NO_ASSIGNED_ADVISOR, False)
             draft_saved = False
             if decision.save_draft and (decision.draft_text or "").strip():
                 AdviceDraftRepository(session).save(
@@ -3185,7 +3201,8 @@ class KfPipeline:
             out_text = decision.client_reply
             # 档案不完备：把「假链接」话术换成真实 H5 签名链接
             if ("PROFILE_INCOMPLETE" in (gate_result.alerts or [])
-                    and not critique_locked):
+                    and not critique_locked
+                    and not unbound_plan_change):
                 # 闸门回复已含科普正文+引导句；先剥掉引导句。
                 # 10-13：同一客户 7 天最多带一次真实链接引导，其余只发正文。
                 from shared.utils.profile_tip import mark_tip_shown, tip_due
@@ -3233,6 +3250,8 @@ class KfPipeline:
                     and gate_result.action.value == "allow"
                     and decision.mode == "send"):
                 out_text = self.gate._escalate_text_for_client(profile, out_text)
+            if unbound_plan_change:
+                out_text = gate_templates.NO_ASSIGNED_ADVISOR
             msglog.log(open_kfid, external_userid, "out", out_text,
                        gate_action=gate_result.action.value,
                        confidence=gate_result.confidence, model=result.model or None)
@@ -3788,7 +3807,14 @@ class KfPipeline:
                     },
                 )))
                 if composed and len(composed.strip()) >= 40:
-                    reply = composed.strip()
+                    # 终审是新文本。再过输出红线，命中就退回结构化模板。
+                    cleaned = composed.strip()
+                    hit = SafetyGate._check_output_redlines(cleaned)
+                    if hit is not None:
+                        logger.warning(
+                            "整体分析终审触输出红线 kind=%s，退回模板", hit[0])
+                    else:
+                        reply = cleaned
         except Exception as e:
             logger.warning("整体分析终审合成失败，用模板: %s", e)
 

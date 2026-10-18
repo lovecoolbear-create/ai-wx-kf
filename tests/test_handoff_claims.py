@@ -390,7 +390,9 @@ def test_gate_transfer_escalate_and_critical_stay_intact(monkeypatch):
     assert "转交" not in drug_reply
     assert "人工回复" not in drug_reply
     assert "正在服用药物" in drug_reply
-    assert any(row.flag == "DRUG_CONFLICT_TRANSFER" for row in _alerts())
+    assert "请联系营养师或顾问" in drug_reply
+    assert all(row.flag != "DRUG_CONFLICT_TRANSFER" for row in _alerts())
+    assert all(row.flag != "ESCALATE_HANDOFF" for row in _alerts())
 
 
 def test_alert_backs_a_handoff_only_for_a_bound_advisor():
@@ -988,10 +990,73 @@ def test_needs_human_without_advisor_makes_no_promise(monkeypatch):
     assert "粗粮" in reply
     assert "转交" not in reply
     assert "人工回复" not in reply
-    assert "营养师" not in reply
+    assert "会尽快" not in reply
+    assert "请联系营养师或顾问" in reply
     assert "还没有指定顾问" in reply
     assert MODEL_HANDOFF not in _handoff_flags()
     assert "ESCALATE_HANDOFF" not in _handoff_flags()
+
+
+def test_self_plan_change_does_not_send_adjustment(monkeypatch):
+    """未绑定客户要求改方案：不发模型写的调整，不建单，请其联系营养师或顾问。"""
+    adjustment = "把晚饭主食减半，加一份蛋白，方案改成隔天鱼油。"
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply=adjustment,
+        risk_flags=["NONE"],
+        needs_human=False,
+    )
+    pipe = _pipe(monkeypatch, out)
+    reply = pipe._reply(["帮我调整一下饮食方案"], KF, USER, "plan-self")
+    assert reply == gate_templates.NO_ASSIGNED_ADVISOR
+    assert "请联系营养师或顾问" in reply
+    assert "主食" not in reply
+    assert "鱼油" not in reply
+    assert "ESCALATE_HANDOFF" not in _handoff_flags()
+    assert "DRUG_CONFLICT_TRANSFER" not in _handoff_flags()
+    s = db.get_session()
+    try:
+        drafts = AdviceDraftRepository(s).list_for_client(USER)
+    finally:
+        s.close()
+    assert not any("主食" in (row.draft_text or "") or "鱼油" in (row.draft_text or "")
+                   for row in drafts)
+
+
+def test_bound_plan_change_still_holds_with_one_alert(monkeypatch):
+    adjustment = "把晚饭主食减半，方案我先写一版。"
+    out = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply=adjustment,
+        risk_flags=["NONE"],
+        needs_human=False,
+    )
+    pipe = _pipe(monkeypatch, out)
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        profile.age = 40
+        profile.gender = "女"
+        profile.tags_confirmed = True
+        profile.meds_confirmed = True
+        profile.recompute_completeness()
+        ClientRepository(s).bind_advisor(USER, KF, "adv_1")
+        s.commit()
+    finally:
+        s.close()
+    reply = pipe._reply(["帮我调整一下饮食方案"], KF, USER, "plan-bound")
+    assert reply == qa_hold_ack()
+    assert "已转达您的顾问" in reply
+    assert "主食" not in reply
+    assert _handoff_flags() == ["ESCALATE_HANDOFF"]
+    s = db.get_session()
+    try:
+        drafts = AdviceDraftRepository(s).list_for_client(USER)
+    finally:
+        s.close()
+    assert any("主食" in (row.draft_text or "") for row in drafts)
 
 
 def test_needs_human_false_strips_model_handoff_sentence(monkeypatch):
