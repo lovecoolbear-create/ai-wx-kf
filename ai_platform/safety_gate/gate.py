@@ -265,10 +265,18 @@ class SafetyGate:
                 and _any_match(redlines.SUPPLEMENT_PATTERNS, raw_text)
                 and not redlines.is_adherence_reminder(raw_text)):
             why = f"meds={meds_note}" if meds_note else "drug_in_dialog"
+            from shared.constants.service_mode import client_has_advisor
+            # 没挂顾问：不建用药冲突单，也不进公共队列。话术请客户自己联系。
+            if client_has_advisor(client):
+                conflict_reply = templates.DRUG_CONFLICT_TRANSFER_REPLY
+                conflict_alerts = ["DRUG_CONFLICT_TRANSFER"]
+            else:
+                conflict_reply = templates.DRUG_CONFLICT_SELF_REPLY
+                conflict_alerts = []
             return GateResult(
                 action=GateAction.TRANSFER_HUMAN,
-                reply=templates.DRUG_CONFLICT_TRANSFER_REPLY,
-                alerts=["DRUG_CONFLICT_TRANSFER"],
+                reply=conflict_reply,
+                alerts=conflict_alerts,
                 normalized_metrics=normalized,
                 reasons=["drug_conflict_gate", why],
             )
@@ -535,7 +543,7 @@ class SafetyGate:
 
     def _escalate_text_for_client(self, client: Optional[ClientContext],
                                   reply: str) -> str:
-        """没挂顾问：留下已经过红线的正文，删掉转交句和空承接，再补一句没有顾问。
+        """没挂顾问：留下已经过红线的正文，删掉转交句和空承接，再请其联系营养师或顾问。
 
         正文删光了就只发那一句。已挂顾问的空承接（好的、请稍等）换成升级模板，
         其余草稿不动。危急和急救红线在更早的分支返回，不经过这里。

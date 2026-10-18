@@ -5,16 +5,20 @@
 记录在不在由代码查库，即使模型标成问答也不暂缓。
 症状是代码硬闸：已经建了转交告警、并且有绑定顾问时，才换成无时效回执。
 没建单就不说已经转达。回复时限在调用时读取，默认不承诺。
+服务模式不决定暂缓。截短后缀除外：自用说接着问我，已挂顾问可以说再问顾问。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from ai_platform.safety_gate.gate import GateAction
+from shared.constants.service_mode import is_advisor_bound
 from shared.utils.handoff_copy import receipt_for
 
 # 通识短答直发字数上限（超出截断并提示可再问）
 _LIFESTYLE_MAX_CHARS = 280
+_TRUNC_SELF = "…想细聊可以接着问我。"
+_TRUNC_BOUND = "…若需要更细的个性化安排，可再问顾问。"
 
 
 def qa_hold_ack(*, include_window: bool = True) -> str:
@@ -32,12 +36,20 @@ class SendDecision:
     draft_text: str = ""
 
 
-def _shorten(text: str, limit: int = _LIFESTYLE_MAX_CHARS) -> str:
+def _advisor_known(service_mode: str | None, advisor_userid: str | None) -> bool:
+    """截短后缀用。有顾问账号，或模式已是 advisor_bound，才提顾问。"""
+    if (advisor_userid or "").strip():
+        return True
+    return is_advisor_bound(service_mode)
+
+
+def _shorten(text: str, limit: int = _LIFESTYLE_MAX_CHARS, *,
+             bound: bool = False) -> str:
     text = (text or "").strip()
     if len(text) <= limit:
         return text
     cut = text[: limit - 1].rstrip("，,。.；;、 ")
-    return cut + "…若需要更细的个性化安排，可再问顾问。"
+    return cut + (_TRUNC_BOUND if bound else _TRUNC_SELF)
 
 
 def _handoff_receipt(alerts: list[str], advisor_userid: str | None, *,
@@ -66,7 +78,7 @@ def decide_client_send(*, gate_action: str, intent: str | None,
     """
     alerts = alerts or []
     reply = reply or ""
-    _ = service_mode
+    bound = _advisor_known(service_mode, advisor_userid)
 
     # 危急 / 转人工 → 必须直出。这些模板不附回复时限。
     if gate_action in (GateAction.ALERT.value, GateAction.TRANSFER_HUMAN.value):
@@ -78,7 +90,7 @@ def decide_client_send(*, gate_action: str, intent: str | None,
             if handed:
                 return SendDecision("hold", handed, True, draft_text=reply)
             return SendDecision(
-                "send", _shorten(reply), True, draft_text=reply)
+                "send", _shorten(reply, bound=bound), True, draft_text=reply)
         # 其余 REPLACE 为红线话术 → 直出
         return SendDecision("send", reply, False)
 
@@ -114,6 +126,6 @@ def decide_client_send(*, gate_action: str, intent: str | None,
         if qa_subtype == "medical":
             return SendDecision("send", reply, True, draft_text=reply)
         return SendDecision(
-            "send", _shorten(reply), True, draft_text=reply)
+            "send", _shorten(reply, bound=bound), True, draft_text=reply)
     # input / chat / escalate（未走告警的）→ 直出
     return SendDecision("send", reply, False)

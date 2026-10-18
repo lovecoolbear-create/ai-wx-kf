@@ -157,7 +157,9 @@ def test_drug_in_dialog_escalates_without_profile_meds():
     r = _gate().run(
         "能补铬吗", out, full, dialog_text="我在吃二甲双胍")
     assert r.action == GateAction.TRANSFER_HUMAN
-    assert "DRUG_CONFLICT_TRANSFER" in r.alerts
+    assert r.alerts == []
+    assert "请联系营养师或顾问" in r.reply
+    assert "铬可以补" not in r.reply
 
 
 # ---------- A12 / R14 ----------

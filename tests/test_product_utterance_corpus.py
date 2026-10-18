@@ -289,5 +289,6 @@ def test_meds_client_supplement_transfers():
         CLIENT_MEDS,
     )
     assert r.action == GateAction.TRANSFER_HUMAN
-    assert "DRUG_CONFLICT_TRANSFER" in r.alerts
+    assert r.alerts == []
+    assert "请联系营养师或顾问" in r.reply
     assert "可以买" not in r.reply

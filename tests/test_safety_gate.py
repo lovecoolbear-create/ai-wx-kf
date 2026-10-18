@@ -158,12 +158,28 @@ def test_emergency_ask_alerted():
 
 # ---- 4. 用药冲突闸 ----
 
-def test_drug_conflict_transfer_for_meds_client():
+def test_drug_conflict_unbound_contacts_without_ticket():
+    """没挂顾问：冲突闸仍拦住荐品，但不建单，请客户自己联系。"""
     gate = make_gate()
     out = make_output(intent="qa", qa_subtype="lifestyle", draft="铬有助于胰岛素敏感性...")
     r = gate.run("朋友推荐我补铬，要不要买？", out, CLIENT_MEDS)
     assert r.action == GateAction.TRANSFER_HUMAN
+    assert r.alerts == []
+    assert "请联系营养师或顾问" in r.reply
+    assert "已为您转交" not in r.reply
+    assert "铬有助于" not in r.reply
+
+
+def test_drug_conflict_transfer_for_bound_meds_client():
+    gate = make_gate()
+    out = make_output(intent="qa", qa_subtype="lifestyle", draft="铬有助于胰岛素敏感性...")
+    bound = ClientContext(
+        client_id="c2", meds=["二甲双胍"], profile_completeness=0.9,
+        service_mode="advisor_bound", bound_advisor_userid="adv_1")
+    r = gate.run("朋友推荐我补铬，要不要买？", out, bound)
+    assert r.action == GateAction.TRANSFER_HUMAN
     assert "DRUG_CONFLICT_TRANSFER" in r.alerts
+    assert "已为您转交" in r.reply
 
 def test_no_conflict_for_med_free_client():
     gate = make_gate()
