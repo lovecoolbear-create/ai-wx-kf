@@ -156,18 +156,28 @@ def test_food_object_is_not_short_checkin():
     assert statement_checkin("没吃") == AdherenceStatus.NO
     assert statement_checkin("已吃") == AdherenceStatus.YES
     assert statement_checkin("未吃") == AdherenceStatus.NO
+    assert statement_checkin("吃过了") == AdherenceStatus.YES
+    assert statement_checkin("吃啦") == AdherenceStatus.YES
     assert statement_checkin("今天吃了") == AdherenceStatus.YES
     assert statement_checkin("今天没吃") == AdherenceStatus.NO
     assert statement_checkin("忘记吃了") == AdherenceStatus.NO
     assert statement_checkin("还没吃") == AdherenceStatus.NO
+    assert statement_checkin("没吃过") == AdherenceStatus.NO
     assert statement_checkin("吃了，血糖6.1") == AdherenceStatus.YES
     assert statement_checkin("吃了苹果") is None
     assert statement_checkin("孩子吃了") is None
+    assert statement_checkin("嗯") is None
+    assert statement_checkin("好了") is None
     assert infer_adherence("吃了") == AdherenceStatus.YES
+    assert infer_adherence("吃过了") == AdherenceStatus.YES
+    assert infer_adherence("吃啦") == AdherenceStatus.YES
     assert infer_adherence("吃了苹果") is None
     assert infer_adherence("吃了肯德基") is None
     assert infer_adherence("有没有吃过肯德基") is None
     assert pending_checkin("吃了") == AdherenceStatus.YES
+    assert pending_checkin("吃过了") == AdherenceStatus.YES
+    assert pending_checkin("吃啦") == AdherenceStatus.YES
+    assert pending_checkin("没吃过") == AdherenceStatus.NO
     assert pending_checkin("吃了苹果") is None
     assert pending_checkin("鱼油吃了") == AdherenceStatus.YES
     assert pending_checkin("吃了，血糖 6.1") == AdherenceStatus.YES
@@ -204,6 +214,7 @@ def test_menu_head_falls_back_to_plan_name():
     assert adherence_menu_clicks() == [(ADH_MENU_YES, "已吃"), (ADH_MENU_NO, "未吃")]
     assert "完成" not in WINDOW_CUE
     assert "吃了" in WINDOW_CUE and "没吃" in WINDOW_CUE
+    assert "吃过了" in WINDOW_CUE and "已吃" in WINDOW_CUE
 
 
 def test_send_msgmenu_payload_is_kf_menu_not_template_card():
@@ -549,3 +560,41 @@ def test_expired_window_bare_ate_does_not_write(monkeypatch):
     reply = _reply(pipe, "吃了", "expired")
     assert sm.NO_PLAN_GUIDE not in reply
     assert _adh(_records()) == []
+
+
+
+
+def test_pending_chiguole_with_model_draft_still_receipt(monkeypatch):
+    """复现 2026-10-18：窗内回「吃过了」，模型带了草稿+澄清，客户仍应看到打卡回执。"""
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="好的～",
+        clarification_needed=True,
+        clarification_question=(
+            "想跟您确认一下：您是要记饮食、运动或身体指标，"
+            "还是有营养/生活方式方面的问题？直接回一句，我按您的意思处理～"
+        ),
+    )
+    pipe, stub, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    reply = _reply(pipe, "吃过了", "t-chiguole")
+    assert stub.calls == 1
+    assert _adh(_records()) == ["yes"]
+    assert reply == "已记下：今天鱼油已吃"
+    assert "想跟您确认一下" not in reply
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_pending_chila_is_yes(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="",
+    )
+    pipe, _, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    reply = _reply(pipe, "吃啦", "t-chila")
+    assert _adh(_records()) == ["yes"]
+    assert reply == "已记下：今天鱼油已吃"
+

@@ -681,6 +681,10 @@ class SafetyGate:
     def _schema_completeness(output: UnderstandingOutput) -> float:
         """必填字段覆盖率：意图必有；input 类看提取完整度，qa 类看 draft_reply。"""
         if output.intent.value == "input":
+            # 方案依从也算有效提取。不算进去时仅依从打卡置信度只有 0.65，
+            # 会掉进「记饮食还是运动」澄清，客户明明回了吃过了也看不到回执。
+            if output.extracted_data.adherence is not None:
+                return 0.85
             if not (output.extracted_data.metrics
                     or output.extracted_data.diet
                     or output.extracted_data.exercise
@@ -707,3 +711,4 @@ class SafetyGate:
             if rng is None or (rng[0] <= m.value <= rng[1]):
                 ok += 1
         return ok / len(metrics)
+

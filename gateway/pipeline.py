@@ -1986,10 +1986,14 @@ class KfPipeline:
             signal = pending_checkin(src, names, title)
             ex.adherence = signal
             checkin = signal is not None
-            if signal is not None and result.output.intent in (
-                    Intent.CHAT, Intent.QA):
-                result.output.intent = Intent.INPUT
-                result.output.qa_subtype = None
+            if signal is not None:
+                # 模型常把「吃过了」当成含糊闲聊并标澄清；窗内短确认已认定，
+                # 清掉澄清标记，避免闸门再问「记饮食还是运动」。
+                result.output.clarification_needed = False
+                result.output.clarification_question = None
+                if result.output.intent in (Intent.CHAT, Intent.QA):
+                    result.output.intent = Intent.INPUT
+                    result.output.qa_subtype = None
         elif adherence_for_plan_context(src, names, title) is not None:
             guessed = adherence_for_plan_context(src, names, title)
             ex.adherence = guessed
@@ -3033,15 +3037,18 @@ class KfPipeline:
                     alerts, gate_result, result.output, profile,
                     open_kfid, external_userid, text)
 
-            # 仅依从打卡且草稿为空时，给一句短回执（系统直出，顾问不审）。
-            # 依从没被算进置信度，空草稿常被闸门换成「记饮食还是运动」；
-            # 已经写下打卡时，用短回执换掉这句空问。没写入就不说已记下。
-            _adh_draft = ""
-            if result.output is not None:
-                _adh_draft = (result.output.draft_reply or "").strip()
+            # 仅依从打卡：系统短回执盖掉空稿、泛澄清，以及模型随口「好的～」。
+            # 依从没进置信度时会问「记饮食还是运动」；置信度修好后模型短草稿
+            # 又会直接放行。已经写下打卡时，用回执换掉这些。没写入就不说已记下。
+            # 同轮还有指标/饮食等时保留模型稿（例如「吃了，血糖 6.1」）。
             _generic_clarify = (
                 (final_reply or "").strip()
                 == gate_templates.CLARIFICATION_FALLBACK.strip()
+            )
+            _only_adh_logged = (
+                "logged_adherence" in saved_claim_types
+                and not (saved_claim_types & {
+                    "logged_metric", "logged_meal", "logged_exercise"})
             )
             if (result.output is not None
                     and result.output.intent.value == "input"
@@ -3049,7 +3056,8 @@ class KfPipeline:
                     and "logged_adherence" in saved_claim_types
                     and (
                         not (final_reply or "").strip()
-                        or (not _adh_draft and _generic_clarify)
+                        or _generic_clarify
+                        or _only_adh_logged
                     )):
                 adh = result.output.extracted_data.adherence
                 if adh == AdherenceStatus.YES:
