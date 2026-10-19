@@ -353,11 +353,17 @@ class RecordRepository:
             return rec
         return None
 
-    def latest_logged(self, client_id: int, hours: int = 4, kind: str | None = None):
-        """近几小时内最近一条未撤销打卡。kind=diet|exercise|metric 时按内容过滤。"""
+    def latest_logged(self, client_id: int, hours: int = 4, kind: str | None = None,
+                      *, minutes: int | None = None):
+        """近几小时内最近一条未撤销打卡。kind=diet|exercise|metric 时按内容过滤。
+
+        minutes 优先于 hours，给「这餐还开着」这种短窗口用。
+        """
         from datetime import datetime, timedelta
         from shared.utils.health_context import is_revoked_record
-        since = datetime.utcnow() - timedelta(hours=hours)
+        span = (timedelta(minutes=minutes) if minutes is not None
+                else timedelta(hours=hours))
+        since = datetime.utcnow() - span
         rows = self.s.scalars(
             select(HealthRecord)
             .where(HealthRecord.client_id == client_id,
@@ -520,6 +526,67 @@ class RecordRepository:
         if changed:
             self.s.commit()
         return True
+
+    def append_diet_foods(self, record: HealthRecord, names: list[str], *,
+                          source_text: str = "") -> list[str] | None:
+        """把新食物并进这一餐，不另开一条。返回合并后的菜名；没有新菜则 None。
+
+        调用方须先确认这餐仍在窗口内。这里只改库，不决定是不是在加菜。
+        """
+        from datetime import datetime
+        from sqlalchemy.orm.attributes import flag_modified
+        from shared.utils.health_context import is_revoked_record
+        from shared.utils.meal_correction import display_food_names
+
+        if record is None or is_revoked_record(record) or not record.diet:
+            return None
+        rows = [d for d in record.diet if isinstance(d, dict)]
+        if not rows:
+            return None
+        merged = display_food_names(rows)
+        added = False
+        for raw in names or []:
+            name = str(raw or "").strip()
+            if not name or name in merged:
+                continue
+            merged.append(name)
+            added = True
+        if not added:
+            return None
+        first = dict(rows[0])
+        if not first.get("original_item"):
+            originals = []
+            for row in rows:
+                prev = str(row.get("item") or "").strip()
+                if prev and prev not in originals:
+                    originals.append(prev)
+            if originals:
+                first["original_item"] = (
+                    originals[0] if len(originals) == 1 else "、".join(originals))
+        meal = first.get("meal")
+        for row in rows:
+            if row.get("meal"):
+                meal = row.get("meal")
+                break
+        if meal:
+            first["meal"] = meal
+        first["foods"] = list(merged)
+        first["item"] = "、".join(merged)
+        source = (source_text or "").strip()
+        if source:
+            piece = f"客户补充：{source}"
+            existing = (first.get("note") or "").strip()
+            if source not in existing:
+                first["note"] = f"{existing}；{piece}" if existing else piece
+        record.diet = [first]
+        flag_modified(record, "diet")
+        raw_text = (record.raw_text or "").rstrip()
+        if source and source not in raw_text:
+            record.raw_text = (
+                f"{raw_text}\n客户补充：{source}" if raw_text else f"客户补充：{source}")
+        record.edited_at = datetime.utcnow()
+        self.s.commit()
+        return merged
 
     def append_diet_correction(self, record: HealthRecord, user_text: str) -> bool:
         return self.append_record_correction(record, user_text, kind="diet")

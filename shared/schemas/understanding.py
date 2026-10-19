@@ -138,11 +138,26 @@ class UnderstandingOutput(BaseModel):
     clarification_needed: bool = False
     clarification_question: Optional[str] = None
     draft_reply: str = ""
+    # 模型判断这一轮食物要不要并进 open_meal。append / new；空表示没表态。
+    # 窗口和记录是否还在由代码复核，模型不报钟点。
+    meal_action: Optional[str] = None
     # 模型判断这一轮要不要顾问接手。代码再看有没有挂顾问，决定是否落告警。
     needs_human: bool = False
     needs_human_reason: str = ""
     # 代码侧标记，模型不必输出。meal_critique = 追问餐评定稿，禁止截断/RAG/整段换话术
     reply_lock: Optional[str] = None
+
+    @field_validator("meal_action", mode="before")
+    @classmethod
+    def coerce_meal_action(cls, v):
+        if v is None:
+            return None
+        text = str(v).strip().lower()
+        if text in {"", "null", "none"}:
+            return None
+        if text in {"append", "new"}:
+            return text
+        return None
 
     @field_validator("needs_human", mode="before")
     @classmethod

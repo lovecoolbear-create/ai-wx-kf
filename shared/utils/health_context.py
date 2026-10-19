@@ -83,6 +83,9 @@ _VL_LABEL_MAX = 36
 _FOODS_MAX = 80
 _NOTE_MAX = 80
 _DIET_DAY_CAP = 14
+# 刚记下的一餐还能往里加菜的窗口。过了就不再当成「这餐还开着」。
+# 模型只看见有没有这条事实，不自己算钟点。
+OPEN_MEAL_MINUTES = 120
 _MEALS_PER_DAY = 8
 _BARE_SKIP = {"未吃", "没吃", "不吃", "不吃了", "跳过", "跳过了"}
 _SKIP_ITEM = re.compile(
@@ -423,6 +426,7 @@ def build_health_context(profile, records: list, plan=None,
         cutoff = (today - timedelta(days=n - 1)).isoformat()
         return sum(1 for d in days_with_record if d >= cutoff)
 
+    open_meal = _open_meal_fact(recs, now)
     health = {
         "as_of": today.isoformat(),
         "window_days": window_days,
@@ -442,6 +446,8 @@ def build_health_context(profile, records: list, plan=None,
             newest_diet_at.replace(tzinfo=timezone.utc).isoformat()
             if newest_diet_at is not None else None
         ),
+        # 最近一餐仍在短窗口内才有。null = 没有可补的那一餐。事实，不是意图。
+        "open_meal": open_meal,
         # 最新在前，最多 18 条。旧实现 [:18] 留的是窗口里最早的几天。
         "recent_timeline": list(reversed(recent_lines[-18:])),
         "plan": {
@@ -455,9 +461,46 @@ def build_health_context(profile, records: list, plan=None,
             "recent_diet 与 recent_timeline 都按时间新到旧排列，第一条是最近一餐或最近一条记录。同一条打卡里的多道菜已合成一餐，不会把最后一道汤单独当成「这顿」。"
             "diet_by_day 按日期新到旧，一天一行，写当天餐数、未吃的餐和每餐食材"
             "（有菜名清单用清单，只有识图长描述时用短标签）。这是事实，不是建议。"
+            "open_meal 只在最近一餐仍处于短窗口内时给出（record_id、foods、meal、age_minutes）；"
+            "为 null 表示没有可补的那一餐，不要编一餐出来，也不要自己判断窗口过没过。"
         ),
     }
     return health
+
+
+def _open_meal_fact(recs: list, now: datetime) -> Optional[dict]:
+    """最新一条饮食。超出窗口就返回 None，更早的一餐不算还开着。"""
+    from shared.utils.meal_correction import display_food_names
+
+    now_utc = _as_naive_utc(now) or datetime.utcnow()
+    for record in reversed(recs or []):
+        if is_revoked_record(record):
+            continue
+        diet = list(getattr(record, "diet", None) or [])
+        if not diet:
+            continue
+        created = _as_naive_utc(getattr(record, "created_at", None))
+        if created is None:
+            return None
+        age = (now_utc - created).total_seconds() / 60
+        if age > OPEN_MEAL_MINUTES:
+            return None
+        foods = display_food_names(diet)
+        if not foods:
+            return None
+        meal = None
+        for row in diet:
+            if isinstance(row, dict) and row.get("meal"):
+                meal = str(row.get("meal"))
+                break
+        return {
+            "record_id": getattr(record, "id", None),
+            "foods": foods,
+            "meal": meal,
+            "age_minutes": int(max(0, age)),
+            "logged_at": created.replace(tzinfo=timezone.utc).isoformat(),
+        }
+    return None
 
 
 def profile_block(profile) -> dict[str, Any]:

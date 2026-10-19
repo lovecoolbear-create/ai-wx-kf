@@ -165,3 +165,24 @@ def test_guard_weight_not_hijacked_by_session_glucose():
     assert metrics[0].value == 70.0
     assert "体重" in r.output.draft_reply
     assert "血糖" not in r.output.draft_reply
+
+
+def test_meal_action_unknown_does_not_break_parse():
+    raw = """{
+      "intent": "input",
+      "qa_subtype": null,
+      "extracted_data": {"metrics": [], "diet": [{"item": "苹果", "amount_text": "一个", "meal": null}], "symptoms": [], "adherence": null},
+      "risk_flags": ["NONE"],
+      "clarification_needed": false,
+      "clarification_question": null,
+      "draft_reply": "加上了",
+      "meal_action": "APPEND",
+      "needs_human": false,
+      "needs_human_reason": ""
+    }"""
+    parsed = Understander._parse(raw, "stub")
+    assert not parsed.parse_error
+    assert parsed.output.meal_action == "append"
+    junk = Understander._parse(raw.replace('"APPEND"', '"maybe"'), "stub")
+    assert not junk.parse_error
+    assert junk.output.meal_action is None
