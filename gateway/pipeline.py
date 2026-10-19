@@ -2322,6 +2322,7 @@ class KfPipeline:
                 service_mode=client.service_mode,
                 consented=client.consented,
             )
+            meal_append_ok = False
             result = self.understander.understand(
                 message_batch=texts,
                 client_context={
@@ -2349,6 +2350,10 @@ class KfPipeline:
                            gate_action="photo_diet_third_party")
                 logger.info("他人餐食只点评不记账 -> %s", external_userid[:8])
                 return reply
+            # 模型判定把食物并进刚记下的那餐。窗口和记录由代码复核。
+            # 写成之后清掉本轮 diet，避免再落一条把同一餐算两次。
+            meal_append_ok = self._append_open_meal(
+                result, profile, records, texts, redline_now)
             # 图片已 VL 描述成功，但理解层 JSON 偶发坏格式 →
             # 不再默认「饮食打卡」：先澄清，避免风景/运动照被乱记
             if result.parse_error and any(
@@ -2981,6 +2986,9 @@ class KfPipeline:
                         "打卡已落库 client=%s metrics=%d diet=%d exercise=%d",
                         external_userid[:8], len(ex.metrics), len(ex.diet),
                         len(ex.exercise))
+            if meal_append_ok:
+                saved_claim_types.add("logged_meal")
+                saved_claim_types.add("updated_meal")
 
             # 告警落库（危急值 / 转人工，工作台队列数据源）
             if gate_result.alerts:
@@ -3351,6 +3359,68 @@ class KfPipeline:
         extra = f"分量：{note}。" if note else ""
         short = desc if len(desc) <= 36 else desc[:36] + "…"
         return f"好的，按刚才那餐记下了：{short}。{extra}"
+
+    def _append_open_meal(
+        self, result, profile, records, texts: list[str], redline_now,
+    ) -> bool:
+        """模型说 meal_action=append 时，把新食物写回窗口内的那一餐。
+
+        不看「再加」这类词。窗口外、库里没有这餐、或这轮还有指标/运动/症状，
+        就不改旧记录，交给后面的正常记账。回执只用写下的菜名。
+        """
+        from shared.schemas.understanding import ExtractedData, Intent
+        from shared.utils.health_context import OPEN_MEAL_MINUTES
+        from shared.utils.meal_correction import (
+            display_food_names, food_names_from_extracted,
+        )
+        from shared.utils.meal_critique import render_critique_text
+        from shared.utils.photo_intent import user_text_only
+
+        if redline_now or result is None or getattr(result, "output", None) is None:
+            return False
+        output = result.output
+        if getattr(output, "meal_action", None) != "append":
+            return False
+        ex = output.extracted_data
+        if ex is None or not ex.diet:
+            return False
+        if ex.exercise or ex.metrics or ex.symptoms:
+            return False
+        names = food_names_from_extracted(ex.diet)
+        if not names:
+            return False
+        rec = records.latest_logged(
+            profile.id, minutes=OPEN_MEAL_MINUTES, kind="diet")
+        if rec is None:
+            return False
+        preview = display_food_names(rec.diet)
+        for name in names:
+            if name not in preview:
+                preview.append(name)
+        if len(preview) == len(display_food_names(rec.diet)):
+            return False
+        receipt = render_critique_text(items=preview, logged=True)
+        if not (receipt or "").strip():
+            return False
+        if SafetyGate._check_output_redlines(receipt) is not None:
+            logger.info("加菜回执触红线，不写入 -> %s", str(profile.id))
+            return False
+        merged = records.append_diet_foods(
+            rec, names, source_text=user_text_only(texts))
+        if not merged:
+            return False
+        receipt = render_critique_text(items=merged, logged=True) or receipt
+        output.intent = Intent.CHAT
+        output.qa_subtype = None
+        output.extracted_data = ExtractedData()
+        output.clarification_needed = False
+        output.clarification_question = None
+        output.draft_reply = receipt
+        output.needs_human = False
+        output.needs_human_reason = ""
+        output.reply_lock = "meal_critique"
+        logger.info("食物并入最近一餐 -> %s +%s", str(profile.id), "、".join(names))
+        return True
 
     def _apply_meal_slot_correction(self, history, user_text: str, profile, records) -> str | None:
         """「我的晚餐 / 改成午餐」只改最近一餐的 meal 字段，不新开一条。"""

@@ -68,6 +68,32 @@ def test_empty_records_no_invented_metrics():
     assert h["recent_timeline"] == []
     assert h["diet_by_day"] == []
     assert h["plan"] is None
+    assert h["open_meal"] is None
+
+
+def test_open_meal_fact_only_inside_short_window():
+    """刚记下的一餐带 record_id 和菜名；超过窗口就是 null，不拿更早的一餐顶上。"""
+    now = datetime(2026, 10, 19, 19, 37, tzinfo=UTC)
+    foods = ["紫米饭", "鸡胸肉", "卤牛肉"]
+    fresh = SimpleNamespace(
+        id=38,
+        created_at=now - timedelta(minutes=3),
+        metrics=[], diet=[{"item": "、".join(foods), "foods": foods, "meal": "dinner"}],
+        adherence=None,
+    )
+    stale = SimpleNamespace(
+        id=7,
+        created_at=now - timedelta(minutes=180),
+        metrics=[], diet=[{"item": "燕麦", "foods": ["燕麦"], "meal": "breakfast"}],
+        adherence=None,
+    )
+    opened = build_health_context(SimpleNamespace(), [stale, fresh], now=now)
+    assert opened["open_meal"]["record_id"] == 38
+    assert opened["open_meal"]["foods"] == foods
+    assert opened["open_meal"]["meal"] == "dinner"
+    assert opened["open_meal"]["age_minutes"] <= 3
+    closed = build_health_context(SimpleNamespace(), [stale], now=now)
+    assert closed["open_meal"] is None
 
 
 def test_recent_diet_newest_first():
@@ -248,7 +274,7 @@ def test_prompt_cites_diet_days_and_drops_empty_archive_padding():
     from pathlib import Path
 
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.17" in prompt.splitlines()[0]
+    assert "v1.1.18" in prompt.splitlines()[0]
     assert "结合慢病、用药、方案、已有指标作答" not in prompt
     assert "diet_by_day" in prompt
     assert "每一天" in prompt

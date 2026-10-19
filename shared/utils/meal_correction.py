@@ -221,6 +221,56 @@ def foods_from_record(diet: list[dict] | None) -> list[str]:
     return out
 
 
+def display_food_names(diet: list[dict] | None) -> list[str]:
+    """给模型和回执看的菜名。有清单用清单；只有长描述时留一个短标签，不把整段识图塞进去。"""
+    names = foods_from_record(diet)
+    if names:
+        return names
+    out: list[str] = []
+    for d in diet or []:
+        if not isinstance(d, dict):
+            continue
+        item = str(d.get("item") or "").strip()
+        if not item:
+            continue
+        if len(item) > 80:
+            item = item[:79].rstrip() + "…"
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def food_names_from_extracted(items) -> list[str]:
+    """模型抽出的新增食物。有 foods 用 foods；否则用 item，数量写在菜名前面。"""
+    names: list[str] = []
+    for raw in items or []:
+        if isinstance(raw, dict):
+            foods = raw.get("foods")
+            item = raw.get("item")
+            amount = raw.get("amount_text")
+        else:
+            foods = getattr(raw, "foods", None)
+            item = getattr(raw, "item", None)
+            amount = getattr(raw, "amount_text", None)
+        chunk: list[str] = []
+        if isinstance(foods, list) and any(str(f).strip() for f in foods):
+            for f in foods:
+                text = str(f).strip()
+                if text:
+                    chunk.append(text)
+        else:
+            text = str(item or "").strip()
+            if text:
+                qty = str(amount or "").strip()
+                if qty and qty not in text:
+                    text = f"{qty}{text}"
+                chunk.append(text)
+        for text in chunk:
+            if text not in names:
+                names.append(text)
+    return names
+
+
 def foods_from_records(records) -> list[str]:
     """同一餐的多条打卡拼成一份菜名，顺序按记录先后。"""
     out: list[str] = []

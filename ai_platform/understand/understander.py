@@ -470,6 +470,12 @@ class Understander:
             data["qa_subtype"] = None
         if data.get("clarification_question") in ("null", "None"):
             data["clarification_question"] = None
+        action = data.get("meal_action")
+        if isinstance(action, str):
+            action = action.strip().lower()
+            data["meal_action"] = action if action in {"append", "new"} else None
+        else:
+            data["meal_action"] = None
         flags = data.get("risk_flags")
         if isinstance(flags, list):
             known = {"NONE", "CRITICAL_HYPOGLYCEMIA", "CRITICAL_HYPERGLYCEMIA",
