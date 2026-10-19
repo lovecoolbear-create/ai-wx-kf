@@ -1,14 +1,17 @@
 """企微聊天侧边栏（主路径 Phase 1）
 
 顾问在客户对话框旁打开：
-  /sidebar?t=<SIDEBAR_TOKEN>&u=<external_userid>&advisor=<顾问userid>
+  /sidebar?t=<SIDEBAR_TOKEN>&u=<external_userid>
 
-鉴权（P0 修复 2026-10-11）：
+鉴权：
 - 独立 SIDEBAR_TOKEN，不再与工作台共用 WORKBENCH_TOKEN；
-- 白名单（ADVISOR_USERIDS）启用时，调用者必须带合法 advisor 身份，
-  且只能读写自己绑定客户的档案（查 ClientProfile.bound_advisor_userid）；
+- 默认身份来自企业微信 OAuth 会话 Cookie `wb_advisor_sess`（见 /auth/wecom/login）。
+  `?advisor=` 不能授权。白名单（ADVISOR_USERIDS）启用时，会话 userid 不在名单内 → 403；
+  只能读写自己绑定客户的档案（查 ClientProfile.bound_advisor_userid）；
 - bind/unbind 只能操作调用者自己的绑定。
+- 紧急回滚：ADVISOR_AUTH=legacy 恢复 `?advisor=` 自报。
 未配置白名单时为开发期行为（不隔离），与工作台一致。
+当前客户 external_userid 仍由 `u=` 传入（getCurExternalContact 属 B-PR2，本模块不做）。
 
 一屏：有数据才显示——禁忌红条、体征曲线、最近饮食/运动、待确认；
 「我最近怎么样」草稿区始终保留（操作面）。
@@ -19,7 +22,7 @@ import html
 import secrets
 from urllib.parse import quote
 
-from fastapi import APIRouter, Form, HTTPException, Query
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ai_platform.shadow.howami import generate_howami
@@ -41,20 +44,18 @@ def _allowed_advisors() -> list[str]:
     return advisor_userids_from_env()
 
 
-def _resolve_advisor(advisor_q: str) -> str:
-    """返回白名单校验通过的顾问 userid；未配置白名单时返回空（不隔离，开发期行为）。"""
-    allowed = _allowed_advisors()
-    if not allowed:
-        return ""
-    cand = (advisor_q or "").strip()
-    return cand if cand in allowed else ""
+def _resolve_advisor(request: Request, advisor_q: str) -> str:
+    """OAuth 会话 userid；legacy 时只认 ?advisor=。未配置白名单则返回空（不隔离）。"""
+    from gateway.auth.wecom_oauth import resolve_advisor_userid
+    return resolve_advisor_userid(request, advisor_q, legacy_cookie=False)
 
 
-def _require_advisor(advisor_q: str) -> str:
-    """白名单启用时调用者必须携带合法顾问身份，否则 403。"""
-    adv = _resolve_advisor(advisor_q)
+def _require_advisor(request: Request, advisor_q: str) -> str:
+    """白名单启用时必须已有合法顾问身份，否则 403。查询参数不能代替会话。"""
+    adv = _resolve_advisor(request, advisor_q)
     if _allowed_advisors() and not adv:
-        raise HTTPException(status_code=403, detail="缺少顾问身份（advisor 参数）")
+        raise HTTPException(
+            status_code=403, detail="缺少顾问身份，请通过企业微信登录")
     return adv
 
 
@@ -67,7 +68,24 @@ def _owned_client_or_none(session, u: str, adv: str):
 
 
 def create_sidebar_router(token: str) -> APIRouter:
-    router = APIRouter(prefix="/sidebar", tags=["sidebar"])
+    def _oauth_write_guard(request: Request) -> None:
+        """默认模式下，写操作只认 OAuth 会话，不认 ?advisor=。"""
+        from gateway.auth.wecom_oauth import advisor_auth_mode
+        if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            return
+        if advisor_auth_mode() == "legacy":
+            return
+        if not _allowed_advisors():
+            return
+        if not _resolve_advisor(request, ""):
+            raise HTTPException(
+                status_code=403, detail="缺少顾问身份，请通过企业微信登录")
+
+    router = APIRouter(
+        prefix="/sidebar",
+        tags=["sidebar"],
+        dependencies=[Depends(_oauth_write_guard)],
+    )
 
     def _auth(t: str) -> None:
         if not t or not secrets.compare_digest(t, token):
@@ -75,13 +93,14 @@ def create_sidebar_router(token: str) -> APIRouter:
 
     @router.get("", response_class=HTMLResponse)
     def sidebar_home(
+        request: Request,
         t: str = Query(""),
         u: str = Query("", description="external_userid"),
         ok: str = Query(""),
-        advisor: str = Query("", description="顾问 userid（白名单启用时必填）"),
+        advisor: str = Query("", description="legacy 模式下的顾问 userid"),
     ):
         _auth(t)
-        adv = _require_advisor(advisor)
+        adv = _require_advisor(request, advisor)
         if not u:
             return HTMLResponse(_shell(
                 t, "",
@@ -130,14 +149,15 @@ def create_sidebar_router(token: str) -> APIRouter:
 
     @router.post("/pending/{pending_id}/resolve")
     def resolve_pending(
+        request: Request,
         pending_id: int,
         t: str = Form(...),
         u: str = Form(...),
         action: str = Form(...),
-        advisor: str = Query("", description="顾问 userid（白名单启用时必填）"),
+        advisor: str = Query("", description="legacy 模式下的顾问 userid"),
     ):
         _auth(t)
-        adv = _require_advisor(advisor)
+        adv = _require_advisor(request, advisor)
         init_db()
         session = get_session()
         try:
@@ -155,13 +175,14 @@ def create_sidebar_router(token: str) -> APIRouter:
 
     @router.post("/howami")
     def gen_howami(
+        request: Request,
         t: str = Form(...),
         u: str = Form(...),
-        advisor: str = Query("", description="顾问 userid（白名单启用时必填）"),
+        advisor: str = Query("", description="legacy 模式下的顾问 userid"),
     ):
         """生成「我最近怎么样」草稿并落库；不向客户发送。"""
         _auth(t)
-        adv = _require_advisor(advisor)
+        adv = _require_advisor(request, advisor)
         init_db()
         session = get_session()
         try:
@@ -191,12 +212,13 @@ def create_sidebar_router(token: str) -> APIRouter:
 
     @router.post("/bind")
     def sidebar_bind(
+        request: Request,
         t: str = Form(...),
         u: str = Form(...),
         target_advisor: str = Form("", description="开发期手动指定绑定目标"),
         legacy_advisor: str = Form("", alias="advisor",
                                    description="兼容旧版表单字段名"),
-        advisor: str = Query("", description="调用者顾问身份（白名单启用时必填）"),
+        advisor: str = Query("", description="legacy 模式下的调用者顾问身份"),
     ):
         """顾问侧一键把当前客户标为已挂顾问（亦可让客户点签名链接自助确认）。
 
@@ -205,7 +227,10 @@ def create_sidebar_router(token: str) -> APIRouter:
         兼容旧字段名 advisor）。
         """
         _auth(t)
-        adv = _resolve_advisor(advisor)
+        adv = _resolve_advisor(request, advisor)
+        if _allowed_advisors() and not adv:
+            raise HTTPException(
+                status_code=403, detail="缺少顾问身份，请通过企业微信登录")
         init_db()
         session = get_session()
         try:
@@ -230,13 +255,17 @@ def create_sidebar_router(token: str) -> APIRouter:
 
     @router.post("/unbind")
     def sidebar_unbind(
+        request: Request,
         t: str = Form(...),
         u: str = Form(...),
-        advisor: str = Query("", description="调用者顾问身份（白名单启用时必填）"),
+        advisor: str = Query("", description="legacy 模式下的调用者顾问身份"),
     ):
         """P0-1：只能解除自己名下的绑定，他人的绑定拒绝操作。"""
         _auth(t)
-        adv = _resolve_advisor(advisor)
+        adv = _resolve_advisor(request, advisor)
+        if _allowed_advisors() and not adv:
+            raise HTTPException(
+                status_code=403, detail="缺少顾问身份，请通过企业微信登录")
         init_db()
         session = get_session()
         try:

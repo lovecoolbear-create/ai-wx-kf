@@ -23,6 +23,8 @@ def app_client(tmp_path, monkeypatch):
         base64.b64encode(os.urandom(32)).decode()[:43])
     monkeypatch.setenv("WORKBENCH_TOKEN", "p0-test-token")
     monkeypatch.setenv("ADVISOR_USERIDS", "adv_a|adv_b")
+    # 本文件覆盖紧急回滚路径（?advisor= 自报）。默认 OAuth 见 test_wecom_oauth_advisor。
+    monkeypatch.setenv("ADVISOR_AUTH", "legacy")
     db.reset_for_tests()
 
     from gateway.webhook.main import build_app

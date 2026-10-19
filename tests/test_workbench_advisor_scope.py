@@ -30,6 +30,8 @@ def _app(monkeypatch):
 
     monkeypatch.setattr("workbench.routes.get_session", fake_session)
     monkeypatch.setenv("ADVISOR_USERIDS", "DaXiong|jin")
+    # 本文件覆盖紧急回滚：?advisor= / Cookie 自报。默认 OAuth 见 test_wecom_oauth_advisor。
+    monkeypatch.setenv("ADVISOR_AUTH", "legacy")
     app = FastAPI()
     app.include_router(create_workbench_router(TOKEN))
     return app, Session
