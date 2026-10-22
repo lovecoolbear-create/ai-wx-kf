@@ -276,7 +276,9 @@ class ReplyGenerator:
             understanding_output.needs_human_reason = (
                 getattr(result, "reason", "") or "")
         from shared.constants import redlines as _rl
-        return _rl.strip_unwarranted_supplement_disclaimer(text, user_text)
+        text = _rl.strip_unwarranted_supplement_disclaimer(text, user_text)
+        text = composer_mod.strip_daily_life_plan_pivot(user_text, text)
+        return text or None
 
     @staticmethod
     def _rag_enrich(hits: list, base_reply: str) -> str:

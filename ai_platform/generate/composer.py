@@ -51,7 +51,8 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 - 热量只能写"约/大概"，禁止精确到个位；禁止承诺疗效（如"吃了就能瘦"）。
 - 「如需长期服用，请与您的医生确认」这句，只允许出现在你真正给出服用/推荐/剂量建议时（如"建议每天吃""每天100mg"）。纯科普（作用、分类、原理、是不是药、食材功效）**硬禁止**写这句，也禁止写「需要说明的是：…不构成对你/您个人是否缺乏/适合补充/适合食用的判断」这类开脱前言——参考草稿里若有，请删掉再输出。普通食物、运动饮食、食材搭配建议永远不带。
 - **禁止**在通识/食材科普末尾贴固定收尾，包括「这是通用健康知识」和复读档案空项。通识直接答完。档案不全时不要另加一套固定补档句。
-- 【收尾】收尾可有可无。要写，就必须落在本轮对话或 profile_card 里的具体事实上。禁止：念档案空项；没给服用建议时写「长期服用请问医生」；每轮都问同一句固定问题；与本轮无关的套话。没有可落地的事实就直接结束，不要硬凑。客户没问档案时，不要用年龄、性别或「无/暂无慢病和用药」收尾。
+- 【收尾】收尾可有可无。要写，就必须落在本轮对话或 profile_card 里的具体事实上。禁止：念档案空项；没给服用建议时写「长期服用请问医生」；每轮都问同一句固定问题；与本轮无关的套话。没有可落地的事实就直接结束，不要硬凑。客户没问档案时，不要用年龄、性别或「无/暂无慢病和用药」收尾。日常生活里客户没问方案时，方案标题和目标不算可落地的事实。
+- 堵车、累、分心、心情这类日常生活，客户没在问方案、补剂、打卡或目标时：先接住这件事，可以点到耗神、注意力或休息。禁止收尾改去讲方案、补剂、打卡或「刚完成…目标」。profile_card 里的目标对不上这一轮就不要拿来收尾；没有对得上的事实就直接结束。方案标题若像内部代号（含 E2E、测试、test、内部码），不要照抄给客户；客户问到方案时只说具体品名（如鱼油），没问时品名也不要拿来收尾。
 
 【材料说明与优先级】
 - user_text：客户本次原话，优先级最高。一切回答先对准它。
@@ -328,6 +329,65 @@ def reply_text(result) -> str | None:
         return result.strip() or None
     text = (getattr(result, "reply", None) or "").strip()
     return text or None
+
+
+# 堵车、累、分心：接住这件事。不是在问方案/打卡。
+_DAILY_LIFE_RE = re.compile(
+    r"堵车|好堵|塞车|堵死|大堵|分心|走神|耗神|犯困|加班|心情|"
+    r"好累|太累|很累|有点累|累死|注意力|心烦|烦躁|烦死"
+)
+# 客户这句已经在问方案或打卡时，不要改写回执。
+_PLAN_ASK_RE = re.compile(
+    r"补剂|方案|打卡|吃了没|吃了吗|吃过没|吃过了|没吃|漏吃|按时|"
+    r"鱼油|钙片|维生素|维D|剂量|目标|计划|E2E|(?<![A-Za-z])test(?![A-Za-z])",
+    re.IGNORECASE,
+)
+# 收尾挂钩方案/补剂/内部代号的那一段。
+_PIVOT_CHUNK_RE = re.compile(
+    r"补剂|方案|打卡|目标|E2E|内部码|测试|(?<![A-Za-z])test(?![A-Za-z])|"
+    r"刚完成|节奏稳",
+    re.IGNORECASE,
+)
+_CHUNK_SPLIT_RE = re.compile(
+    r"(?:…|……|\.{3})?(?:——+|—{2,})|[。！？]+|\n+"
+)
+_PIVOT_LEAD_RE = re.compile(r"[，,]\s*(?=不过|但是)")
+
+
+def daily_life_chat_not_plan_ask(text: str) -> bool:
+    """日常摩擦，且这句不是在问方案、补剂或打卡。"""
+    t = (text or "").strip()
+    if not t or not _DAILY_LIFE_RE.search(t):
+        return False
+    return _PLAN_ASK_RE.search(t) is None
+
+
+def _split_reply_chunks(text: str) -> list[str]:
+    out: list[str] = []
+    for piece in _CHUNK_SPLIT_RE.split(text or ""):
+        out.extend(_PIVOT_LEAD_RE.split(piece))
+    return out
+
+
+def strip_daily_life_plan_pivot(user_text: str, reply: str) -> str:
+    """日常闲聊去掉方案/补剂/打卡/目标收尾。问方案或打卡时原样返回。
+
+    整段都是挂钩、剥完没有正文时返回空串，调用方不要把内部代号发出去。
+    """
+    text = reply or ""
+    if not text.strip() or not daily_life_chat_not_plan_ask(user_text):
+        return text
+    parts = [p.strip(" \t，,；;、") for p in _split_reply_chunks(text)]
+    parts = [p for p in parts if p]
+    kept = [p for p in parts if not _PIVOT_CHUNK_RE.search(p)]
+    if len(kept) == len(parts):
+        return text
+    if not kept:
+        return ""
+    out = "。".join(p.replace("**", "") for p in kept)
+    if not out.endswith(("。", "！", "？", "…")):
+        out += "。"
+    return out
 
 
 def _clean_composed(raw: str) -> str:

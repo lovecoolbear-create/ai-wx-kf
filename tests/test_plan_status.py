@@ -31,3 +31,15 @@ def test_render_active_plan():
     assert "降血脂" in text
     assert "鱼油" in text
     assert "已确认按时吃" in text
+
+
+def test_render_hides_internal_plan_title():
+    plan = SimpleNamespace(
+        status="active", title="E2E补剂测试",
+        starts_on=datetime.now(tz(timedelta(hours=8))).date(),
+        ends_on=None,
+        items=[{"name": "鱼油", "dose": "1粒", "timing": "早"}])
+    text = render_plan_status(plan)
+    assert "鱼油" in text
+    assert "E2E" not in text
+    assert "补剂测试" not in text

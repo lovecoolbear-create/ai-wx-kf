@@ -58,7 +58,18 @@ def build_portrait_facts(
 
     health = health or {}
     plan = health.get("plan") or {}
-    goal = plan.get("title") or plan.get("goal") or None
+    if not isinstance(plan, dict):
+        plan = {}
+    from shared.utils.health_book import customer_plan_label, looks_internal_plan_title
+    raw_title = str(plan.get("title") or "")
+    # 内部代号（E2E补剂测试）不能当「目标」喂给模型，否则闲聊收尾会照抄。
+    label = customer_plan_label(raw_title, plan.get("items") or [])
+    if label:
+        goal = label
+    elif looks_internal_plan_title(raw_title):
+        goal = None
+    else:
+        goal = plan.get("goal") or None
     metrics = health.get("metrics") or {}
     recent_diet = health.get("recent_diet") or []
     recent_timeline = health.get("recent_timeline") or []

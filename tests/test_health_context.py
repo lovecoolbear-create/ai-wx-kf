@@ -41,6 +41,7 @@ def test_metrics_and_timeline():
         [rec(0, diet=[{"item": "菠萝炒饭", "note": "客户更正：表面橙色的是肉松"}])],
     )["recent_diet"])
     assert h["plan"]["items"][0]["name"] == "鱼油"
+    assert h["plan"]["title"] == "降血脂"
     assert h["today_adherence"] == "yes"
     assert any("血糖" in line for line in h["recent_timeline"])
     assert "禁止编造" in h["note"]
@@ -274,7 +275,7 @@ def test_prompt_cites_diet_days_and_drops_empty_archive_padding():
     from pathlib import Path
 
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.19" in prompt.splitlines()[0]
+    assert "v1.1.20" in prompt.splitlines()[0]
     assert "结合慢病、用药、方案、已有指标作答" not in prompt
     assert "diet_by_day" in prompt
     assert "每一天" in prompt
@@ -286,3 +287,20 @@ def test_prompt_cites_diet_days_and_drops_empty_archive_padding():
     assert "最近一两餐" in COMPOSER_SYSTEM
     assert "不要用年龄、性别" in COMPOSER_SYSTEM
     assert "目前档案中无慢病和用药记录" not in COMPOSER_SYSTEM
+    assert "耗神" in prompt
+    assert "不要拉到方案、补剂、打卡或目标" in prompt
+    assert "堵车" in COMPOSER_SYSTEM
+
+
+def test_health_context_hides_internal_plan_title():
+    plan = SimpleNamespace(
+        title="E2E补剂测试", starts_on=None, ends_on=None,
+        items=[{"name": "鱼油", "dose": "1", "timing": "早"}])
+    h = build_health_context(SimpleNamespace(), [], plan=plan)
+    assert h["plan"]["title"] == "鱼油"
+    assert "E2E" not in str(h["plan"])
+    human = SimpleNamespace(
+        title="控糖营", starts_on=None, ends_on=None,
+        items=[{"name": "鱼油", "dose": "1", "timing": "早"}])
+    kept = build_health_context(SimpleNamespace(), [], plan=human)
+    assert kept["plan"]["title"] == "控糖营"
