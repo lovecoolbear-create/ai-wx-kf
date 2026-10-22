@@ -107,3 +107,57 @@ def test_duoda_empty_age_honest():
     ans = render_portrait_answer("你知道我多大吗", p)
     assert "暂无" in ans
     assert "45" not in ans
+
+
+def test_plan_title_is_plan_not_customer_goal():
+    """方案标题标成「方案」。没有另写的目标时，不写成客户的「目标」。"""
+    p = build_portrait_facts(_client(), {
+        "plan": {"title": "稳餐后血糖 90 天计划"},
+    })
+    assert p["plan_title"] == "稳餐后血糖 90 天计划"
+    assert p["goal"] is None
+    assert p["fields"]["plan"]["status"] == "有"
+    assert p["fields"]["goal"]["status"] == "暂无"
+    assert "方案 稳餐后血糖 90 天计划" in p["summary_line"]
+    assert "目标 稳餐后血糖" not in p["summary_line"]
+    assert "目标 暂无" not in p["summary_line"]
+    assert "不是已经完成的目标" in p["note"]
+    assert "不等于目标完成" in p["note"]
+    ans = render_portrait_answer("你有我的档案吗", p)
+    assert "方案 稳餐后血糖 90 天计划" in ans
+    assert "目标 稳餐后血糖" not in ans
+    assert "暂无：目标" not in ans and "目标" not in ans.split("目前已有：", 1)[-1]
+
+
+def test_internal_plan_title_becomes_item_name_still_not_a_goal():
+    p = build_portrait_facts(_client(), {
+        "plan": {"title": "E2E补剂测试", "items": [{"name": "鱼油"}]},
+    })
+    blob = str(p)
+    assert p["plan_title"] == "鱼油"
+    assert p["goal"] is None
+    assert "方案 鱼油" in p["summary_line"]
+    assert "目标" not in p["summary_line"]
+    assert "E2E" not in blob and "测试" not in blob
+
+
+def test_separate_archive_goal_stays_a_goal():
+    p = build_portrait_facts(_client(), {
+        "plan": {"title": "控糖营", "goal": "减脂"},
+    })
+    assert p["plan_title"] == "控糖营"
+    assert p["goal"] == "减脂"
+    assert "方案 控糖营" in p["summary_line"]
+    assert "目标 减脂" in p["summary_line"]
+
+
+def test_plan_alone_counts_as_having_a_profile():
+    p = build_portrait_facts(
+        _client(age=None, gender=None, tags=[], meds=[], profile_completeness=0.0),
+        {"plan": {"title": "控糖营"}},
+    )
+    bad = "目前系统里没有您的档案，关键信息还没有录入。"
+    assert reply_denies_known_portrait(bad, p)
+    out = guard_portrait_reply("你没有我的档案吗", bad, p)
+    assert "方案 控糖营" in out
+    assert "还没有录入" not in out

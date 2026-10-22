@@ -215,12 +215,30 @@ def test_build_profile_card_compact():
               "today_adherence": "yes"}
     card = build_profile_card(client, health)
     assert card["tags"] == ["血糖", "血压"]
-    assert card["goal"] == "稳餐后血糖 90 天计划"
+    assert "goal" not in card
+    assert card["plan_title"] == "稳餐后血糖 90 天计划"
+    assert "方案 稳餐后血糖 90 天计划" in card["summary_line"]
+    assert "目标 稳餐后血糖" not in card["summary_line"]
+    assert card["today_adherence"] == "今天方案已吃（不是目标完成）"
+    missed = build_profile_card(client, {**health, "today_adherence": "no"})
+    assert missed["today_adherence"] == "今天方案未吃"
+    unclear = build_profile_card(client, {**health, "today_adherence": "unknown"})
+    assert unclear["today_adherence"] == "今天方案吃没吃还不清楚"
+    separate = build_profile_card(client, {
+        "plan": {"title": "控糖营", "goal": "减脂"},
+    })
+    assert separate["plan_title"] == "控糖营"
+    assert separate["goal"] == "减脂"
+    assert "方案 控糖营" in separate["summary_line"]
+    assert "目标 减脂" in separate["summary_line"]
     internal = build_profile_card(client, {
         "plan": {"title": "E2E补剂测试", "items": [{"name": "鱼油"}]},
     })
     blob = json.dumps(internal, ensure_ascii=False)
-    assert internal["goal"] == "鱼油"
+    assert "goal" not in internal
+    assert internal["plan_title"] == "鱼油"
+    assert "方案 鱼油" in internal["summary_line"]
+    assert "目标 鱼油" not in internal["summary_line"]
     assert "E2E" not in blob and "测试" not in blob
     assert card["recent_diet"] == ["午餐：白米饭、清汤"]
     assert "diet_by_day" not in card
@@ -322,6 +340,8 @@ def test_composer_system_has_hard_constraint_sections():
     assert "堵车" in COMPOSER_SYSTEM
     assert "刚完成" in COMPOSER_SYSTEM
     assert "内部代号" in COMPOSER_SYSTEM
+    assert "不是已经完成的目标" in COMPOSER_SYSTEM
+    assert "today_adherence 只表示今天吃没吃" in COMPOSER_SYSTEM
 
 
 def test_daily_life_reply_drops_plan_pivot_but_keeps_checkin():

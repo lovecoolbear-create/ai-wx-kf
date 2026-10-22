@@ -57,7 +57,7 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 【材料说明与优先级】
 - user_text：客户本次原话，优先级最高。一切回答先对准它。
 - history：最近对话（role=customer 客户 / assistant 助手），用来做指代消解和保持前后一致。
-- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药/目标，每项标 有或暂无）和 summary_line。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。若有 diet_by_day，那是近几天饮食事实（日期、餐数、未吃、食材），新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。
+- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药，有方案时另有方案名）和 summary_line。方案名是正在执行的补充方案，不是已经完成的目标。today_adherence 只表示今天吃没吃，不等于目标完成。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。若有 diet_by_day，那是近几天饮食事实（日期、餐数、未吃、食材），新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。
 - reference_draft：理解层给的初版回复，仅供参考——如果它跟 user_text 或 history 矛盾（比如答非所问、重评了客户没问的那一餐），以 user_text 和 history 为准，不要照抄；如果它里面混入了上面【安全硬约束】禁止的内容，直接丢弃该部分。
 - gate_verdict：安全裁决摘要。
 
@@ -144,6 +144,8 @@ def build_profile_card(client=None, health: dict | None = None,
         card["tags"] = [str(t)[:20] for t in portrait["tags"][:8]]
     if portrait.get("meds"):
         card["meds"] = [str(x)[:20] for x in portrait["meds"][:8]]
+    if portrait.get("plan_title"):
+        card["plan_title"] = portrait["plan_title"]
     if portrait.get("goal"):
         card["goal"] = portrait["goal"]
     recent_diet = health.get("recent_diet") or []
@@ -156,7 +158,12 @@ def build_profile_card(client=None, health: dict | None = None,
         ]
     adh = health.get("today_adherence")
     if adh:
-        card["today_adherence"] = str(adh)
+        # 裸的 yes 会被读成「目标已完成」。这里只说明今天吃没吃。
+        card["today_adherence"] = {
+            "yes": "今天方案已吃（不是目标完成）",
+            "no": "今天方案未吃",
+            "unknown": "今天方案吃没吃还不清楚",
+        }.get(str(adh), str(adh))
     card["recent_records"] = portrait.get("recent_records")
     return card
 
