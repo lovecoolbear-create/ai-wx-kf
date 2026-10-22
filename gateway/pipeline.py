@@ -1962,8 +1962,13 @@ class KfPipeline:
         if not subject_is_self(src):
             ex.adherence = None
             return ""
-        food = None if is_meal_skip_report(src) else food_diet_item(
-            src, names, title)
+        # 说清的一餐已在 _fill_stated_meal 拆成多条食物。这里再抽会把
+        # 「一个苹果和一瓶酸奶」整段再记一条。
+        from shared.utils.meal_utterance import infer_stated_meal
+        if is_meal_skip_report(src) or infer_stated_meal(src) is not None:
+            food = None
+        else:
+            food = food_diet_item(src, names, title)
         if food is not None:
             already = any(
                 (getattr(d, "item", None) or "") == food.item
@@ -2350,6 +2355,11 @@ class KfPipeline:
                            gate_action="photo_diet_third_party")
                 logger.info("他人餐食只点评不记账 -> %s", external_userid[:8])
                 return reply
+            # 模型没抽出饮食时，说清「吃了什么」仍是一餐。问句和「再加」不在这里硬改。
+            # 能并进 open_meal 才标 append，窗口和记录仍由后面的代码复核。
+            self._fill_stated_meal(
+                result, user_text_only(texts) or text, health, redline_now,
+                recover_parse=not image_lines(texts))
             # 模型判定把食物并进刚记下的那餐。窗口和记录由代码复核。
             # 写成之后清掉本轮 diet，避免再落一条把同一餐算两次。
             meal_append_ok = self._append_open_meal(
@@ -3359,6 +3369,72 @@ class KfPipeline:
         extra = f"分量：{note}。" if note else ""
         short = desc if len(desc) <= 36 else desc[:36] + "…"
         return f"好的，按刚才那餐记下了：{short}。{extra}"
+
+    def _fill_stated_meal(
+            self, result, user_text: str, health, redline_now,
+            *, recover_parse: bool) -> None:
+        """理解层空了或没抽出饮食时，补上已经说清的那一餐。
+
+        带图且 JSON 损坏时不在这里造结果，留给后面的图片兜底。
+        餐次和 open_meal 对得上才 append；对不上就新开一餐。
+        """
+        from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+        from shared.utils.meal_utterance import infer_stated_meal, stated_meal_receipt
+        from shared.utils.utterance_safety import subject_is_self
+
+        if redline_now or result is None:
+            return
+        src = (user_text or "").strip()
+        if not src or not subject_is_self(src):
+            return
+        broken = result.output is None or result.parse_error
+        if broken and not recover_parse:
+            return
+        stated = infer_stated_meal(src)
+        if stated is None:
+            return
+        open_meal = health.get("open_meal") if isinstance(health, dict) else None
+        action = "append" if stated.merges_into(open_meal) else "new"
+        receipt = stated_meal_receipt(stated)
+        if broken:
+            result.output = UnderstandingOutput(
+                intent=Intent.INPUT,
+                extracted_data=ExtractedData(diet=list(stated.items)),
+                meal_action=action,
+                clarification_needed=False,
+                draft_reply=receipt,
+                risk_flags=["NONE"],
+            )
+            result.parse_error = False
+            result.failure_kind = ""
+            logger.info("说清的一餐(理解失败兜底) -> %s", src[:24])
+            return
+        output = result.output
+        if output.intent not in (Intent.CHAT, Intent.QA, Intent.INPUT):
+            return
+        ex = output.extracted_data
+        if ex is None:
+            output.extracted_data = ExtractedData()
+            ex = output.extracted_data
+        if ex.diet:
+            return
+        ex.diet.extend(stated.items)
+        ex.adherence = None
+        if output.intent in (Intent.CHAT, Intent.QA):
+            output.intent = Intent.INPUT
+            output.qa_subtype = None
+        if not getattr(output, "meal_action", None):
+            # 这轮还有指标、运动或症状时不并餐，避免把别的打卡写进上一餐。
+            if ex.metrics or ex.exercise or ex.symptoms:
+                output.meal_action = "new"
+            else:
+                output.meal_action = action
+        output.clarification_needed = False
+        output.clarification_question = None
+        draft = (output.draft_reply or "")
+        if not all(item.item in draft for item in stated.items):
+            output.draft_reply = receipt
+        logger.info("说清的一餐(模型未抽出) -> %s", src[:24])
 
     def _append_open_meal(
         self, result, profile, records, texts: list[str], redline_now,

@@ -274,7 +274,7 @@ def test_prompt_cites_diet_days_and_drops_empty_archive_padding():
     from pathlib import Path
 
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.18" in prompt.splitlines()[0]
+    assert "v1.1.19" in prompt.splitlines()[0]
     assert "结合慢病、用药、方案、已有指标作答" not in prompt
     assert "diet_by_day" in prompt
     assert "每一天" in prompt
