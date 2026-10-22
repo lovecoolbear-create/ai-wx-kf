@@ -215,7 +215,11 @@ def test_build_profile_card_compact():
               "today_adherence": "yes"}
     card = build_profile_card(client, health)
     assert card["tags"] == ["血糖", "血压"]
-    assert card["goal"] == "稳餐后血糖 90 天计划"
+    assert "goal" not in card
+    assert card["plan_title"] == "稳餐后血糖 90 天计划"
+    assert "方案 稳餐后血糖 90 天计划" in card["summary_line"]
+    assert "目标 稳餐后血糖" not in card["summary_line"]
+    assert card["today_adherence"] == "今天方案已吃（不是目标完成）"
     assert card["recent_diet"] == ["午餐：白米饭、清汤"]
     assert "diet_by_day" not in card
     days = [f"2026-10-{day:02d}：1餐；午餐：菜{day}" for day in range(1, 7)]

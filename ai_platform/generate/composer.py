@@ -51,12 +51,13 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 - 热量只能写"约/大概"，禁止精确到个位；禁止承诺疗效（如"吃了就能瘦"）。
 - 「如需长期服用，请与您的医生确认」这句，只允许出现在你真正给出服用/推荐/剂量建议时（如"建议每天吃""每天100mg"）。纯科普（作用、分类、原理、是不是药、食材功效）**硬禁止**写这句，也禁止写「需要说明的是：…不构成对你/您个人是否缺乏/适合补充/适合食用的判断」这类开脱前言——参考草稿里若有，请删掉再输出。普通食物、运动饮食、食材搭配建议永远不带。
 - **禁止**在通识/食材科普末尾贴固定收尾，包括「这是通用健康知识」和复读档案空项。通识直接答完。档案不全时不要另加一套固定补档句。
-- 【收尾】收尾可有可无。要写，就必须落在本轮对话或 profile_card 里的具体事实上。禁止：念档案空项；没给服用建议时写「长期服用请问医生」；每轮都问同一句固定问题；与本轮无关的套话。没有可落地的事实就直接结束，不要硬凑。客户没问档案时，不要用年龄、性别或「无/暂无慢病和用药」收尾。
+- 【收尾】收尾可有可无。要写，必须和这一轮客户说的事有关，并且落到本轮原话或档案里的具体事实上。档案里有方案或目标，也不等于每轮都要提。禁止：念档案空项；没给服用建议时写「长期服用请问医生」；每轮都问同一句固定问题；与本轮无关的套话；把方案名或今天吃没吃说成「刚完成…目标」「节奏稳着」。没有可接的就直接结束，不要硬凑。客户没问档案时，不要用年龄、性别或「无/暂无慢病和用药」收尾。
+- 会影响到身体状态的生活话，顺着这件事对身体的影响来接。怎么说由你定，不要改去提方案、补剂或完成进度，除非客户这一轮在问，或这句话明显就在说这件事。
 
 【材料说明与优先级】
 - user_text：客户本次原话，优先级最高。一切回答先对准它。
 - history：最近对话（role=customer 客户 / assistant 助手），用来做指代消解和保持前后一致。
-- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药/目标，每项标 有或暂无）和 summary_line。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。若有 diet_by_day，那是近几天饮食事实（日期、餐数、未吃、食材），新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。
+- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药，有方案时另有方案名）和 summary_line。方案名是正在执行的补充方案，不是已经完成的目标。today_adherence 只表示今天吃没吃，不等于目标完成。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。若有 diet_by_day，那是近几天饮食事实（日期、餐数、未吃、食材），新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。
 - reference_draft：理解层给的初版回复，仅供参考——如果它跟 user_text 或 history 矛盾（比如答非所问、重评了客户没问的那一餐），以 user_text 和 history 为准，不要照抄；如果它里面混入了上面【安全硬约束】禁止的内容，直接丢弃该部分。
 - gate_verdict：安全裁决摘要。
 
@@ -143,6 +144,8 @@ def build_profile_card(client=None, health: dict | None = None,
         card["tags"] = [str(t)[:20] for t in portrait["tags"][:8]]
     if portrait.get("meds"):
         card["meds"] = [str(x)[:20] for x in portrait["meds"][:8]]
+    if portrait.get("plan_title"):
+        card["plan_title"] = portrait["plan_title"]
     if portrait.get("goal"):
         card["goal"] = portrait["goal"]
     recent_diet = health.get("recent_diet") or []
@@ -155,7 +158,12 @@ def build_profile_card(client=None, health: dict | None = None,
         ]
     adh = health.get("today_adherence")
     if adh:
-        card["today_adherence"] = str(adh)
+        # 裸的 yes 会被读成「目标已完成」。这里只说明今天吃没吃。
+        card["today_adherence"] = {
+            "yes": "今天方案已吃（不是目标完成）",
+            "no": "今天方案未吃",
+            "unknown": "今天方案吃没吃还不清楚",
+        }.get(str(adh), str(adh))
     card["recent_records"] = portrait.get("recent_records")
     return card
 

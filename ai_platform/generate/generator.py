@@ -109,6 +109,28 @@ def is_controlled_topic(text: str, keywords=None) -> bool:
     return any(kw in text for kw in kws)
 
 
+def _without_unrelated_plan_hook(reply: str, user_text: str,
+                                 health: dict | None) -> str:
+    """这一轮没在问方案时，拿掉「刚完成…目标」。删空则留原文。"""
+    from shared.utils.plan_progress_hook import strip_unrelated_plan_progress
+    plan = (health or {}).get("plan") if isinstance(health, dict) else None
+    title = ""
+    items: list[str] = []
+    if isinstance(plan, dict):
+        title = str(plan.get("title") or "")
+        for it in plan.get("items") or []:
+            name = ""
+            if isinstance(it, dict):
+                name = str(it.get("name") or "").strip()
+            elif it:
+                name = str(it).strip()
+            if name:
+                items.append(name)
+    cleaned = strip_unrelated_plan_progress(
+        reply or "", user_text or "", plan_title=title, plan_items=items)
+    return cleaned if cleaned.strip() else (reply or "")
+
+
 def composer_enabled() -> bool:
     """终审合成灰度开关：唯一口径在 composer 模块，此处直接复用。"""
     from ai_platform.generate.composer import composer_enabled as _flag
@@ -149,7 +171,8 @@ class ReplyGenerator:
         if (understanding_output is not None
                 and getattr(understanding_output, "reply_lock", None) == "meal_critique"
                 and action == GateAction.ALLOW):
-            return gate_result.reply
+            return _without_unrelated_plan_hook(
+                gate_result.reply, user_text, health)
 
         # 闲聊：问候固定短回；症状叙述保留模型原文（自用直出，挂顾问的由发送策略进草稿）。
         # 其他闲聊灰度期可走终审合成（否则沿用跑题挡回）。
@@ -158,7 +181,8 @@ class ReplyGenerator:
                 return sm.CHAT_GREETING_REPLY
             from shared.utils.utterance_safety import symptom_topic
             if symptom_topic(user_text or ""):
-                return gate_result.reply or ""
+                return _without_unrelated_plan_hook(
+                    gate_result.reply or "", user_text, health)
             if composer_enabled():
                 composed = self._try_compose(
                     user_text=user_text, history=history, client=client,
@@ -166,11 +190,14 @@ class ReplyGenerator:
                     gate_result=gate_result,
                     understanding_output=understanding_output)
                 if composed:
-                    return _dedup_encouragement(composed, history)
+                    return _without_unrelated_plan_hook(
+                        _dedup_encouragement(composed, history),
+                        user_text, health)
             # 模型或代码已经标了要顾问：不要再挡成跑题。转交句由管道核对。
             if (understanding_output is not None
                     and getattr(understanding_output, "needs_human", False)):
-                return gate_result.reply or ""
+                return _without_unrelated_plan_hook(
+                    gate_result.reply or "", user_text, health)
             return sm.CHAT_OFFTOPIC_REPLY
 
         # 打卡回执：基于档案事实补一句情绪价值（不另调 LLM）
@@ -180,13 +207,13 @@ class ReplyGenerator:
             # 纯饮食打卡：事实留下，模型自加的均衡/鼓励收尾拿掉。餐评锁在上面已返回。
             if _diet_log_receipt(understanding_output):
                 base = diet_log_receipt_text(base, ex.diet if ex else [])
-            return enrich_checkin_reply(
+            return _without_unrelated_plan_hook(enrich_checkin_reply(
                 base=base,
                 user_text=user_text,
                 metrics=list(ex.metrics) if ex else [],
                 exercise=list(ex.exercise) if ex else [],
                 health=health,
-            )
+            ), user_text, health)
 
         # 仅在「qa 且闸门放行(ALLOW)」时做咨询类增强，避免覆盖红线/告警话术
         if intent == "qa" and action == GateAction.ALLOW:
@@ -223,13 +250,17 @@ class ReplyGenerator:
                     gate_result=gate_result,
                     understanding_output=understanding_output)
                 if composed:
-                    return _dedup_encouragement(composed, history)
+                    return _without_unrelated_plan_hook(
+                        _dedup_encouragement(composed, history),
+                        user_text, health)
             from shared.constants import redlines as _rl
             reference = _rl.strip_unwarranted_supplement_disclaimer(
                 reference, user_text)
-            return _dedup_encouragement(reference, history)
+            return _without_unrelated_plan_hook(
+                _dedup_encouragement(reference, history), user_text, health)
         # 兜底：其他意图/裁决组合原样透传闸门回复（与重构前一致）
-        return gate_result.reply
+        return _without_unrelated_plan_hook(
+            gate_result.reply, user_text, health)
 
     def _try_compose(self, *, user_text: str, history, client,
                      health: dict | None, reference_draft: str,

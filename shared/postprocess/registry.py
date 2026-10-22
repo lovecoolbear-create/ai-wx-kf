@@ -128,7 +128,7 @@ REGISTRY: tuple[PostProcessor, ...] = (
         stage="generator（QA/CHAT 终审合成或 reference 出口）",
         purpose="上一轮助手已说过「继续保持/坚持下去/为你加油/再接再厉」时，删掉本轮重复的鼓励句。",
         trigger="history 里最近一条 out 命中 _ENCOURAGEMENT_RE；按句删，删空保留原文。",
-        call_sites=("ai_platform/generate/generator.py:return _dedup_encouragement(",),
+        call_sites=("ai_platform/generate/generator.py:_dedup_encouragement(composed, history)",),
         added="2026-10-11",
     ),
     PostProcessor(
@@ -194,6 +194,22 @@ REGISTRY: tuple[PostProcessor, ...] = (
         purpose="客户纠正菜名后重算点评，丢掉仍在报旧菜热量的行（新名含旧字如「糙米饭」的保留）。",
         trigger="餐评纠正路径重算后。",
         call_sites=("gateway/pipeline.py:redo = drop_old_dish_calorie_lines(",),
+    ),
+    PostProcessor(
+        name="strip_unrelated_plan_progress",
+        target="shared.utils.plan_progress_hook:strip_unrelated_plan_progress",
+        stage="generator（模型回复出口）/ pipeline（发送前再过一遍）",
+        purpose="客户没问方案、补剂或打卡时，拿掉「刚完成…目标」以及紧跟着的「节奏稳着」。"
+                "堵车、加班这类话里和这件事有关的部分留下。",
+        trigger="回复里出现「你刚完成…目标/方案/计划」，或点名方案标题又说完成/达成；"
+                "并且这一轮原话没有方案、补剂、打卡、目标，也没点方案名或条目名。"
+                "问了方案就整段保留。删空则留原文。",
+        call_sites=(
+            "ai_platform/generate/generator.py:strip_unrelated_plan_progress(",
+            "gateway/pipeline.py:strip_unrelated_plan_progress(",
+        ),
+        tests=("tests/test_plan_progress_hook.py",),
+        added="2026-10-22",
     ),
     PostProcessor(
         name="drop_invented_critical",

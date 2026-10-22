@@ -3013,6 +3013,22 @@ class KfPipeline:
                     understanding_output=result.output, client=client,
                     knowledge_search=_kb_search, health=health,
                     history=history)
+                from shared.utils.plan_progress_hook import (
+                    strip_unrelated_plan_progress)
+                _plan = (health or {}).get("plan") if isinstance(health, dict) else None
+                _plan_title = ""
+                _plan_items: list[str] = []
+                if isinstance(_plan, dict):
+                    _plan_title = str(_plan.get("title") or "")
+                    _plan_items = [
+                        str(it.get("name") or "").strip()
+                        for it in (_plan.get("items") or [])
+                        if isinstance(it, dict) and str(it.get("name") or "").strip()
+                    ]
+                final_reply = strip_unrelated_plan_progress(
+                    final_reply or "", user_line,
+                    plan_title=_plan_title, plan_items=_plan_items,
+                ) or (final_reply or "")
                 # 单餐评价不转顾问。终审若又标了 needs_human，这里清掉。
                 # 抽出症状或危急指标的不在此列。点名转人工由紧接着的标记重新设上。
                 if (result.output is not None

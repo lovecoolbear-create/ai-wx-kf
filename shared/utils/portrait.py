@@ -58,7 +58,12 @@ def build_portrait_facts(
 
     health = health or {}
     plan = health.get("plan") or {}
-    goal = plan.get("title") or plan.get("goal") or None
+    if not isinstance(plan, dict):
+        plan = {}
+    plan_title = str(plan.get("title") or "").strip() or None
+    explicit_goal = str(plan.get("goal") or "").strip() or None
+    # 方案标题不是客户目标。只有档案里另写的目标原文才算目标。
+    goal = explicit_goal if explicit_goal and explicit_goal != plan_title else None
     metrics = health.get("metrics") or {}
     recent_diet = health.get("recent_diet") or []
     recent_timeline = health.get("recent_timeline") or []
@@ -68,6 +73,7 @@ def build_portrait_facts(
         "gender": _field(gender),
         "tags": _field(tags),
         "meds": _field(meds),
+        "plan": _field(plan_title),
         "goal": _field(goal),
     }
     bits = []
@@ -75,7 +81,12 @@ def build_portrait_facts(
     bits.append(f"性别 {gender}" if gender else "性别 暂无")
     bits.append("慢病 " + ("、".join(str(t) for t in tags[:6]) if tags else "暂无"))
     bits.append("用药 " + ("、".join(str(m) for m in meds[:6]) if meds else "暂无"))
-    bits.append(f"目标 {goal}" if goal else "目标 暂无")
+    if plan_title:
+        bits.append(f"方案 {plan_title}")
+    if goal:
+        bits.append(f"目标 {goal}")
+    elif not plan_title:
+        bits.append("目标 暂无")
     if completeness is not None:
         try:
             bits.append(f"完善度 {int(round(float(completeness) * 100))}%")
@@ -91,6 +102,7 @@ def build_portrait_facts(
         "gender": gender,
         "tags": tags[:8],
         "meds": meds[:8],
+        "plan_title": (str(plan_title)[:60] if plan_title else None),
         "goal": (str(goal)[:60] if goal else None),
         "completeness": completeness,
         "service_mode": service_mode,
@@ -105,7 +117,10 @@ def build_portrait_facts(
             "metric_types": list(metrics.keys())[:8],
         },
         "note": "以上为系统档案事实。问年龄/性别/档案/信息时必须按 fields 回答；"
-                "status=有 时禁止说没有/未录入；status=暂无 时说暂无，禁止编造。",
+                "status=有 时禁止说没有/未录入；status=暂无 时说暂无，禁止编造。"
+                "方案名是正在执行的补充方案，不是已经完成的目标。"
+                "今天吃没吃只表示当天有没有按方案吃，不等于目标完成。"
+                "客户没问方案或补剂、这句话也不是在说这件事时，不要把方案名或完成进度写进回复。",
     }
 
 
@@ -126,7 +141,7 @@ def reply_denies_known_portrait(reply: str, portrait: dict | None) -> bool:
     # 「没档案 / 关键信息未录入」——只要有任一画像字段或完善度>0 就不成立
     has_any = any(
         (fields.get(k) or {}).get("status") == "有"
-        for k in ("age", "gender", "tags", "meds", "goal")
+        for k in ("age", "gender", "tags", "meds", "goal", "plan")
     )
     try:
         comp = float(portrait.get("completeness") or 0)
@@ -145,6 +160,7 @@ def render_portrait_answer(user_text: str, portrait: dict) -> str:
     tags = portrait.get("tags") or []
     meds = portrait.get("meds") or []
     goal = portrait.get("goal")
+    plan_title = portrait.get("plan_title")
     recent = portrait.get("recent_records") or {}
     blob = user_text or ""
 
@@ -169,6 +185,8 @@ def render_portrait_answer(user_text: str, portrait: dict) -> str:
         filled.append("慢病 " + "、".join(str(t) for t in tags[:6]))
     if meds:
         filled.append("用药 " + "、".join(str(m) for m in meds[:6]))
+    if plan_title:
+        filled.append(f"方案 {plan_title}")
     if goal:
         filled.append(f"目标 {goal}")
     empty = []
@@ -180,7 +198,7 @@ def render_portrait_answer(user_text: str, portrait: dict) -> str:
         empty.append("慢病标签")
     if not meds:
         empty.append("用药")
-    if not goal:
+    if not goal and not plan_title:
         empty.append("目标")
     if filled:
         lines.append("目前已有：" + "；".join(filled) + "。")

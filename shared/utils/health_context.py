@@ -463,6 +463,8 @@ def build_health_context(profile, records: list, plan=None,
             "（有菜名清单用清单，只有识图长描述时用短标签）。这是事实，不是建议。"
             "open_meal 只在最近一餐仍处于短窗口内时给出（record_id、foods、meal、age_minutes）；"
             "为 null 表示没有可补的那一餐，不要编一餐出来，也不要自己判断窗口过没过。"
+            "plan.title 是正在执行的补充方案名，不是已经完成的目标。"
+            "today_adherence 只表示今天方案吃没吃（yes/no/unknown），不等于目标完成。"
         ),
     }
     return health
