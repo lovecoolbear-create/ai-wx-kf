@@ -38,6 +38,8 @@ def test_redact_query_values_only():
     # 回调签名参数与普通文本不误伤
     cb = "/wecom/kf/callback?msg_signature=d401&timestamp=17917&nonce=179"
     assert redact(cb) == cb
+    oauth = "/auth/wecom/callback?code=one-time-code&state=abc"
+    assert "one-time-code" not in redact(oauth) and "code=***" in redact(oauth)
     assert redact("客户消息: 我今天体重70公斤") == "客户消息: 我今天体重70公斤"
 
 

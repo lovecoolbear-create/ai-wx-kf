@@ -93,8 +93,15 @@ def build_app():
     if not os.environ.get("SIDEBAR_TOKEN", "").strip():
         logger.warning("SIDEBAR_TOKEN 未配置，侧边栏暂与工作台共用 token，请尽快配置独立值")
     app.include_router(create_sidebar_router(sb_token))
-    logger.info("侧边栏地址: /sidebar?t=%s&u=<external_userid>&advisor=<顾问ID>",
+    logger.info("侧边栏地址: /sidebar?t=%s&u=<external_userid>",
                 _mask_token(sb_token))
+
+    # 顾问身份：企微 OAuth（snsapi_base）。默认不信任 ?advisor=。
+    # 回调须登记为 https://landmill.com/auth/wecom/callback
+    # 紧急回滚：ADVISOR_AUTH=legacy
+    from gateway.auth.routes import create_wecom_auth_router
+    app.include_router(create_wecom_auth_router())
+    logger.info("顾问 OAuth: /auth/wecom/login  回调 /auth/wecom/callback")
 
     # 客户侧 H5（S9 画像自填）
     from h5.routes import router as h5_router

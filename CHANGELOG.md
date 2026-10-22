@@ -1,5 +1,14 @@
 # 更新日志
 
+## 2026-10-19
+
+### 安全（B-PR1，未部署）
+
+- 顾问身份改为企业微信 OAuth：`GET /auth/wecom/login`（`snsapi_base` + `agentid`），`GET /auth/wecom/callback` 用 code 换 UserId，签发短期 HttpOnly Cookie `wb_advisor_sess`。
+- 侧边栏与工作台的客户范围和写操作默认使用会话 userid。`?advisor=` 不能越权。`ADVISOR_USERIDS` 仍是准入白名单。
+- 紧急回滚：`ADVISOR_AUTH=legacy` 恢复参数 / Cookie `wb_advisor` 自报。不轮换 `WORKBENCH_TOKEN`，不接 Finance SDK，不接 `getCurExternalContact`。
+- 生产回调：`https://landmill.com/auth/wecom/callback`。
+
 ## 2026-10-11
 
 ### 硬闸补齐（体成分误记、危急/问药/声称、去脚本收尾）

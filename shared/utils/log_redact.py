@@ -17,6 +17,8 @@ import re
 _SECRET_KEYS = (
     "corpsecret", "access_token", "secret", "sig", "t", "token", "key",
     "api_key", "apikey", "password",
+    # OAuth 一次性 code，不能进 access log
+    "code",
 )
 _QS_RE = re.compile(
     r"(?P<k>[?&](?:" + "|".join(_SECRET_KEYS) + r")=)[^&\s\"'#<>]+",

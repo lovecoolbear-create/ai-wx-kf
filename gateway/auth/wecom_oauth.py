@@ -1,0 +1,300 @@
+"""企业微信 OAuth：用 code 换成员 UserId，并签发短期 HttpOnly 会话。
+
+默认（生产）不把 `?advisor=` 或未签名 Cookie `wb_advisor` 当作授权。
+紧急回滚：`ADVISOR_AUTH=legacy` 恢复工作台的参数/Cookie 自报，以及侧边栏的参数自报。
+
+回调必须与企微后台可信域名一致：
+https://landmill.com/auth/wecom/callback
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import time
+from typing import Any, Callable
+from urllib.parse import quote, urlencode
+
+from fastapi import Request
+
+from ai_platform.shadow.advisor_bot import advisor_userids_from_env
+
+OAUTH_AUTHORIZE = "https://open.weixin.qq.com/connect/oauth2/authorize"
+GETTOKEN_URL = "https://qyapi.weixin.qq.com/cgi-bin/gettoken"
+GETUSERINFO_URL = "https://qyapi.weixin.qq.com/cgi-bin/user/getuserinfo"
+
+SESSION_COOKIE = "wb_advisor_sess"
+STATE_COOKIE = "wb_oauth_state"
+LEGACY_ADVISOR_COOKIE = "wb_advisor"
+
+DEFAULT_SESSION_TTL_SEC = 8 * 3600
+STATE_TTL_SEC = 600
+DEFAULT_PUBLIC_BASE = "https://landmill.com"
+
+GetJson = Callable[[str, dict[str, str]], dict[str, Any]]
+
+# corpid+secret → (access_token, expiry unix)
+_token_cache: dict[str, tuple[str, float]] = {}
+
+
+class WeComOAuthError(Exception):
+    """企微换票失败。errcode 仅用于日志，不要把 corpsecret / code 放进消息。"""
+
+    def __init__(self, message: str, errcode: int | None = None):
+        super().__init__(message)
+        self.errcode = errcode
+
+
+def advisor_auth_mode() -> str:
+    """`legacy` 为紧急自报开关；其余（含未设置）一律走 OAuth 会话。"""
+    raw = (os.environ.get("ADVISOR_AUTH") or "").strip().lower()
+    return "legacy" if raw == "legacy" else "oauth"
+
+
+def clear_token_cache() -> None:
+    _token_cache.clear()
+
+
+def session_ttl_sec() -> int:
+    raw = (os.environ.get("ADVISOR_SESSION_TTL_SEC") or "").strip()
+    if not raw:
+        return DEFAULT_SESSION_TTL_SEC
+    try:
+        n = int(raw)
+    except ValueError:
+        return DEFAULT_SESSION_TTL_SEC
+    return n if n > 0 else DEFAULT_SESSION_TTL_SEC
+
+
+def public_base_url() -> str:
+    base = (os.environ.get("PUBLIC_BASE_URL") or DEFAULT_PUBLIC_BASE).strip()
+    return base.rstrip("/") or DEFAULT_PUBLIC_BASE
+
+
+def callback_url() -> str:
+    return f"{public_base_url()}/auth/wecom/callback"
+
+
+def oauth_secret() -> str:
+    """OAuth 用的应用 secret。单独配置时不复用客服应用 secret。"""
+    return (
+        (os.environ.get("WEWORK_OAUTH_SECRET") or "").strip()
+        or (os.environ.get("WEWORK_SECRET") or "").strip()
+    )
+
+
+def _session_secret() -> bytes:
+    raw = (os.environ.get("ADVISOR_SESSION_SECRET") or "").strip()
+    if not raw:
+        raise WeComOAuthError("未配置 ADVISOR_SESSION_SECRET")
+    return raw.encode("utf-8")
+
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64d(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def _sign(payload: dict[str, Any]) -> str:
+    body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sig = hmac.new(_session_secret(), body, hashlib.sha256).digest()
+    return f"v1.{_b64e(body)}.{_b64e(sig)}"
+
+
+def _unsign(token: str, purpose: str) -> dict[str, Any] | None:
+    try:
+        secret = _session_secret()
+    except WeComOAuthError:
+        return None
+    parts = (token or "").split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        return None
+    try:
+        body = _b64d(parts[1])
+        sig = _b64d(parts[2])
+    except Exception:
+        return None
+    expect = hmac.new(secret, body, hashlib.sha256).digest()
+    if not hmac.compare_digest(sig, expect):
+        return None
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("p") != purpose:
+        return None
+    try:
+        exp = int(payload.get("exp") or 0)
+    except (TypeError, ValueError):
+        return None
+    if exp < _now():
+        return None
+    return payload
+
+
+def issue_session_value(userid: str, *, now: int | None = None) -> str:
+    uid = (userid or "").strip()
+    if not uid:
+        raise WeComOAuthError("空 userid")
+    ts = _now() if now is None else int(now)
+    return _sign({"p": "sess", "u": uid, "exp": ts + session_ttl_sec()})
+
+
+def read_session_userid(request: Request) -> str:
+    payload = _unsign(request.cookies.get(SESSION_COOKIE) or "", "sess")
+    if not payload:
+        return ""
+    return str(payload.get("u") or "").strip()
+
+
+def issue_state_value(state: str, next_path: str, *, now: int | None = None) -> str:
+    ts = _now() if now is None else int(now)
+    return _sign({
+        "p": "state",
+        "s": state,
+        "n": next_path,
+        "exp": ts + STATE_TTL_SEC,
+    })
+
+
+def read_state(request: Request) -> dict[str, Any] | None:
+    return _unsign(request.cookies.get(STATE_COOKIE) or "", "state")
+
+
+def safe_next_path(raw: str) -> str:
+    """只允许站内相对路径，拒绝开放重定向。"""
+    text = (raw or "").strip()
+    if not text or len(text) > 500:
+        return ""
+    if not text.startswith("/") or text.startswith("//") or text.startswith("/\\"):
+        return ""
+    if "://" in text or "\\" in text:
+        return ""
+    return text
+
+
+def build_authorize_url(*, state: str) -> str:
+    corpid = (os.environ.get("WEWORK_CORPID") or "").strip()
+    agentid = (os.environ.get("WEWORK_AGENTID") or "").strip()
+    if not corpid or not agentid:
+        raise WeComOAuthError("未配置 WEWORK_CORPID 或 WEWORK_AGENTID")
+    query = urlencode(
+        {
+            "appid": corpid,
+            "redirect_uri": callback_url(),
+            "response_type": "code",
+            "scope": "snsapi_base",
+            "agentid": agentid,
+            "state": state,
+        },
+        quote_via=quote,
+    )
+    return f"{OAUTH_AUTHORIZE}?{query}#wechat_redirect"
+
+
+def cookie_secure(request: Request) -> bool:
+    """Nginx 已传 X-Forwarded-Proto；本机 http 测试不标 Secure，否则 TestClient 带不上。"""
+    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = forwarded or (request.url.scheme or "")
+    return scheme == "https"
+
+
+def _default_get_json(url: str, params: dict[str, str]) -> dict[str, Any]:
+    import httpx
+
+    resp = httpx.get(url, params=params, timeout=10.0)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise WeComOAuthError("企微返回不是 JSON 对象")
+    return data
+
+
+def _access_token(get_json: GetJson) -> str:
+    corpid = (os.environ.get("WEWORK_CORPID") or "").strip()
+    secret = oauth_secret()
+    if not corpid or not secret:
+        raise WeComOAuthError("未配置 WEWORK_CORPID 或 OAuth secret")
+    key = corpid + "\0" + secret
+    hit = _token_cache.get(key)
+    if hit and hit[1] > time.time():
+        return hit[0]
+    data = get_json(GETTOKEN_URL, {"corpid": corpid, "corpsecret": secret})
+    errcode = int(data.get("errcode") or 0)
+    if errcode != 0 or not data.get("access_token"):
+        raise WeComOAuthError("gettoken 失败", errcode=errcode)
+    token = str(data["access_token"])
+    try:
+        expires = int(data.get("expires_in") or 7200)
+    except (TypeError, ValueError):
+        expires = 7200
+    _token_cache[key] = (token, time.time() + max(60, expires - 300))
+    return token
+
+
+def exchange_code_for_userid(code: str, *, get_json: GetJson | None = None) -> str:
+    """GET /cgi-bin/user/getuserinfo ，取成员 UserId。
+
+    兼容新接口偶发的小写 userid。只有 OpenId、没有 UserId 时拒绝（不是企业成员）。
+    """
+    text = (code or "").strip()
+    if not text:
+        raise WeComOAuthError("缺少 code")
+    fetch = get_json or _default_get_json
+    token = _access_token(fetch)
+    data = fetch(GETUSERINFO_URL, {"access_token": token, "code": text})
+    errcode = int(data.get("errcode") or 0)
+    if errcode != 0:
+        raise WeComOAuthError("getuserinfo 失败", errcode=errcode)
+    uid = str(data.get("UserId") or data.get("userid") or "").strip()
+    if not uid:
+        raise WeComOAuthError("不是企业成员")
+    return uid
+
+
+def whitelist_allows(userid: str) -> bool:
+    """白名单未配置时不拦截（开发期不隔离）。已配置则必须命中。"""
+    allowed = advisor_userids_from_env()
+    if not allowed:
+        return True
+    return (userid or "").strip() in allowed
+
+
+def resolve_advisor_userid(
+    request: Request,
+    advisor_query: str = "",
+    *,
+    legacy_cookie: bool = True,
+) -> str:
+    """返回本请求应使用的顾问 userid。
+
+    - 未配置 ADVISOR_USERIDS：返回空，调用方不隔离（与旧开发行为一致）。
+    - legacy：工作台可用来自 `?advisor=` 或 Cookie `wb_advisor` 的自报；
+      侧边栏传 legacy_cookie=False，只认查询参数（旧行为）。
+    - oauth：只认签名会话。查询参数里的 advisor 不能授权；
+      仅当它与会话 userid 相同才无影响，不一致则忽略，仍用会话。
+    白名单已配置但身份缺失或不在名单内时返回空。调用方必须把「空 + 已配置白名单」
+    当成未登录（403），不能当成「看全部客户」。
+    """
+    allowed = advisor_userids_from_env()
+    if not allowed:
+        return ""
+    if advisor_auth_mode() == "legacy":
+        cand = (advisor_query or "").strip()
+        if not cand and legacy_cookie:
+            cand = (request.cookies.get(LEGACY_ADVISOR_COOKIE) or "").strip()
+        return cand if cand in allowed else ""
+    uid = read_session_userid(request)
+    if not uid or uid not in allowed:
+        return ""
+    return uid

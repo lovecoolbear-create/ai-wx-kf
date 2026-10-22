@@ -5,8 +5,11 @@
 - GET  /workbench/clients             客户列表
 - GET  /workbench/client?u=           360 档案
 - 访问控制：?t=<WORKBENCH_TOKEN>
-- 营养师隔离：?advisor=<企微userid> 或 Cookie wb_advisor
-  （须在 ADVISOR_USERIDS 白名单内；未绑定客户全员可见）
+- 营养师身份（默认）：企业微信 OAuth 会话 Cookie wb_advisor_sess。
+  ?advisor= 与未签名 Cookie wb_advisor 不能授权；与会话不一致时忽略。
+  须在 ADVISOR_USERIDS 白名单内，否则 403。未绑定客户对已登录顾问可见。
+- 紧急回滚：ADVISOR_AUTH=legacy 恢复 ?advisor= 或 Cookie wb_advisor 自报，
+  以及身份点选页。
 
 统一外壳 _layout：顶部品牌栏 + 主导航（当前页高亮、告警红点徽标），
 所有页面共用，营养师在桌面端操作。
@@ -19,7 +22,7 @@ import secrets
 from contextvars import ContextVar
 from urllib.parse import quote as _url_escape
 
-from fastapi import APIRouter, File, HTTPException, Query, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 
@@ -373,8 +376,10 @@ def _layout(t: str, title: str, sub: str, active: str,
         f'<summary>更多 ▾</summary>'
         f'<div class="menu">{more_items}</div></details>')
     refresh_meta = (f'<meta http-equiv="refresh" content="{refresh}">' if refresh else "")
+    from gateway.auth.wecom_oauth import advisor_auth_mode
+    who_link = "切换" if advisor_auth_mode() == "legacy" else "身份"
     who = (f'<div class="b2">营养师 · {esc(adv)} · '
-           f'<a href="/workbench/whoami?t={esc(t)}">切换</a></div>' if adv
+           f'<a href="/workbench/whoami?t={esc(t)}">{who_link}</a></div>' if adv
            else '<div class="b2">营养师工作台</div>')
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -432,6 +437,47 @@ def _render_advisor_pick(t: str, users: list[str], err: str = "") -> str:
 </body></html>"""
 
 
+def _render_oauth_gate(t: str, request: Request) -> str:
+    """生产入口：不列出白名单、不能点选他人身份。"""
+    from urllib.parse import urlencode
+    esc = html.escape
+    path = request.url.path or "/workbench/dashboard"
+    pairs = [
+        (k, v) for k, v in request.query_params.multi_items()
+        if k != "advisor" and v is not None
+    ]
+    if t and not any(k == "t" for k, _ in pairs):
+        pairs.insert(0, ("t", t))
+    nxt = path + (("?" + urlencode(pairs)) if pairs else "")
+    return f"""<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>企业微信登录 · 营养师工作台</title>
+<style>{_CSS}
+.login-wrap{{max-width:420px;margin:80px auto}}
+.login-wrap .b1{{color:var(--blue);font-size:18px}}
+.login-wrap .b2{{color:var(--muted);font-size:12px}}
+</style></head>
+<body>
+<div class="container login-wrap">
+  <div class="brand" style="justify-content:center;margin-bottom:24px">
+    <span class="logo"></span>
+    <div><div class="b1">AI 健康助理</div>
+      <div class="b2">请使用企业微信登录</div></div>
+  </div>
+  <div class="card">
+    <div class="meta" style="margin-bottom:12px">
+      顾问身份由企业微信 OAuth 签发，不能通过地址栏的 advisor 参数切换。
+    </div>
+    <form method="post" action="/auth/wecom/login">
+      <input type="hidden" name="next" value="{esc(nxt)}">
+      <button class="btn primary" style="width:100%" type="submit">通过企业微信登录</button>
+    </form>
+  </div>
+</div>
+</body></html>"""
+
+
 _DEFAULT_CHECKIN_NUDGE = "今天方便打个卡吗？记一下指标或吃没吃就好～"
 _ROUTINE_FLAGS = frozenset({"PLAN_MISS", "MISSING_CHECKIN"})
 
@@ -448,7 +494,26 @@ def _is_redline_or_critical(flag: str) -> bool:
 # ---------- 路由 ----------
 
 def create_workbench_router(token: str, kf=None) -> APIRouter:
-    router = APIRouter(prefix="/workbench")
+    def _oauth_write_guard(request: Request) -> None:
+        """默认模式下写操作只认 OAuth 会话。legacy 时不拦截，交给各路由自报逻辑。"""
+        from gateway.auth.wecom_oauth import advisor_auth_mode, resolve_advisor_userid
+        from ai_platform.shadow.advisor_bot import advisor_userids_from_env
+        if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            return
+        if advisor_auth_mode() == "legacy":
+            return
+        if not advisor_userids_from_env():
+            return
+        uid = resolve_advisor_userid(request, "")
+        if not uid:
+            raise HTTPException(
+                status_code=403, detail="缺少顾问身份，请通过企业微信登录")
+        _wb_advisor.set(uid)
+
+    router = APIRouter(
+        prefix="/workbench",
+        dependencies=[Depends(_oauth_write_guard)],
+    )
 
     def _check(t: str) -> None:
         if not secrets.compare_digest(t, token):
@@ -459,32 +524,33 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         return advisor_userids_from_env()
 
     def _resolve_advisor(request: Request, advisor_q: str = "") -> str:
-        """返回已校验的营养师 userid；未配置白名单时返回空（不隔离）。"""
-        allowed = _allowed_advisors()
-        if not allowed:
-            _wb_advisor.set("")
-            return ""
-        cand = (advisor_q or request.cookies.get(_ADVISOR_COOKIE) or "").strip()
-        if cand in allowed:
-            _wb_advisor.set(cand)
-            return cand
-        _wb_advisor.set("")
-        return ""
+        """OAuth 会话或（仅 legacy）自报身份。未配置白名单时返回空（不隔离）。"""
+        from gateway.auth.wecom_oauth import resolve_advisor_userid
+        uid = resolve_advisor_userid(request, advisor_q, legacy_cookie=True)
+        _wb_advisor.set(uid)
+        return uid
 
     def _picker_or_none(t: str, request: Request,
                         advisor_q: str = "") -> HTMLResponse | None:
+        from gateway.auth.wecom_oauth import advisor_auth_mode
         allowed = _allowed_advisors()
         if not allowed:
             _wb_advisor.set("")
             return None
         if _resolve_advisor(request, advisor_q):
             return None
-        return HTMLResponse(_render_advisor_pick(t, allowed))
+        if advisor_auth_mode() == "legacy":
+            return HTMLResponse(_render_advisor_pick(t, allowed))
+        return HTMLResponse(_render_oauth_gate(t, request), status_code=403)
+
+    def _legacy_self_assert() -> bool:
+        from gateway.auth.wecom_oauth import advisor_auth_mode
+        return advisor_auth_mode() == "legacy"
 
     def _html(body: str, advisor: str = "",
               set_cookie: bool = False) -> HTMLResponse:
         resp = HTMLResponse(body)
-        if set_cookie and advisor:
+        if set_cookie and advisor and _legacy_self_assert():
             resp.set_cookie(
                 _ADVISOR_COOKIE, advisor,
                 httponly=True, samesite="lax", max_age=90 * 86400)
@@ -495,14 +561,17 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         adv = advisor or _wb_advisor.get() or ""
         q = _adv_q(t, adv, **extra)
         resp = RedirectResponse(url=f"/workbench/{path}?{q}", status_code=303)
-        if adv:
+        if adv and _legacy_self_assert():
             resp.set_cookie(
                 _ADVISOR_COOKIE, adv,
                 httponly=True, samesite="lax", max_age=90 * 86400)
         return resp
 
     def _assert_client_scope(client: ClientProfile | None) -> None:
+        from gateway.auth.wecom_oauth import advisor_auth_mode
         adv = (_wb_advisor.get() or "").strip()
+        if advisor_auth_mode() != "legacy" and _allowed_advisors() and not adv:
+            raise HTTPException(status_code=403, detail="缺少顾问身份，请通过企业微信登录")
         if not adv or client is None:
             return
         if not client_in_advisor_scope(client, adv):
@@ -538,9 +607,37 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         return client
 
     @router.get("/whoami", response_class=HTMLResponse)
-    def whoami_page(t: str = Query("")):
+    def whoami_page(request: Request, t: str = Query("")):
         _check(t)
         allowed = _allowed_advisors()
+        if not _legacy_self_assert():
+            uid = _resolve_advisor(request, "")
+            if not uid:
+                resp = HTMLResponse(_render_oauth_gate(t, request), status_code=403)
+                resp.delete_cookie(_ADVISOR_COOKIE)
+                return resp
+            from urllib.parse import urlencode
+            esc = html.escape
+            back = "/workbench/dashboard"
+            if t:
+                back += "?" + urlencode([("t", t)])
+            page = f"""<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>当前身份 · 营养师工作台</title>
+<style>{_CSS}</style></head>
+<body><main class="container">
+<h1 class="pagetitle">当前身份</h1>
+<p>企业微信登录身份：<code>{esc(uid)}</code></p>
+<p class="meta">不能在这里改成其他顾问。如需重新登录，请从企业微信再次打开授权链接。</p>
+<form method="post" action="/auth/wecom/login">
+  <input type="hidden" name="next" value="{esc(back)}">
+  <button class="btn" type="submit">通过企业微信重新登录</button>
+</form>
+</main></body></html>"""
+            resp = HTMLResponse(page)
+            resp.delete_cookie(_ADVISOR_COOKIE)
+            return resp
         resp = HTMLResponse(_render_advisor_pick(
             t, allowed, err="请重新选择身份" if allowed else "未配置 ADVISOR_USERIDS"))
         resp.delete_cookie(_ADVISOR_COOKIE)
