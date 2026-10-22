@@ -754,11 +754,17 @@ def _rule_fallback_exercise(
 
 
 def _plan_title(health: dict | None) -> str:
-    """方案名原文。没有方案就是空字符串，不把方案说成别的目标。"""
+    """客户可见方案名。没有方案就是空字符串，不把方案说成别的目标。
+
+    标题像内部代号（E2E/测试/test/内部码）时改用品名，不把代号写进餐评。
+    """
     plan = (health or {}).get("plan")
     if not isinstance(plan, dict):
         return ""
-    return str(plan.get("title") or "").strip()[:80]
+    from shared.utils.health_book import customer_plan_label
+    label = customer_plan_label(
+        str(plan.get("title") or ""), plan.get("items") or [])
+    return (label or "")[:80]
 
 
 def _meal_profile_facts(

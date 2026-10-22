@@ -216,6 +216,12 @@ def test_build_profile_card_compact():
     card = build_profile_card(client, health)
     assert card["tags"] == ["血糖", "血压"]
     assert card["goal"] == "稳餐后血糖 90 天计划"
+    internal = build_profile_card(client, {
+        "plan": {"title": "E2E补剂测试", "items": [{"name": "鱼油"}]},
+    })
+    blob = json.dumps(internal, ensure_ascii=False)
+    assert internal["goal"] == "鱼油"
+    assert "E2E" not in blob and "测试" not in blob
     assert card["recent_diet"] == ["午餐：白米饭、清汤"]
     assert "diet_by_day" not in card
     days = [f"2026-10-{day:02d}：1餐；午餐：菜{day}" for day in range(1, 7)]
@@ -313,3 +319,25 @@ def test_composer_system_has_hard_constraint_sections():
     assert "已为您转交营养师" not in COMPOSER_SYSTEM
     assert "needs_human" in COMPOSER_SYSTEM
     assert "needs_human_reason" in COMPOSER_SYSTEM
+    assert "堵车" in COMPOSER_SYSTEM
+    assert "刚完成" in COMPOSER_SYSTEM
+    assert "内部代号" in COMPOSER_SYSTEM
+
+
+def test_daily_life_reply_drops_plan_pivot_but_keeps_checkin():
+    from ai_platform.generate.composer import strip_daily_life_plan_pivot
+
+    raw = (
+        "堵车确实挺耗神的。——不过你刚完成**E2E补剂测试**这个打卡目标，"
+        "方案节奏稳着呢。"
+    )
+    out = strip_daily_life_plan_pivot("今天浦东到浦西徐浦大桥好堵", raw)
+    assert "耗神" in out
+    for bad in ("补剂", "方案", "E2E", "打卡目标"):
+        assert bad not in out, bad
+    # 问打卡时不动，包括「没吃」回执那条路径不经过这里改写。
+    assert strip_daily_life_plan_pivot("没吃", "已记下：今天鱼油未吃") == (
+        "已记下：今天鱼油未吃")
+    assert "E2E" in strip_daily_life_plan_pivot("我的方案吃了吗", raw)
+    assert strip_daily_life_plan_pivot(
+        "鱼油有什么作用", "鱼油主要含 Omega-3。") == "鱼油主要含 Omega-3。"

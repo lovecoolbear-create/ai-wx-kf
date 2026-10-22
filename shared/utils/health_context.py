@@ -399,7 +399,6 @@ def build_health_context(profile, records: list, plan=None,
     plan_title = None
     plan_window = None
     if plan is not None:
-        plan_title = getattr(plan, "title", None)
         so = getattr(plan, "starts_on", None)
         eo = getattr(plan, "ends_on", None)
         plan_window = f"{so or '未设'} ～ {eo or '不限期'}"
@@ -411,6 +410,10 @@ def build_health_context(profile, records: list, plan=None,
                     "dose": it.get("dose") or "",
                     "timing": it.get("timing") or "",
                 })
+        # 理解层看到的标题：内部代号换成品名，避免回复照抄 E2E/测试。
+        from shared.utils.health_book import customer_plan_label
+        plan_title = customer_plan_label(
+            str(getattr(plan, "title", None) or ""), plan_items)
 
     by_day: dict[str, list] = defaultdict(list)
     for ev in diet_events:

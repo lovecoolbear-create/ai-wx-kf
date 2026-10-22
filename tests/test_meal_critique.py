@@ -937,12 +937,13 @@ def test_meal_reading_alone_is_not_a_control_goal():
     )
     assert payload["tags"] == []
     assert payload["goal_hooks"] == []
-    assert payload["plan_name"] == "E2E补剂测试"
+    assert payload["plan_name"] == "鱼油"
     assert payload["user_utterance"] == "我的晚餐"
     focus = "\n".join(payload["profile_focus"])
     assert "读数 血糖 6.8mmol/L（记录于 2026-10-01）" in focus
     assert "读数 体重 70kg（记录于 2026-10-14）" in focus
-    assert "方案 E2E补剂测试" in focus
+    assert "方案 鱼油" in focus
+    assert "E2E" not in focus
     assert "控制目标" not in focus
     assert "偏高" not in focus
     assert "有助于" not in focus

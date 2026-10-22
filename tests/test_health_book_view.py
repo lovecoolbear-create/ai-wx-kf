@@ -83,7 +83,15 @@ def test_today_status_yes_no_not_yet_and_not_due():
 
 
 def test_plan_display_name_title_then_items_then_fallback():
-    assert plan_display_name(_plan(title="E2E补剂测试")) == "E2E补剂测试"
+    # 内部代号不给客户看，改用品名。人话标题仍优先于品名。
+    assert plan_display_name(_plan(title="E2E补剂测试")) == "鱼油"
+    assert plan_display_name(_plan(title="test_plan")) == "鱼油"
+    assert plan_display_name(_plan(title="内部码-01")) == "鱼油"
+    assert plan_display_name(_plan(
+        title="E2E补剂测试",
+        items=[{"name": "鱼油"}, {"name": "钙片"}],
+    )) == "鱼油、钙片"
+    assert plan_display_name(_plan(title="E2E补剂测试", items=[])) == "今日补剂"
     assert plan_display_name(_plan(title="  控糖营  ")) == "控糖营"
 
     one = _plan(title="", items=[{"name": "鱼油", "dose": "1粒", "note": "内部"}])

@@ -57,13 +57,19 @@ def render_plan_status(plan, today_adh: Optional[str] = None) -> str:
     if plan is None or getattr(plan, "status", "active") != "active":
         return sm.NO_PLAN_GUIDE
 
-    title = (getattr(plan, "title", None) or "营养素补充方案").strip()
+    raw_items = [
+        it if isinstance(it, dict) else {}
+        for it in (getattr(plan, "items", None) or [])
+    ]
+    from shared.utils.health_book import customer_plan_label
+    title = customer_plan_label(
+        getattr(plan, "title", None) or "", raw_items) or "营养素补充方案"
     so = getattr(plan, "starts_on", None)
     eo = getattr(plan, "ends_on", None)
     window = f"{so or '未设开始日'} ～ {eo or '不限期'}"
     items = []
-    for it in (getattr(plan, "items", None) or []):
-        line = _item_line(it if isinstance(it, dict) else {})
+    for it in raw_items:
+        line = _item_line(it)
         if line:
             items.append(line)
     items_txt = "、".join(items) if items else "（产品明细请咨询营养师）"

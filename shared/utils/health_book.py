@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
@@ -300,26 +301,40 @@ _TODAY_LABEL = {
 _BAN_DISPLAY = frozenset({"还没说", "未命名", "暂无", "待填写"})
 # 多个补剂名用「、」接；再长就收成「{首名}等」，免得 22px 大字铺成一整段。
 _DISPLAY_JOIN_MAX = 12
+# 库里的试验标题。客户侧改用品名，闲聊里也不要复述。
+_INTERNAL_TITLE_RE = re.compile(
+    r"e2e|测试|内部|(?<![A-Za-z])test(?![A-Za-z])",
+    re.IGNORECASE,
+)
 
 
-def plan_display_name(plan) -> str:
-    """客户可见方案名：title → 补剂名 → 「今日补剂」。
+def looks_internal_plan_title(title: str) -> bool:
+    """E2E / 测试 / test / 内部码 这类不是给客户看的方案名。"""
+    return bool(_INTERNAL_TITLE_RE.search((title or "").strip()))
 
-    不读 plan.notes，也不读条目 note（顾问内部）。
-    title 或补剂名若是禁词（还没说 / 未命名 / 暂无 / 待填写）则跳过。
-    """
-    if plan is None:
-        return "今日补剂"
-    title = str(getattr(plan, "title", "") or "").strip()
-    if title and title not in _BAN_DISPLAY:
-        return title
+
+def _public_item_names(items) -> list[str]:
     names: list[str] = []
-    for it in (getattr(plan, "items", None) or []):
-        if not isinstance(it, dict):
+    for it in items or []:
+        if isinstance(it, dict):
+            name = str(it.get("name") or "").strip()
+        else:
+            name = str(getattr(it, "name", "") or "").strip()
+        if not name or name in _BAN_DISPLAY or looks_internal_plan_title(name):
             continue
-        name = str(it.get("name") or "").strip()
-        if name and name not in _BAN_DISPLAY:
-            names.append(name)
+        names.append(name)
+    return names
+
+
+def customer_plan_label(title: str, items=None) -> str | None:
+    """客户可见方案名。人话标题优先；内部代号让位给品名（如鱼油）。
+
+    没有能给客户看的名字时返回 None。打卡回执不走这里。
+    """
+    raw = (title or "").strip()
+    if raw and raw not in _BAN_DISPLAY and not looks_internal_plan_title(raw):
+        return raw
+    names = _public_item_names(items)
     if len(names) == 1:
         return names[0]
     if len(names) > 1:
@@ -327,7 +342,22 @@ def plan_display_name(plan) -> str:
         if len(joined) > _DISPLAY_JOIN_MAX:
             return f"{names[0]}等"
         return joined
-    return "今日补剂"
+    return None
+
+
+def plan_display_name(plan) -> str:
+    """客户可见方案名：人话标题 → 补剂名 → 「今日补剂」。
+
+    不读 plan.notes，也不读条目 note（顾问内部）。
+    title 或补剂名若是禁词（还没说 / 未命名 / 暂无 / 待填写）则跳过。
+    标题像内部代号（E2E / 测试 / test / 内部码）时也跳过，改用品名。
+    """
+    if plan is None:
+        return "今日补剂"
+    return customer_plan_label(
+        str(getattr(plan, "title", "") or ""),
+        getattr(plan, "items", None) or [],
+    ) or "今日补剂"
 
 
 def today_eat_status(plan, adherence: Optional[str], *,
