@@ -43,6 +43,9 @@ def test_metrics_and_timeline():
     assert h["plan"]["items"][0]["name"] == "鱼油"
     assert h["plan"]["title"] == "降血脂"
     assert h["today_adherence"] == "yes"
+    assert "plan.title 是正在执行的补充方案名，不是已经完成的目标" in h["note"]
+    assert "today_adherence 只表示今天方案吃没吃" in h["note"]
+    assert "不等于目标完成" in h["note"]
     assert any("血糖" in line for line in h["recent_timeline"])
     assert "禁止编造" in h["note"]
 
