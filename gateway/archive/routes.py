@@ -3,7 +3,9 @@
 GET/POST /wecom/archive/callback  — 企微 URL 验证 + 事件解密落库
 POST     /wecom/archive/dev/ingest — 本地演示摄入（无存档 SDK 也能测抽档+侧边栏）
 
-正式拉聊天记录需企业微信会话存档 SDK / get_chat_data，Phase 0 商务后再接。
+正式拉聊天记录需企业微信会话存档 SDK / GetChatData。
+A-PR1 只封装 SDK，ARCHIVE_PULL_ENABLED 默认关闭，本路由不调用 GetChatData。
+A-PR2（真拉取写入生产库）仍阻塞。
 """
 from __future__ import annotations
 

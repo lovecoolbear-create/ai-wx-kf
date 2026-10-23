@@ -66,6 +66,16 @@ def build_app():
 
     app.include_router(create_archive_router(crypt, on_archive_event))
 
+    # A-PR1：只读空配置并声明门闩。不加载 .so，不调用 GetChatData。
+    # 开关默认关闭；A-PR2（真拉取写入生产库）仍阻塞。
+    from gateway.archive.finance_config import ArchiveFinanceConfig
+    from gateway.archive.pull import describe_gate
+
+    logger.info(
+        "会话存档 A-PR1: %s",
+        describe_gate(ArchiveFinanceConfig.from_env()),
+    )
+
     from gateway.pipeline import STARTUP_GRACE_SEC
 
     @app.get("/health")

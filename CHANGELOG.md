@@ -1,5 +1,14 @@
 # 更新日志
 
+## 2026-10-23
+
+### 会话存档 A-PR1（骨架，未拉取）
+
+- Finance SDK 封装在 `gateway/archive/finance_sdk.py`。`.so` 只从 `WEWORK_FINANCE_SDK_PATH` 加载，不进 git。
+- `ARCHIVE_PULL_ENABLED` 默认 false。关闭时不调用 `GetChatData`。开关打开也不做真拉取。
+- fixture 解密只写入 `shadow/pending/archive`，不写 `ArchiveMessage`，不进客服回复。
+- A-PR2 仍阻塞。见 `docs/prd/会话存档_A-PR1_Finance_SDK骨架.md`。
+
 ## 2026-10-19
 
 ### 安全（B-PR1，未部署）
