@@ -16,6 +16,8 @@
 一屏：有数据才显示——禁忌红条、体征曲线、最近饮食/运动、待确认；
 「我最近怎么样」草稿区始终保留（操作面）。
 今日跟进在同一屏：催办先给预览，打开发送窗后再确认；结果留在这扇窗里。
+多位客户可以一起打开、一次确认。某一位失败不影响已经打开或已经发出的；
+失败原因单独列出，重试只含失败的那几位。
 不在这里自动发给客户。队列只含当前登录顾问名下的客户。
 """
 from __future__ import annotations
@@ -104,6 +106,11 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
         nudge_u: str = Query(""),
         nudge_ok: str = Query(""),
         nudge_err: str = Query(""),
+        open_u: list[str] = Query(default=[]),
+        sent_u: list[str] = Query(default=[]),
+        fail_u: list[str] = Query(default=[]),
+        batch: str = Query(""),
+        batch_err: str = Query(""),
     ):
         _auth(t)
         adv = _require_advisor(request, advisor)
@@ -138,6 +145,11 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
                 nudge_u=(nudge_u or "").strip(),
                 nudge_ok=(nudge_ok or "").strip() == "1",
                 nudge_err=(nudge_err or "").strip(),
+                open_uids=_dedupe_ids(open_u),
+                sent_uids=_dedupe_ids(sent_u),
+                fail_pairs=_parse_fail_params(fail_u),
+                batch_mode=(batch or "").strip(),
+                batch_err=(batch_err or "").strip(),
             )
             body = _render_panels(
                 t, u, shadow, pending, howami,
@@ -331,6 +343,106 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
             err="" if result.get("ok") else (result.get("reason") or "未发出"))
         return RedirectResponse(url=back, status_code=303)
 
+    @router.post("/nudge/open")
+    def nudge_open(
+        request: Request,
+        t: str = Form(...),
+        u: str = Form(""),
+        target: list[str] = Form(default=[]),
+        keep_open: list[str] = Form(default=[]),
+    ):
+        """批量打开发送窗。不调用客服，因此不会发给客户。"""
+        _auth(t)
+        adv = _require_advisor(request, "")
+        targets = _dedupe_ids(target)
+        keeps = [x for x in _dedupe_ids(keep_open) if x not in set(targets)]
+        page_uid = (u or "").strip()
+        if not page_uid:
+            raise HTTPException(status_code=400, detail="缺少客户")
+        init_db()
+        session = get_session()
+        opened: list[str] = []
+        fails: list[tuple[str, str]] = []
+        try:
+            _owned_client_or_none(session, page_uid, adv)
+            if not targets and not keeps:
+                return RedirectResponse(
+                    _batch_redirect(t, page_uid, mode="open",
+                                    err="未勾选任何待催客户"),
+                    status_code=303)
+            for uid in targets:
+                client, reason = _batch_client(session, uid, adv, page_uid)
+                if reason:
+                    fails.append((uid, reason))
+                    continue
+                blocked = _open_block(session, client)
+                if blocked:
+                    fails.append((uid, blocked))
+                    continue
+                opened.append(uid)
+            for uid in keeps:
+                client, reason = _batch_client(session, uid, adv, page_uid)
+                if reason or client is None:
+                    continue
+                if _open_block(session, client):
+                    continue
+                opened.append(uid)
+        finally:
+            session.close()
+        return RedirectResponse(
+            _batch_redirect(t, page_uid, mode="open", opened=opened, fails=fails),
+            status_code=303)
+
+    @router.post("/nudge/batch")
+    def nudge_batch(
+        request: Request,
+        t: str = Form(...),
+        u: str = Form(""),
+        target: list[str] = Form(default=[]),
+        keep_sent: list[str] = Form(default=[]),
+    ):
+        """批量确认发出。只发 target；keep_sent 是上一轮已经成功的，不再发。"""
+        _auth(t)
+        adv = _require_advisor(request, "")
+        targets = _dedupe_ids(target)
+        keep_ids = set(targets)
+        keeps = [x for x in _dedupe_ids(keep_sent) if x not in keep_ids]
+        page_uid = (u or "").strip()
+        if not page_uid:
+            raise HTTPException(status_code=400, detail="缺少客户")
+        init_db()
+        session = get_session()
+        sent: list[str] = []
+        fails: list[tuple[str, str]] = []
+        try:
+            _owned_client_or_none(session, page_uid, adv)
+            if not targets and not keeps:
+                return RedirectResponse(
+                    _batch_redirect(t, page_uid, mode="send",
+                                    err="未勾选任何待催客户"),
+                    status_code=303)
+            from ai_platform.shadow.today_queue import send_plan_checkin_batch
+            jobs = []
+            for uid in targets:
+                client, reason = _batch_client(session, uid, adv, page_uid)
+                if reason:
+                    fails.append((uid, reason))
+                    continue
+                plan = PlanRepository(session).get_active(client.id)
+                jobs.append({"client": client, "plan": plan, "uid": uid})
+            for result in send_plan_checkin_batch(session, jobs, kf):
+                uid = result.get("external_userid") or ""
+                if result.get("ok"):
+                    sent.append(uid)
+                else:
+                    fails.append((uid, result.get("reason") or "未发出"))
+            sent = keeps + sent
+        finally:
+            session.close()
+        return RedirectResponse(
+            _batch_redirect(t, page_uid, mode="send", sent=sent, fails=fails),
+            status_code=303)
+
     return router
 
 
@@ -406,6 +518,9 @@ li {{ margin:6px 0; }}
   display:flex; align-items:center; }}
 .okline {{ color:var(--accent); font-weight:600; }}
 .badline {{ color:var(--warn); font-weight:600; }}
+.batch-box {{ border:1px solid var(--line); border-radius:8px; padding:10px 12px;
+  background:#fff; }}
+.batch-box ul {{ margin:6px 0 0; padding-left:18px; }}
 textarea.nudge-draft {{ width:100%; padding:8px; font-size:14px; border:1px solid var(--line);
   border-radius:8px; }}
 .draft {{ white-space:pre-wrap; background:#faf9f7; border:1px solid var(--line);
@@ -813,6 +928,231 @@ def _nudge_back(t: str, u: str, *, nudge_u: str = "", ok: bool = False,
     return "/sidebar?" + urlencode(q) + "#nudge-window"
 
 
+def _dedupe_ids(values) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values or []:
+        uid = str(raw or "").strip()
+        if uid and uid not in seen:
+            seen.add(uid)
+            out.append(uid)
+    return out
+
+
+def _parse_fail_params(values) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in values or []:
+        text = str(raw or "")
+        if "\n" in text:
+            uid, reason = text.split("\n", 1)
+        else:
+            uid, reason = text, "未发出"
+        uid = uid.strip()
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        out.append((uid, (reason or "未发出").strip() or "未发出"))
+    return out
+
+
+def _clean_reason(reason: str) -> str:
+    return (reason or "未发出").replace("\n", " ").replace("\r", " ").strip()[:180] or "未发出"
+
+
+def _batch_redirect(t: str, u: str, *, mode: str, opened=(), sent=(),
+                    fails=(), err: str = "") -> str:
+    """回到侧边栏。不附带 ?advisor=。"""
+    q = [("t", t), ("u", u), ("batch", mode)]
+    for uid in opened:
+        q.append(("open_u", uid))
+    for uid in sent:
+        q.append(("sent_u", uid))
+    for uid, reason in fails:
+        q.append(("fail_u", f"{uid}\n{_clean_reason(reason)}"))
+    if err:
+        q.append(("batch_err", _clean_reason(err)))
+    return "/sidebar?" + urlencode(q) + "#batch-nudge"
+
+
+def _batch_allowed(client, adv: str, page_uid: str) -> bool:
+    """与今日跟进同一范围：当前顾问名下，或正在打开且仍在范围内的这一位。"""
+    if client is None:
+        return False
+    if not (adv or "").strip():
+        return True
+    bound = (getattr(client, "bound_advisor_userid", None) or "").strip()
+    if bound == adv:
+        return True
+    cuid = client.external_userid or ""
+    return cuid == (page_uid or "").strip() and client_in_advisor_scope(client, adv)
+
+
+def _batch_client(session, uid: str, adv: str, page_uid: str):
+    """范围内返回 (client, "")。不存在或不在范围内不返回档案，避免带出别人的昵称。"""
+    client = ClientRepository(session).get_by_external_userid((uid or "").strip())
+    if client is None:
+        return None, "客户不存在"
+    if not _batch_allowed(client, adv, page_uid):
+        return None, "不在当前顾问名下"
+    return client, ""
+
+
+def _batch_label(client, uid: str, allowed: bool) -> str:
+    if allowed and client is not None:
+        nick = (getattr(client, "nickname", None) or "").strip()
+        if nick:
+            return nick
+    text = uid or ""
+    if len(text) > 12:
+        return f"{text[:6]}…{text[-4:]}"
+    return text or "（未知客户）"
+
+
+def _open_block(session, client) -> str | None:
+    """打开发送窗之前的事实闸。48h 留到确认发出时再拦，和单条一致。"""
+    from ai_platform.shadow.today_queue import refuse_new_plan_checkin
+    plan = PlanRepository(session).get_active(client.id) if client is not None else None
+    return refuse_new_plan_checkin(session, client, plan)
+
+
+def _batch_state(session, adv: str, page_uid: str, *, open_uids, sent_uids,
+                 fail_pairs) -> dict:
+    """核对地址上的批量结果。声称已发出但没有流水的，改记成失败。"""
+    from ai_platform.shadow.today_queue import (
+        nudge_attempt_view, refuse_new_plan_checkin,
+    )
+    outcomes: dict[str, dict] = {}
+    sent_ok: list[str] = []
+    failed: list[tuple[str, str, str]] = []
+    seen_fail: set[str] = set()
+
+    def add_fail(uid: str, reason: str, client, allowed: bool) -> None:
+        if not uid or uid in seen_fail:
+            return
+        seen_fail.add(uid)
+        label_client = client if allowed else None
+        failed.append((
+            uid, _batch_label(label_client, uid, allowed), reason or "未发出"))
+
+    for uid in sent_uids:
+        client, reason = _batch_client(session, uid, adv, page_uid)
+        if reason:
+            outcomes[uid] = {"ok": False, "text": "", "reason": reason}
+            add_fail(uid, reason, None, False)
+            continue
+        view = nudge_attempt_view(session, uid, claim_ok=True)
+        outcomes[uid] = view
+        if view.get("ok"):
+            sent_ok.append(uid)
+        else:
+            add_fail(uid, view.get("reason") or "未发出", client, True)
+
+    for uid, reason in fail_pairs:
+        if uid in outcomes and outcomes[uid].get("ok"):
+            continue
+        client, scope_reason = _batch_client(session, uid, adv, page_uid)
+        if scope_reason:
+            outcomes[uid] = {"ok": False, "text": "", "reason": scope_reason}
+            add_fail(uid, scope_reason, None, False)
+            continue
+        view = nudge_attempt_view(
+            session, uid, claim_ok=False, claim_err=reason)
+        outcomes[uid] = view
+        add_fail(uid, view.get("reason") or reason, client, True)
+
+    opened: list[str] = []
+    for uid in open_uids:
+        if uid in seen_fail or (uid in outcomes and outcomes[uid].get("ok")):
+            continue
+        client, reason = _batch_client(session, uid, adv, page_uid)
+        if reason or client is None:
+            continue
+        plan = PlanRepository(session).get_active(client.id)
+        if refuse_new_plan_checkin(session, client, plan):
+            continue
+        opened.append(uid)
+    return {"outcomes": outcomes, "sent_ok": sent_ok, "failed": failed,
+            "opened": opened}
+
+
+def _hidden_ids(name: str, uids) -> str:
+    esc = html.escape
+    return "".join(
+        f'<input type="hidden" name="{esc(name)}" value="{esc(uid)}">'
+        for uid in uids)
+
+
+def _fail_list(failed) -> str:
+    esc = html.escape
+    items = "".join(
+        f'<li data-uid="{esc(uid)}">{esc(label)}：{esc(reason)}</li>'
+        for uid, label, reason in failed)
+    return f'<ul id="batch-fails">{items}</ul>'
+
+
+def _batch_box(t: str, page_uid: str, *, mode: str, batch_err: str, state: dict,
+               show_open_form: bool) -> str:
+    esc = html.escape
+    opened = state["opened"]
+    sent_ok = state["sent_ok"]
+    failed = state["failed"]
+    if mode not in ("open", "send"):
+        mode = ""
+    if not (batch_err or mode or opened or sent_ok or failed or show_open_form):
+        return ""
+    parts = [f'<div id="batch-nudge" class="batch-box" data-batch="{esc(mode)}">']
+    if batch_err:
+        parts.append(f'<p class="badline">{esc(batch_err)}</p>')
+    if mode == "open" and opened:
+        parts.append(
+            f'<p class="okline">已打开 {len(opened)} 位。发送窗已展开，还没有发给客户。</p>'
+            '<form id="batch-send-form" method="post" action="/sidebar/nudge/batch">'
+            f'<input type="hidden" name="t" value="{esc(t)}">'
+            f'<input type="hidden" name="u" value="{esc(page_uid)}">'
+            f'{_hidden_ids("target", opened)}'
+            '<p class="hint">确认后才发给这些已打开的客户，按各自预览的文案。</p>'
+            '<div class="row"><button class="primary" type="submit">批量确认发出</button></div>'
+            '</form>')
+    if mode == "send" and sent_ok:
+        parts.append(f'<p class="okline">已发出 {len(sent_ok)} 位。打卡窗已开。</p>')
+    if failed and mode == "open":
+        parts.append(
+            f'<p class="badline">未打开 {len(failed)} 位。</p>'
+            f'{_fail_list(failed)}'
+            '<form id="batch-retry-form" method="post" action="/sidebar/nudge/open">'
+            f'<input type="hidden" name="t" value="{esc(t)}">'
+            f'<input type="hidden" name="u" value="{esc(page_uid)}">'
+            f'{_hidden_ids("keep_open", opened)}'
+            f'{_hidden_ids("target", [uid for uid, _label, _reason in failed])}'
+            '<p class="hint">只重试未打开的。已经打开的不会重做。</p>'
+            '<div class="row"><button type="submit">重试未打开的</button></div>'
+            '</form>')
+    if failed and mode == "send":
+        parts.append(
+            f'<p class="badline">未发出 {len(failed)} 位。</p>'
+            f'{_fail_list(failed)}'
+            '<form id="batch-retry-form" method="post" action="/sidebar/nudge/batch">'
+            f'<input type="hidden" name="t" value="{esc(t)}">'
+            f'<input type="hidden" name="u" value="{esc(page_uid)}">'
+            f'{_hidden_ids("keep_sent", sent_ok)}'
+            f'{_hidden_ids("target", [uid for uid, _label, _reason in failed])}'
+            '<p class="hint">只重试未发出的。已经发出的不会再发。</p>'
+            '<div class="row"><button class="primary" type="submit">重试未发出的</button></div>'
+            '</form>')
+    if show_open_form:
+        parts.append(
+            '<form id="batch-nudge-form" method="post" action="/sidebar/nudge/open">'
+            f'<input type="hidden" name="t" value="{esc(t)}">'
+            f'<input type="hidden" name="u" value="{esc(page_uid)}">'
+            '<p class="hint">勾选下面的待催客户，再点「批量打开」。这一步不会发给客户。'
+            '要改某一位的头句，请在那一扇窗里单独确认。</p>'
+            '<div class="row"><button type="submit">批量打开</button></div>'
+            '</form>')
+    parts.append("</div>")
+    return "".join(parts)
+
+
 def _queue_clients(clients, adv: str, current_uid: str) -> list:
     """侧边栏队列只含当前顾问名下的客户。未登录隔离时只看正在打开的这一位。
 
@@ -877,12 +1217,17 @@ def _send_form(t: str, page_uid: str, target: str, head: str) -> str:
     )
 
 
-def _send_window(uid: str, *, opened: bool, preview: str, inner: str) -> str:
+def _send_window(uid: str, *, opened: bool, preview: str, inner: str,
+                 unsent_hint: bool | None = None, sole: bool | None = None) -> str:
     esc = html.escape
     open_attr = ' data-open="1" open' if opened else ""
-    wid = "nudge-window" if opened else f"nudge-window-{uid}"
+    if sole is None:
+        sole = opened
+    wid = "nudge-window" if opened and sole else f"nudge-window-{uid}"
     # 还没确认时写明「打开不等于发出」；有结果后只留结果，避免和「已发出」打架。
-    hint = "" if opened else '<p class="hint">打开这个窗口还没有发给客户。</p>'
+    if unsent_hint is None:
+        unsent_hint = not opened
+    hint = '<p class="hint">打开这个窗口还没有发给客户。</p>' if unsent_hint else ""
     return (
         f'<details class="nudge-window" id="{esc(wid)}"{open_attr}>'
         '<summary>打开发送窗</summary>'
@@ -892,7 +1237,9 @@ def _send_window(uid: str, *, opened: bool, preview: str, inner: str) -> str:
     )
 
 
-def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str) -> str:
+def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str, *,
+                  opened: bool = False, pick: bool = False,
+                  sole: bool = False) -> str:
     from ai_platform.shadow.today_queue import row_state
     esc = html.escape
     uid = item.external_userid or ""
@@ -911,6 +1258,12 @@ def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str) ->
     remind_html = f'<p class="hint">{esc(remind)}</p>' if remind else ""
     preview = ""
     window = ""
+    pick_html = ""
+    if pick and uid:
+        pick_html = (
+            f'<label class="hint"><input form="batch-nudge-form" type="checkbox" '
+            f'name="target" value="{esc(uid)}"> 选入批量</label>'
+        )
     if item.group == "due":
         preview = (
             '<div class="hint">将发出的文案</div>'
@@ -920,11 +1273,12 @@ def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str) ->
         if not (outcome and outcome.get("ok")):
             inner += _send_form(t, page_uid, uid, item.head)
         window = _send_window(
-            uid, opened=outcome is not None, preview=item.visible, inner=inner)
+            uid, opened=bool(outcome) or opened, preview=item.visible, inner=inner,
+            unsent_hint=outcome is None, sole=sole and outcome is not None)
     elif outcome is not None:
         window = _send_window(
             uid, opened=True, preview=outcome.get("text") or item.visible,
-            inner=_outcome_block(outcome))
+            inner=_outcome_block(outcome), sole=sole)
     elif item.group == "awaiting" and item.last_nudge_text:
         preview = (
             '<div class="hint">已发出的催办</div>'
@@ -932,23 +1286,28 @@ def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str) ->
         )
     return (
         f'<article class="qrow" id="qrow-{esc(uid)}" data-state="{esc(state_key)}"'
-        f'{current}><div class="row"><b>{esc(item.name)}</b> {chip}</div>'
+        f'{current}><div class="row"><b>{esc(item.name)}</b> {chip} {pick_html}</div>'
         f'<p class="hint">{meta}</p>{remind_html}{preview}{window}'
         f'{link}</article>'
     )
 
 
 def _followup_section(session, t: str, page_uid: str, adv: str, *,
-                      nudge_u: str, nudge_ok: bool, nudge_err: str) -> str:
+                      nudge_u: str, nudge_ok: bool, nudge_err: str,
+                      open_uids=(), sent_uids=(), fail_pairs=(),
+                      batch_mode: str = "", batch_err: str = "") -> str:
     from ai_platform.shadow.today_queue import (
         GROUPS, beijing_day, build_today_queue, nudge_attempt_view, row_state,
     )
     esc = html.escape
     clients = _queue_clients(ClientRepository(session).list_all(), adv, page_uid)
     queue = build_today_queue(session, clients)
+    batch = _batch_state(
+        session, adv, page_uid,
+        open_uids=open_uids, sent_uids=sent_uids, fail_pairs=fail_pairs)
     outcome = None
     outcome_uid = (nudge_u or "").strip()
-    if outcome_uid and (nudge_ok or nudge_err):
+    if outcome_uid and (nudge_ok or nudge_err) and outcome_uid not in batch["outcomes"]:
         owner = _owned_client_or_none(session, outcome_uid, adv)
         if owner is None:
             outcome = {"ok": False, "text": "", "reason": nudge_err or "客户不存在"}
@@ -968,26 +1327,52 @@ def _followup_section(session, t: str, page_uid: str, adv: str, *,
         bits.append(
             f'<span data-state="{esc(state_key)}">{esc(state_label)} <b>{n}</b>'
             f'<span class="qkey">{esc(state_key)}</span></span>')
+    opened_set = set(batch["opened"])
+    outcomes = batch["outcomes"]
+    due_left = any(
+        item.group == "due" and not (outcomes.get(item.external_userid) or {}).get("ok")
+        for item in queue.iter_items())
     matched = False
     first = []
     rest = []
+    hot_count = 0
     for item in queue.iter_items():
-        this = outcome if item.external_userid == outcome_uid else None
+        uid = item.external_userid or ""
+        this = outcomes.get(uid)
+        if this is None and uid == outcome_uid:
+            this = outcome
         if this is not None:
             matched = True
+        hot = this is not None or uid in opened_set
+        if hot:
+            hot_count += 1
+    sole_hot = hot_count == 1
+    for item in queue.iter_items():
+        uid = item.external_userid or ""
+        this = outcomes.get(uid)
+        if this is None and uid == outcome_uid:
+            this = outcome
+        hot = this is not None or uid in opened_set
         html_row = _followup_row(
-            t, page_uid, item, this, reminders.get(item.client_id), today)
-        (first if this is not None else rest).append(html_row)
+            t, page_uid, item, this, reminders.get(item.client_id), today,
+            opened=uid in opened_set,
+            pick=due_left and item.group == "due" and not (this and this.get("ok")),
+            sole=sole_hot and hot)
+        (first if hot else rest).append(html_row)
     rows = first + rest
     if outcome and not matched:
         rows.insert(0, _send_window(
             outcome_uid, opened=True, preview=outcome.get("text") or "",
             inner=_outcome_block(outcome)))
     body = "".join(rows) or '<p class="empty">今天没有要跟进的客户。</p>'
+    box = _batch_box(
+        t, page_uid, mode=batch_mode, batch_err=batch_err, state=batch,
+        show_open_form=due_left)
     return (
         '<section id="followup-queue"><h2>今日跟进</h2>'
         '<p class="hint">催办先看下面的文案。发送窗打开后还要再点一次确认，'
-        '不会自动发给客户。</p>'
+        '不会自动发给客户。多位可以勾选后一起打开；没成功的单独重试，'
+        '已经成功的不会重做。</p>'
         f'<p class="qsum" id="followup-states">{"".join(bits)}</p>'
-        f'{body}</section>'
+        f'{box}{body}</section>'
     )
