@@ -224,6 +224,8 @@ def test_dashboard_shows_all_five_groups_even_when_empty(monkeypatch):
     assert 'id="group-taken"' in page.text
     assert 'id="group-missed"' in page.text
     assert ">0<" in page.text
+    for state in ("pending", "checked-in", "timed-out", "awaiting", "missed"):
+        assert f'data-state="{state}"' in page.text
 
 
 def test_preview_names_plan_fallback_and_48h(monkeypatch):

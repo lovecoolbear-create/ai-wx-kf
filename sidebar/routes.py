@@ -15,12 +15,14 @@
 
 一屏：有数据才显示——禁忌红条、体征曲线、最近饮食/运动、待确认；
 「我最近怎么样」草稿区始终保留（操作面）。
+今日跟进在同一屏：催办先给预览，打开发送窗后再确认；结果留在这扇窗里。
+不在这里自动发给客户。队列只含当前登录顾问名下的客户。
 """
 from __future__ import annotations
 
 import html
 import secrets
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -30,7 +32,8 @@ from h5.sign import bind_url, me_url
 from persistence.db import get_session, init_db
 from persistence.models import ProfilePending
 from persistence.repositories import (
-    AdviceDraftRepository, ClientRepository, ShadowRepository,
+    AdviceDraftRepository, ClientRepository, PlanReminderRepository,
+    PlanRepository, ShadowRepository,
 )
 from shared.constants.service_mode import MODE_ADVISOR_BOUND, normalize_service_mode
 from shared.utils.advisor_scope import client_in_advisor_scope
@@ -67,7 +70,7 @@ def _owned_client_or_none(session, u: str, adv: str):
     return client
 
 
-def create_sidebar_router(token: str) -> APIRouter:
+def create_sidebar_router(token: str, kf=None) -> APIRouter:
     def _oauth_write_guard(request: Request) -> None:
         """默认模式下，写操作只认 OAuth 会话，不认 ?advisor=。"""
         from gateway.auth.wecom_oauth import advisor_auth_mode
@@ -98,6 +101,9 @@ def create_sidebar_router(token: str) -> APIRouter:
         u: str = Query("", description="external_userid"),
         ok: str = Query(""),
         advisor: str = Query("", description="legacy 模式下的顾问 userid"),
+        nudge_u: str = Query(""),
+        nudge_ok: str = Query(""),
+        nudge_err: str = Query(""),
     ):
         _auth(t)
         adv = _require_advisor(request, advisor)
@@ -127,6 +133,12 @@ def create_sidebar_router(token: str) -> APIRouter:
                 pending=pending,
                 extra_texts=recent,
             )
+            followup_html = _followup_section(
+                session, t, u, adv,
+                nudge_u=(nudge_u or "").strip(),
+                nudge_ok=(nudge_ok or "").strip() == "1",
+                nudge_err=(nudge_err or "").strip(),
+            )
             body = _render_panels(
                 t, u, shadow, pending, howami,
                 flash=ok, conflicts=conflicts,
@@ -134,6 +146,7 @@ def create_sidebar_router(token: str) -> APIRouter:
                 service_mode=getattr(client, "service_mode", None),
                 bound_advisor=getattr(client, "bound_advisor_userid", None),
                 advisor=adv,
+                followup_html=followup_html,
             )
         finally:
             session.close()
@@ -282,6 +295,42 @@ def create_sidebar_router(token: str) -> APIRouter:
             url=_back_url(t, u, adv, ok="已解除绑定"),
             status_code=303)
 
+    @router.post("/nudge/send")
+    def nudge_send(
+        request: Request,
+        t: str = Form(...),
+        u: str = Form(""),
+        target: str = Form(""),
+        draft: str = Form(""),
+    ):
+        """发送窗里的确认。预览和打开窗口都不走这里，因此不会自动发给客户。"""
+        _auth(t)
+        adv = _require_advisor(request, "")
+        page_uid = (u or "").strip()
+        target_uid = (target or "").strip() or page_uid
+        if not page_uid:
+            page_uid = target_uid
+        init_db()
+        session = get_session()
+        try:
+            if page_uid:
+                _owned_client_or_none(session, page_uid, adv)
+            client = _owned_client_or_none(session, target_uid, adv)
+            if client is None:
+                result = {"ok": False, "reason": "客户不存在"}
+            else:
+                from ai_platform.shadow.today_queue import send_plan_checkin
+                plan = PlanRepository(session).get_active(client.id)
+                result = send_plan_checkin(
+                    session, client, plan, kf, draft=draft)
+        finally:
+            session.close()
+        back = _nudge_back(
+            t, page_uid, nudge_u=target_uid,
+            ok=bool(result.get("ok")),
+            err="" if result.get("ok") else (result.get("reason") or "未发出"))
+        return RedirectResponse(url=back, status_code=303)
+
     return router
 
 
@@ -344,6 +393,21 @@ li {{ margin:6px 0; }}
 .pending {{ border-left:3px solid var(--warn); padding-left:10px; margin:10px 0; }}
 .pending .red {{ color:var(--warn); font-weight:600; font-size:14px; }}
 .pending form {{ display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }}
+.qsum {{ display:flex; flex-wrap:wrap; gap:8px 12px; font-size:13px; }}
+.qkey {{ font-size:11px; color:var(--muted); margin-left:4px; }}
+.qrow {{ border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin:8px 0; }}
+.qrow[data-current="1"] {{ border-color:var(--accent); }}
+.qstate {{ font-size:12px; font-weight:600; }}
+.nudge-preview {{ white-space:pre-wrap; background:#faf9f7; border:1px solid var(--line);
+  border-radius:8px; padding:10px; font-size:14px; margin:8px 0; }}
+.nudge-window {{ margin-top:8px; border:1px solid var(--accent); border-radius:8px;
+  padding:8px 10px; background:#f3f8f5; }}
+.nudge-window summary {{ cursor:pointer; font-weight:600; min-height:var(--tap);
+  display:flex; align-items:center; }}
+.okline {{ color:var(--accent); font-weight:600; }}
+.badline {{ color:var(--warn); font-weight:600; }}
+textarea.nudge-draft {{ width:100%; padding:8px; font-size:14px; border:1px solid var(--line);
+  border-radius:8px; }}
 .draft {{ white-space:pre-wrap; background:#faf9f7; border:1px solid var(--line);
   border-radius:8px; padding:12px; font-size:14px; margin:8px 0;
   max-height:40vh; overflow:auto; -webkit-overflow-scrolling:touch; }}
@@ -451,7 +515,8 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
                    meds: list | None = None,
                    service_mode: str | None = None,
                    bound_advisor: str | None = None,
-                   advisor: str = "") -> str:
+                   advisor: str = "",
+                   followup_html: str = "") -> str:
     """有数据才出板块；禁忌置顶红条；冲突仅顾问可见；体征优先曲线。"""
     vitals = shadow.get("vitals") or []
     meals = shadow.get("meals") or []
@@ -521,6 +586,10 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
             f"<h2>冲突提醒 · 仅顾问可见</h2>{items}"
             f"<p class='only'>不要把本条提示原文转发给客户；改写后再发。</p></div>"
         )
+
+    # 今日跟进放在禁忌之后：催办预览先看见，发送结果留在同一扇窗里
+    if followup_html:
+        parts.append(followup_html)
 
     # 2) 待确认（有才显示）
     if pending:
@@ -715,3 +784,210 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
         parts.insert(insert_at, tip)
 
     return "".join(parts)
+
+
+_REMINDER_SKIP = {
+    "too_late": "过了钟点太久",
+    "human_takeover": "会话在人工接待",
+    "no_client": "找不到客户",
+    "outside_48h": "超过 48 小时",
+    "bad_copy": "文案不完整",
+    "already_checked_in": "今天已经打过卡",
+    "not_due": "今天不必催",
+    "not_supervising": "不在监督期",
+    "window_open": "打卡窗还开着",
+}
+
+
+def _nudge_back(t: str, u: str, *, nudge_u: str = "", ok: bool = False,
+                err: str = "") -> str:
+    """回到侧边栏。不附带 ?advisor=，身份只认登录会话。"""
+    q = {"t": t, "u": u}
+    if nudge_u:
+        q["nudge_u"] = nudge_u
+    if ok:
+        q["nudge_ok"] = "1"
+    elif err:
+        q["nudge_err"] = (err or "未发出").replace("\n", " ")[:180]
+    # 锚点把顾问带回刚确认的那一扇发送窗
+    return "/sidebar?" + urlencode(q) + "#nudge-window"
+
+
+def _queue_clients(clients, adv: str, current_uid: str) -> list:
+    """侧边栏队列只含当前顾问名下的客户。未登录隔离时只看正在打开的这一位。
+
+    正在聊天、且仍在范围内的未绑定客户会带上，避免整本未绑定客户都摊开。
+    """
+    uid = (current_uid or "").strip()
+    if not (adv or "").strip():
+        return [c for c in clients if (c.external_userid or "") == uid]
+    out = []
+    seen: set[int] = set()
+    for c in clients:
+        bound = (getattr(c, "bound_advisor_userid", None) or "").strip()
+        cuid = c.external_userid or ""
+        take = bound == adv or (
+            cuid == uid and client_in_advisor_scope(c, adv))
+        if take and c.id not in seen:
+            seen.add(c.id)
+            out.append(c)
+    return out
+
+
+def _reminder_line(row, today: str) -> str:
+    """客户自定钟点的结果。只展示今天已发生的发出或未发出，不在这里触发发送。"""
+    if row is None:
+        return ""
+    if (row.last_sent_on or "") == today:
+        return "今日定时提醒已发出"
+    if (row.last_skip_on or "") == today:
+        why = _REMINDER_SKIP.get((row.last_skip_reason or "").strip(), "")
+        if not why:
+            why = (row.last_skip_reason or "").strip() or "未发出"
+        return f"今日定时提醒未发出：{why}"
+    return ""
+
+
+def _outcome_block(outcome: dict | None) -> str:
+    if not outcome:
+        return ""
+    if outcome.get("ok"):
+        return (
+            '<p class="okline">已发出。客户会看到下面这段。</p>'
+            f'<pre class="nudge-preview">{html.escape(outcome.get("text") or "")}</pre>'
+            '<p class="hint">打卡窗已开。这一页不会再自动发。</p>'
+        )
+    return (
+        '<p class="badline">未发出。</p>'
+        f'<p>原因：{html.escape(outcome.get("reason") or "未发出")}</p>'
+    )
+
+
+def _send_form(t: str, page_uid: str, target: str, head: str) -> str:
+    esc = html.escape
+    return (
+        '<form method="post" action="/sidebar/nudge/send">'
+        f'<input type="hidden" name="t" value="{esc(t)}">'
+        f'<input type="hidden" name="u" value="{esc(page_uid)}">'
+        f'<input type="hidden" name="target" value="{esc(target)}">'
+        '<p class="hint">可改头句。不改就按上面的预览发出。菜单含「已吃 / 未吃」。</p>'
+        f'<textarea class="nudge-draft" name="draft" rows="2">{esc(head)}</textarea>'
+        '<div class="row"><button class="primary" type="submit">确认发出</button></div>'
+        '</form>'
+    )
+
+
+def _send_window(uid: str, *, opened: bool, preview: str, inner: str) -> str:
+    esc = html.escape
+    open_attr = ' data-open="1" open' if opened else ""
+    wid = "nudge-window" if opened else f"nudge-window-{uid}"
+    # 还没确认时写明「打开不等于发出」；有结果后只留结果，避免和「已发出」打架。
+    hint = "" if opened else '<p class="hint">打开这个窗口还没有发给客户。</p>'
+    return (
+        f'<details class="nudge-window" id="{esc(wid)}"{open_attr}>'
+        '<summary>打开发送窗</summary>'
+        f'{hint}'
+        f'<pre class="nudge-preview">{esc(preview)}</pre>'
+        f'{inner}</details>'
+    )
+
+
+def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str) -> str:
+    from ai_platform.shadow.today_queue import row_state
+    esc = html.escape
+    uid = item.external_userid or ""
+    state_key, state_label = row_state(item.group)
+    current = ' data-current="1"' if uid == page_uid else ""
+    chip = (f'<span class="qstate" data-state="{esc(state_key)}">'
+            f'{esc(state_label)} <span class="qkey">{esc(state_key)}</span></span>')
+    link = ""
+    if uid and uid != page_uid:
+        href = "/sidebar?" + urlencode({"t": t, "u": uid})
+        link = f'<a class="btn" href="{esc(href)}">打开这位客户</a>'
+    meta = f'方案：{esc(item.plan_title)}'
+    if item.window_label:
+        meta += f' · {esc(item.window_label)}'
+    remind = _reminder_line(reminder, today)
+    remind_html = f'<p class="hint">{esc(remind)}</p>' if remind else ""
+    preview = ""
+    window = ""
+    if item.group == "due":
+        preview = (
+            '<div class="hint">将发出的文案</div>'
+            f'<pre class="nudge-preview">{esc(item.visible)}</pre>'
+        )
+        inner = _outcome_block(outcome)
+        if not (outcome and outcome.get("ok")):
+            inner += _send_form(t, page_uid, uid, item.head)
+        window = _send_window(
+            uid, opened=outcome is not None, preview=item.visible, inner=inner)
+    elif outcome is not None:
+        window = _send_window(
+            uid, opened=True, preview=outcome.get("text") or item.visible,
+            inner=_outcome_block(outcome))
+    elif item.group == "awaiting" and item.last_nudge_text:
+        preview = (
+            '<div class="hint">已发出的催办</div>'
+            f'<pre class="nudge-preview">{esc(item.last_nudge_text)}</pre>'
+        )
+    return (
+        f'<article class="qrow" id="qrow-{esc(uid)}" data-state="{esc(state_key)}"'
+        f'{current}><div class="row"><b>{esc(item.name)}</b> {chip}</div>'
+        f'<p class="hint">{meta}</p>{remind_html}{preview}{window}'
+        f'{link}</article>'
+    )
+
+
+def _followup_section(session, t: str, page_uid: str, adv: str, *,
+                      nudge_u: str, nudge_ok: bool, nudge_err: str) -> str:
+    from ai_platform.shadow.today_queue import (
+        GROUPS, beijing_day, build_today_queue, nudge_attempt_view, row_state,
+    )
+    esc = html.escape
+    clients = _queue_clients(ClientRepository(session).list_all(), adv, page_uid)
+    queue = build_today_queue(session, clients)
+    outcome = None
+    outcome_uid = (nudge_u or "").strip()
+    if outcome_uid and (nudge_ok or nudge_err):
+        owner = _owned_client_or_none(session, outcome_uid, adv)
+        if owner is None:
+            outcome = {"ok": False, "text": "", "reason": nudge_err or "客户不存在"}
+        else:
+            outcome = nudge_attempt_view(
+                session, outcome_uid, claim_ok=nudge_ok, claim_err=nudge_err)
+    today = beijing_day().isoformat()
+    scoped_ids = {c.id for c in clients}
+    reminders = {}
+    for row in PlanReminderRepository(session).list_active():
+        if row.client_id in scoped_ids and row.client_id not in reminders:
+            reminders[row.client_id] = row
+    bits = []
+    for key, _full, _short in GROUPS:
+        state_key, state_label = row_state(key)
+        n = queue.count(key)
+        bits.append(
+            f'<span data-state="{esc(state_key)}">{esc(state_label)} <b>{n}</b>'
+            f'<span class="qkey">{esc(state_key)}</span></span>')
+    matched = False
+    first = []
+    rest = []
+    for item in queue.iter_items():
+        this = outcome if item.external_userid == outcome_uid else None
+        if this is not None:
+            matched = True
+        html_row = _followup_row(
+            t, page_uid, item, this, reminders.get(item.client_id), today)
+        (first if this is not None else rest).append(html_row)
+    rows = first + rest
+    if outcome and not matched:
+        rows.insert(0, _send_window(
+            outcome_uid, opened=True, preview=outcome.get("text") or "",
+            inner=_outcome_block(outcome)))
+    body = "".join(rows) or '<p class="empty">今天没有要跟进的客户。</p>'
+    return (
+        '<section id="followup-queue"><h2>今日跟进</h2>'
+        '<p class="hint">催办先看下面的文案。发送窗打开后还要再点一次确认，'
+        '不会自动发给客户。</p>'
+        f'<p class="qsum" id="followup-states">{"".join(bits)}</p>'
+        f'{body}</section>'
+    )

@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
@@ -44,6 +45,18 @@ GROUPS = (
     ("taken", "今日已吃", "今日已吃"),
     ("missed", "今日未吃", "今日未吃"),
 )
+
+# 行状态。pending / checked-in / timed-out 是验收口径；
+# awaiting、missed 沿用既有分组名，不另起一套。
+ROW_STATE = {
+    "due": ("pending", "待催"),
+    "taken": ("checked-in", "已打卡"),
+    "expired": ("timed-out", "已超时"),
+    "awaiting": ("awaiting", "待回复"),
+    "missed": ("missed", "今日未吃"),
+}
+
+logger = logging.getLogger("today_queue")
 
 _BJ = timezone(timedelta(hours=8))
 
@@ -333,6 +346,78 @@ class TodayQueue:
 
 def empty_today_queue() -> TodayQueue:
     return TodayQueue(task_date="")
+
+
+def row_state(group: str) -> tuple[str, str]:
+    """返回 (稳定状态名, 顾问界面用的中文)。未知分组原样返回。"""
+    return ROW_STATE.get(group or "", (group or "", group or ""))
+
+
+def send_plan_checkin(session, client, plan, kf, *, draft: str = "",
+                      rewrite: str = "") -> dict:
+    """顾问确认后才发方案打卡菜单。失败不写流水、不开 24h 窗。
+
+    本函数不会在预览或打开发送窗时被调用。kf 为空视为没发出。
+    """
+    from shared.utils.adherence import adherence_menu_clicks
+
+    blocked = refuse_new_plan_checkin(session, client, plan)
+    if blocked:
+        return {"ok": False, "reason": blocked, "head": "", "visible": ""}
+    last = MessageLogRepository(session).last_inbound_at(client.external_userid)
+    closed = plan_outreach_reason(last)
+    if closed:
+        return {"ok": False, "reason": closed, "head": "", "visible": ""}
+    copy = resolve_checkin_copy(plan, draft=draft, rewrite=rewrite)
+    if not copy["ok"]:
+        return {"ok": False, "reason": copy["reason"], "head": "", "visible": ""}
+    okfid = (getattr(client, "open_kfid", None) or "")
+    if kf is None:
+        return {"ok": False, "reason": "客服未接入，未发出",
+                "head": "", "visible": ""}
+    try:
+        kf.send_msgmenu(
+            client.external_userid, okfid,
+            head_content=copy["head"],
+            clicks=adherence_menu_clicks(),
+            tail_content=copy["tail"],
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("方案打卡催办失败 %s: %s",
+                       (client.external_userid or "")[:8], e)
+        return {"ok": False, "reason": f"客服接口错误：{e}",
+                "head": "", "visible": ""}
+    mark_plan_checkin_sent(
+        session, open_kfid=okfid,
+        external_userid=client.external_userid,
+        client_id=client.id, plan=plan, visible=copy["visible"])
+    return {"ok": True, "reason": "",
+            "head": copy["head"], "visible": copy["visible"]}
+
+
+def nudge_attempt_view(session, external_userid: str, *, claim_ok: bool,
+                       claim_err: str = "", now: datetime | None = None) -> dict:
+    """发送窗里的结果。声称成功时，必须对得上刚写下的出站流水。"""
+    uid = (external_userid or "").strip()
+    err = (claim_err or "").strip()
+    last = None
+    if uid:
+        last = session.scalar(
+            select(MessageLog).where(
+                MessageLog.external_userid == uid,
+                MessageLog.direction == "out",
+                MessageLog.gate_action == PLAN_CHECKIN_GATE,
+            ).order_by(MessageLog.id.desc()))
+    fresh = False
+    if last is not None and last.created_at is not None:
+        fresh = (_naive_utc(now) - last.created_at) <= timedelta(minutes=10)
+    if claim_ok:
+        if fresh:
+            return {"ok": True, "text": last.content or "", "reason": ""}
+        return {"ok": False, "text": "", "reason": "没有发出记录，请再确认一次"}
+    if not err:
+        return {"ok": False, "text": "", "reason": "未发出"}
+    return {"ok": False, "text": "", "reason": err}
 
 
 def build_today_queue(session, clients, *, now: datetime | None = None) -> TodayQueue:
