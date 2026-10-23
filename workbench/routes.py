@@ -21,6 +21,7 @@ import logging
 import secrets
 from contextvars import ContextVar
 from urllib.parse import quote as _url_escape
+from urllib.parse import urlencode as _urlencode
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse
@@ -327,6 +328,27 @@ border-radius:8px;font-size:14px}}
   </div>
 </div>
 </body></html>"""
+
+
+def _followup_redir(t: str, *, uid: str = "", ok: bool = False,
+                    err: str = "", msg: str = ""):
+    """回到今日。不附带 ?advisor=，身份只认登录会话。"""
+    from fastapi.responses import RedirectResponse
+    q: dict[str, str] = {"t": t}
+    if msg:
+        q["msg"] = msg.replace("\n", " ")[:180]
+    if err:
+        q["err"] = err.replace("\n", " ")[:180]
+    if uid and (ok or err):
+        q["fu_u"] = uid
+        if ok:
+            q["fu_ok"] = "1"
+        else:
+            q["fu_err"] = q["err"]
+    url = "/workbench/dashboard?" + _urlencode(q)
+    if uid and (ok or err):
+        url += "#followup-window"
+    return RedirectResponse(url=url, status_code=303)
 
 
 def _adv_q(t: str, advisor: str = "", **extra: str) -> str:
@@ -1859,7 +1881,9 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
     @router.get("/dashboard", response_class=HTMLResponse)
     def dashboard_page(request: Request, t: str = Query(""),
                        advisor: str = Query(""),
-                       msg: str = Query(""), err: str = Query("")):
+                       msg: str = Query(""), err: str = Query(""),
+                       fu_u: str = Query(""), fu_ok: str = Query(""),
+                       fu_err: str = Query("")):
         if not t or not secrets.compare_digest(t, token):
             return HTMLResponse(
                 _render_login(t, err="请输入访问令牌" if not t else "令牌无效"),
@@ -1889,6 +1913,22 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             for item in today_queue.iter_items():
                 item.name = _display_name(
                     clients.get(item.external_userid), item.external_userid)
+            fu_uid = (fu_u or "").strip()
+            fu_outcome = None
+            if fu_uid and ((fu_ok or "").strip() == "1" or (fu_err or "").strip()):
+                from ai_platform.shadow.today_queue import followup_attempt_view
+                owner = clients.get(fu_uid)
+                # 别人的客户不读出发记录，避免 ?fu_u= 把摘要带出来。
+                if owner is not None and client_in_advisor_scope(owner, adv):
+                    fu_outcome = followup_attempt_view(
+                        session, fu_uid,
+                        claim_ok=(fu_ok or "").strip() == "1",
+                        claim_err=(fu_err or "").strip())
+                elif owner is None:
+                    fu_outcome = {
+                        "ok": False, "text": "",
+                        "reason": (fu_err or "").strip() or "客户不存在",
+                    }
             msglog = MessageLogRepository(session)
             rows = []
             for task in screen_tasks:
@@ -1942,7 +1982,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             routine, exceptions,
             msg=msg, err=err,
             now_task=now_task, now_why=now_why,
-            queue=today_queue)
+            queue=today_queue,
+            followup_uid=fu_uid, followup_outcome=fu_outcome)
         return _html(body, adv, set_cookie=bool(advisor and adv))
 
     @router.post("/dashboard/refresh")
@@ -2267,64 +2308,53 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
     def dashboard_followup_note(request: Request, t: str = Query(""),
                                 advisor: str = Query(""),
                                 u: str = Form(""), draft: str = Form("")):
-        """未吃跟进备注。只落工作台痕迹，不调用客服。"""
+        """未吃跟进备注。只落工作台痕迹，不调用客服。?advisor= 不能换身份。"""
         _check(t)
-        _resolve_advisor(request, advisor)
+        _resolve_advisor(request, "")
         text = (draft or "").strip()
+        uid = (u or "").strip()
         if not text:
-            return _redir("dashboard", t, err="跟进内容为空")
+            return _followup_redir(t, err="跟进内容为空")
         from ai_platform.shadow.today_queue import PLAN_NOTE_KIND, record_followup
         session = get_session()
         try:
-            client = _require_uid_scope(session, (u or "").strip())
+            client = _require_uid_scope(session, uid)
             if client is None:
-                return _redir("dashboard", t, err="客户不存在")
+                return _followup_redir(t, err="客户不存在")
             record_followup(session, client, kind=PLAN_NOTE_KIND, text=text)
         finally:
             session.close()
-        return _redir("dashboard", t, msg="已记下跟进，未发给客户")
+        return _followup_redir(t, msg="已记下跟进，未发给客户")
 
     @router.post("/dashboard/followup-send")
     def dashboard_followup_send(request: Request, t: str = Query(""),
                                 advisor: str = Query(""),
                                 u: str = Form(""), draft: str = Form("")):
-        """未吃回访。必须再点确认才发，不打开方案打卡窗，也不改依从。"""
+        """未吃回访。只有发送窗里的确认会进到这里。
+
+        预览和打开窗口不会调用客服。不打开方案打卡窗，也不改依从。
+        地址上的 ?advisor= 不能换成别人的身份。
+        """
         _check(t)
-        _resolve_advisor(request, advisor)
+        _resolve_advisor(request, "")
+        uid = (u or "").strip()
         text = (draft or "").strip()
         if not text:
-            return _redir("dashboard", t, err="回访文案为空")
-        from ai_platform.shadow.today_queue import (
-            FOLLOWUP_SEND_GATE, PLAN_REVISIT_KIND, plan_outreach_reason,
-            record_followup,
-        )
+            return _followup_redir(t, uid=uid, err="回访文案为空")
+        from ai_platform.shadow.today_queue import send_missed_followup
         session = get_session()
         try:
-            client = _require_uid_scope(session, (u or "").strip())
+            client = _require_uid_scope(session, uid)
             if client is None:
-                return _redir("dashboard", t, err="客户不存在")
-            last = MessageLogRepository(session).last_inbound_at(
-                client.external_userid)
-            closed = plan_outreach_reason(last)
-            if closed:
-                return _redir("dashboard", t, err=closed)
-            okfid = client.open_kfid or ""
-            if kf is None:
-                return _redir("dashboard", t, err="客服未接入，未发出")
-            try:
-                kf.send_text(client.external_userid, okfid, text)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("未吃回访失败 %s: %s",
-                               client.external_userid[:8], e)
-                return _redir("dashboard", t, err=f"客服接口错误：{e}")
-            MessageLogRepository(session).log(
-                okfid, client.external_userid, "out", text,
-                gate_action=FOLLOWUP_SEND_GATE)
-            record_followup(
-                session, client, kind=PLAN_REVISIT_KIND, text=text)
+                return _followup_redir(t, uid=uid, err="客户不存在")
+            result = send_missed_followup(session, client, kf, draft=text)
         finally:
             session.close()
-        return _redir("dashboard", t, msg="已由客服发出回访")
+        if result["ok"]:
+            return _followup_redir(
+                t, uid=uid, ok=True, msg="已由客服发出回访")
+        return _followup_redir(
+            t, uid=uid, err=result.get("reason") or "未发出")
 
     @router.post("/dashboard/batch-weekly")
     def dashboard_batch_weekly(t: str = Query(""),
@@ -3695,14 +3725,13 @@ def _render_client(t: str, c: ClientProfile, records: list,
         last_no_html = (
             f'<div class="meta">最近一次未吃：'
             f'{_fmt_bj(last_no.created_at, "%Y-%m-%d %H:%M")}</div>')
+    from ai_platform.shadow.today_queue import followup_trail_text
     fu_bits = []
     for d in (plan_followups or []):
         when = _fmt_bj(getattr(d, "used_at", None) or d.created_at,
                        "%Y-%m-%d %H:%M")
-        kind = "备注" if d.kind == "plan_note" else "回访"
-        fu_bits.append(
-            f'<div>已跟进 · {esc(kind)} · {when} · '
-            f'{esc((d.draft_text or "")[:80])}</div>')
+        line = followup_trail_text(d.kind, when, d.draft_text or "")
+        fu_bits.append(f'<div class="followup-trail">{esc(line)}</div>')
     fu_html = (
         f'<div class="meta" style="margin:6px 0">{"".join(fu_bits)}</div>'
         if fu_bits else "")
@@ -4588,10 +4617,98 @@ def _render_advice_view(t, draft, client, ok: str = "", err: str = "") -> str:
 
 # ---------- 今日跟进（事实五组） ----------
 
-def _render_today_followup(t, queue) -> str:
-    """一屏五组。空组显示 0。催办预览在确认前；未吃草稿不自动发。"""
+def _followup_outcome_html(outcome) -> str:
+    esc = html.escape
+    if not outcome:
+        return ""
+    if outcome.get("ok"):
+        return (
+            '<p class="meta" style="color:var(--green);font-weight:700">'
+            "已发出。客户会看到下面这段。</p>"
+            '<pre class="final-copy" style="white-space:pre-wrap;background:#f7f7f8;'
+            'padding:8px;border-radius:6px">'
+            f'{esc(outcome.get("text") or "")}</pre>'
+        )
+    return (
+        '<p class="meta" style="color:var(--red);font-weight:700">未发出。</p>'
+        f'<p class="meta">原因：{esc(outcome.get("reason") or "未发出")}</p>'
+    )
+
+
+def _missed_followup_card(t: str, it, *, outcome, record_href: str,
+                          chip: str) -> str:
+    """今日未吃一行。文案预览在发送窗外面；打开窗口不发；确认才发。"""
     from ai_platform.shadow.today_queue import (
-        GROUPS, empty_today_queue, missed_revisit_draft, row_state,
+        format_bj, followup_trail_text, missed_revisit_draft,
+    )
+    esc = html.escape
+    draft = missed_revisit_draft(it.plan_title, it.item_names)
+    uid = esc(it.external_userid)
+    tok = _url_escape(t)
+    opened = outcome is not None
+    open_attr = ' data-open="1" open' if opened else ""
+    wid = "followup-window" if opened else f"followup-window-{uid}"
+    hint = "" if opened else '<p class="meta">打开这个窗口还没有发给客户。</p>'
+    send_form = ""
+    if not (outcome and outcome.get("ok")):
+        send_form = f"""
+        <form method="post" action="/workbench/dashboard/followup-send?t={tok}">
+          <input type="hidden" name="u" value="{uid}">
+          <p class="meta">可改文案。不改就按上面的预览发出。不点确认不会发给客户。</p>
+          <textarea name="draft" rows="3" style="width:100%">{esc(draft)}</textarea>
+          <div style="margin-top:8px">
+            <button class="btn primary" type="submit">确认发出</button>
+          </div>
+        </form>"""
+    if it.followup_text:
+        line = followup_trail_text(
+            it.followup_kind, format_bj(it.followup_at), it.followup_text)
+        trail = f'<div class="meta followup-trail">{esc(line)}</div>'
+    else:
+        trail = '<div class="meta">尚未跟进</div>'
+    missed_at = ""
+    if it.last_missed_at:
+        missed_at = f'<div class="meta">最近一次未吃：{esc(format_bj(it.last_missed_at))}</div>'
+    return f"""
+                <div class="scard" id="q-missed-{uid}" data-state="missed"
+                     style="border-left:4px solid var(--red)">
+                  <div class="shead"><b>{esc(it.name)}</b>
+                    <span class="st red">今日未吃</span>
+                    {chip}</div>
+                  <div class="meta">方案：<b>{esc(it.plan_title)}</b></div>
+                  {missed_at}{trail}
+                  <div class="meta">跟进草稿（不会自动发给客户）</div>
+                  <div class="meta">将发出的文案</div>
+                  <pre class="final-copy" style="white-space:pre-wrap;background:#f7f7f8;
+                    padding:8px;border-radius:6px">{esc(draft)}</pre>
+                  <details class="fold" id="{wid}"{open_attr}>
+                    <summary>打开发送窗</summary>
+                    <div class="body">
+                      {hint}
+                      <pre class="final-copy" style="white-space:pre-wrap;background:#f7f7f8;
+                        padding:8px;border-radius:6px">{esc(draft)}</pre>
+                      {_followup_outcome_html(outcome)}
+                      {send_form}
+                    </div>
+                  </details>
+                  <form method="post" action="/workbench/dashboard/followup-note?t={tok}"
+                        style="margin-top:8px">
+                    <input type="hidden" name="u" value="{uid}">
+                    <label class="f">备注（不会发给客户）</label>
+                    <textarea name="draft" rows="2" style="width:100%">{esc(draft)}</textarea>
+                    <div style="margin-top:8px">
+                      <button class="btn" type="submit">留下次跟（不发给客户）</button>
+                      <a class="view" href="{esc(record_href)}">看记录</a>
+                    </div>
+                  </form>
+                </div>"""
+
+
+def _render_today_followup(t, queue, followup_uid: str = "",
+                           followup_outcome=None) -> str:
+    """一屏五组。空组显示 0。催办和未吃跟进都是先预览，确认后才发。"""
+    from ai_platform.shadow.today_queue import (
+        GROUPS, empty_today_queue, row_state,
     )
     esc = html.escape
     if queue is None:
@@ -4724,40 +4841,23 @@ def _render_today_followup(t, queue) -> str:
             body = "".join(cards)
         elif key == "missed":
             cards = []
+            matched = False
             for it in rows:
-                draft = missed_revisit_draft(it.plan_title, it.item_names)
-                followed = ""
-                if it.followup_text:
-                    kind = "备注" if it.followup_kind == "plan_note" else "回访"
-                    followed = (f'<div class="meta">已跟进 · {esc(kind)} · '
-                                f'{_when(it.followup_at)} · '
-                                f'{esc(it.followup_text[:80])}</div>')
-                else:
-                    followed = '<div class="meta">尚未跟进</div>'
-                missed_at = ""
-                if it.last_missed_at:
-                    missed_at = f'<div class="meta">最近一次未吃：{_when(it.last_missed_at)}</div>'
-                uid = esc(it.external_userid)
-                cards.append(f"""
-                <div class="scard" id="q-missed-{uid}" data-state="missed"
-                     style="border-left:4px solid var(--red)">
-                  <div class="shead"><b>{esc(it.name)}</b>
-                    <span class="st red">今日未吃</span>
-                    {_chip("missed")}</div>
-                  <div class="meta">方案：<b>{esc(it.plan_title)}</b></div>
-                  {missed_at}{followed}
-                  <form method="post" action="/workbench/dashboard/followup-note?{_adv_q(t)}"
-                        style="margin-top:8px">
-                    <input type="hidden" name="u" value="{uid}">
-                    <label class="f">跟进草稿（不会自动发给客户）</label>
-                    <textarea name="draft" rows="2" style="width:100%">{esc(draft)}</textarea>
-                    <div style="margin-top:8px">
-                      <button class="btn" type="submit">留下次跟（不发给客户）</button>
-                      <button class="btn primary" type="submit"
-                        formaction="/workbench/dashboard/followup-send?{_adv_q(t)}">确认发出回访</button>
-                      <a class="view" href="{_record_link(it.external_userid)}">看记录</a>
-                    </div>
-                  </form>
+                this = None
+                if (followup_outcome is not None
+                        and it.external_userid == followup_uid):
+                    this = followup_outcome
+                    matched = True
+                cards.append(_missed_followup_card(
+                    t, it, outcome=this, chip=_chip("missed"),
+                    record_href=_record_link(it.external_userid)))
+            if followup_outcome is not None and not matched:
+                cards.insert(0, f"""
+                <div class="scard" id="followup-unmatched">
+                  <details class="fold" id="followup-window" data-open="1" open>
+                    <summary>打开发送窗</summary>
+                    <div class="body">{_followup_outcome_html(followup_outcome)}</div>
+                  </details>
                 </div>""")
             body = "".join(cards)
         if not body:
@@ -4788,7 +4888,8 @@ def _render_today_tasks(t, rows, stats, kind_label,
                         routine, exceptions,
                         msg: str = "", err: str = "",
                         now_task=None, now_why: str = "",
-                        queue=None) -> str:
+                        queue=None, followup_uid: str = "",
+                        followup_outcome=None) -> str:
     esc = html.escape
     msg_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
                 f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(msg)}</div>'
@@ -4929,7 +5030,8 @@ def _render_today_tasks(t, rows, stats, kind_label,
           </div>
         </div>"""
 
-    follow_html = _render_today_followup(t, queue)
+    follow_html = _render_today_followup(
+        t, queue, followup_uid=followup_uid, followup_outcome=followup_outcome)
     content = f"""
     {msg_html}{err_html}
     {follow_html}
