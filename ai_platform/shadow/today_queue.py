@@ -395,6 +395,36 @@ def send_plan_checkin(session, client, plan, kf, *, draft: str = "",
             "head": copy["head"], "visible": copy["visible"]}
 
 
+def send_plan_checkin_batch(session, jobs, kf) -> list[dict]:
+    """一次确认里逐条发。某一条失败不撤销已经发出的，也不停掉后面的。
+
+    jobs 每项含 client、plan，以及可选的 draft / rewrite / uid。
+    预览和打开发送窗不要调用本函数。
+    """
+    results = []
+    for job in jobs or []:
+        client = job.get("client")
+        uid = (job.get("uid") or getattr(client, "external_userid", None) or "")
+        try:
+            result = send_plan_checkin(
+                session, client, job.get("plan"), kf,
+                draft=job.get("draft") or "",
+                rewrite=job.get("rewrite") or "")
+        except Exception as e:  # noqa: BLE001
+            session.rollback()
+            logger.warning("批量方案打卡失败 %s: %s", (uid or "")[:8], e)
+            result = {
+                "ok": False,
+                "reason": f"客服接口错误：{e}",
+                "head": "",
+                "visible": "",
+            }
+        packed = dict(result)
+        packed["external_userid"] = uid
+        results.append(packed)
+    return results
+
+
 def nudge_attempt_view(session, external_userid: str, *, claim_ok: bool,
                        claim_err: str = "", now: datetime | None = None) -> dict:
     """发送窗里的结果。声称成功时，必须对得上刚写下的出站流水。"""

@@ -1,9 +1,11 @@
 """侧边栏催办可观测：预览在发送窗之前，结果留在同一扇窗里。
 
 不自动发给客户。身份只认企微 OAuth 会话，?advisor= 不能把别人的队列带出来。
+批量打开不发客户；确认后某一位失败不影响已经发出的，重试只含失败的。
 """
 from __future__ import annotations
 
+import re
 import tempfile
 from datetime import datetime, timedelta
 
@@ -28,6 +30,7 @@ class _Kf:
     def __init__(self):
         self.menus: list[dict] = []
         self.sent: list[str] = []
+        self.fail: set[str] = set()
 
     def send_text(self, external_userid, open_kfid, content):
         self.sent.append(content)
@@ -35,10 +38,26 @@ class _Kf:
 
     def send_msgmenu(self, touser, open_kfid, *, head_content, clicks,
                      tail_content=""):
+        if touser in self.fail:
+            raise RuntimeError("down")
         self.menus.append({
             "touser": touser, "head": head_content, "tail": tail_content,
         })
         return {}
+
+
+def _form_slice(text: str, form_id: str) -> str:
+    needle = f'id="{form_id}"'
+    assert needle in text, form_id
+    return text.split(needle, 1)[1].split("</form>", 1)[0]
+
+
+def _values(form: str, name: str) -> list[str]:
+    return re.findall(rf'name="{name}" value="([^"]*)"', form)
+
+
+def _row(text: str, uid: str) -> str:
+    return text.split(f'id="qrow-{uid}"', 1)[1].split("</article>", 1)[0]
 
 
 def _boot(monkeypatch, kf=None):
@@ -277,4 +296,205 @@ def test_forged_success_without_a_send_is_not_shown_as_sent(monkeypatch):
     assert page.status_code == 200
     assert "没有发出记录，请再确认一次" in page.text
     assert "已发出。客户会看到下面这段。" not in page.text
+    assert kf.menus == []
+
+
+def test_batch_open_lists_failures_and_does_not_send(monkeypatch):
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _seed_queue()
+    resp = client.post(
+        "/sidebar/nudge/open?advisor=jin",
+        data={"t": TOKEN, "u": "u_due",
+              "target": ["u_due", "u_out", "u_yes", "u_jin"]},
+        follow_redirects=True)
+    assert resp.status_code == 200
+    assert "advisor=" not in str(resp.url)
+    assert kf.menus == [] and kf.sent == []
+    assert "已打开 2 位" in resp.text
+    assert "还没有发给客户" in resp.text
+    assert "批量确认发出" in resp.text
+    for uid in ("u_due", "u_out"):
+        row = _row(resp.text, uid)
+        assert 'data-open="1"' in row
+        assert "还没有发给客户" in row
+        assert "已发出。客户会看到下面这段。" not in row
+    yes = _row(resp.text, "u_yes")
+    assert "今日已记下已吃" in yes
+    assert "还没有发给客户" not in yes
+    assert "金客户" not in resp.text
+    assert "不在当前顾问名下" in resp.text
+    send = _form_slice(resp.text, "batch-send-form")
+    assert set(_values(send, "target")) == {"u_due", "u_out"}
+    assert "advisor" not in send
+    retry = _form_slice(resp.text, "batch-retry-form")
+    assert "/sidebar/nudge/open" in retry
+    assert set(_values(retry, "target")) == {"u_yes", "u_jin"}
+    assert _values(retry, "keep_open") == ["u_due", "u_out"]
+    assert "advisor" not in retry
+    s = db.get_session()
+    try:
+        outs = list(s.scalars(select(MessageLog).where(
+            MessageLog.direction == "out")))
+        touched = list(s.scalars(select(PendingState).where(
+            PendingState.external_userid.in_(
+                ["u_due", "u_out", "u_yes", "u_jin"]))))
+    finally:
+        s.close()
+    assert outs == []
+    assert touched == []
+
+
+def test_batch_open_retry_keeps_already_opened(monkeypatch):
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _seed_queue()
+    first = client.post(
+        "/sidebar/nudge/open",
+        data={"t": TOKEN, "u": "u_due",
+              "target": ["u_due", "u_yes", "u_jin"]},
+        follow_redirects=True)
+    retry = _form_slice(first.text, "batch-retry-form")
+    again = client.post(
+        "/sidebar/nudge/open",
+        data={
+            "t": TOKEN, "u": "u_due",
+            "target": _values(retry, "target"),
+            "keep_open": _values(retry, "keep_open"),
+        },
+        follow_redirects=True)
+    assert kf.menus == [] and kf.sent == []
+    opened = _row(again.text, "u_due")
+    assert 'data-open="1"' in opened
+    assert "还没有发给客户" in opened
+    send = _form_slice(again.text, "batch-send-form")
+    assert _values(send, "target") == ["u_due"]
+    retry_again = _form_slice(again.text, "batch-retry-form")
+    assert set(_values(retry_again, "target")) == {"u_yes", "u_jin"}
+    assert "u_due" not in _values(retry_again, "target")
+    assert "金客户" not in again.text
+
+
+def test_batch_send_partial_failure_retry_skips_successes(monkeypatch):
+    kf = _Kf()
+    kf.fail.add("u_down")
+    client = _boot(monkeypatch, kf)
+    _plan("u_a", nick="甲", script="甲的鱼油吃了吗")
+    _plan("u_b", nick="乙", script="乙的维D吃了吗")
+    _plan("u_down", nick="客服故障", script="故障这位的鱼油")
+    _plan("u_closed", nick="窗外客户", script="窗外这位的鱼油", inbound_hours=49)
+    opened = client.post(
+        "/sidebar/nudge/open",
+        data={"t": TOKEN, "u": "u_a",
+              "target": ["u_down", "u_a", "u_b", "u_closed"]},
+        follow_redirects=True)
+    assert kf.menus == [] and kf.sent == []
+    assert "已打开 4 位" in opened.text
+    assert "未打开" not in opened.text
+    for uid in ("u_down", "u_a", "u_b", "u_closed"):
+        row = _row(opened.text, uid)
+        assert 'data-open="1"' in row
+        assert "还没有发给客户" in row
+    send = _form_slice(opened.text, "batch-send-form")
+    assert _values(send, "target") == ["u_down", "u_a", "u_b", "u_closed"]
+    sent = client.post(
+        "/sidebar/nudge/batch",
+        data={"t": TOKEN, "u": "u_a", "target": _values(send, "target")},
+        follow_redirects=True)
+    assert "已发出 2 位" in sent.text
+    assert "未发出 2 位" in sent.text
+    assert {m["touser"] for m in kf.menus} == {"u_a", "u_b"}
+    assert {m["head"] for m in kf.menus} == {"甲的鱼油吃了吗", "乙的维D吃了吗"}
+    for uid in ("u_a", "u_b"):
+        row = _row(sent.text, uid)
+        assert 'data-state="awaiting"' in row
+        assert "已发出。客户会看到下面这段。" in row
+        assert "甲的鱼油吃了吗" in row or "乙的维D吃了吗" in row
+    assert "客服接口错误" in _row(sent.text, "u_down")
+    assert 'data-state="pending"' in _row(sent.text, "u_down")
+    assert "窗外不可发" in _row(sent.text, "u_closed")
+    assert 'data-state="pending"' in _row(sent.text, "u_closed")
+    retry = _form_slice(sent.text, "batch-retry-form")
+    assert "/sidebar/nudge/batch" in retry
+    assert set(_values(retry, "target")) == {"u_down", "u_closed"}
+    assert set(_values(retry, "keep_sent")) == {"u_a", "u_b"}
+    kf.fail.clear()
+    again = client.post(
+        "/sidebar/nudge/batch",
+        data={
+            "t": TOKEN, "u": "u_a",
+            "target": _values(retry, "target"),
+            "keep_sent": _values(retry, "keep_sent"),
+        },
+        follow_redirects=True)
+    assert [m["touser"] for m in kf.menus].count("u_a") == 1
+    assert [m["touser"] for m in kf.menus].count("u_b") == 1
+    assert [m["touser"] for m in kf.menus].count("u_down") == 1
+    assert "u_closed" not in {m["touser"] for m in kf.menus}
+    assert "已发出 3 位" in again.text
+    assert "未发出 1 位" in again.text
+    assert "已发出。客户会看到下面这段。" in _row(again.text, "u_a")
+    assert "已发出。客户会看到下面这段。" in _row(again.text, "u_down")
+    assert "窗外不可发" in _row(again.text, "u_closed")
+    retry_left = _form_slice(again.text, "batch-retry-form")
+    assert _values(retry_left, "target") == ["u_closed"]
+    assert set(_values(retry_left, "keep_sent")) == {"u_a", "u_b", "u_down"}
+    s = db.get_session()
+    try:
+        sent_rows = list(s.scalars(select(MessageLog).where(
+            MessageLog.direction == "out",
+            MessageLog.gate_action == "plan_checkin")))
+        open_uids = {
+            row.external_userid for row in s.scalars(select(PendingState).where(
+                PendingState.namespace == PENDING_NAMESPACE))}
+    finally:
+        s.close()
+    assert {row.external_userid for row in sent_rows} == {"u_a", "u_b", "u_down"}
+    assert open_uids == {"u_a", "u_b", "u_down"}
+
+
+def test_batch_empty_selection_does_not_send(monkeypatch):
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _seed_queue()
+    resp = client.post(
+        "/sidebar/nudge/open",
+        data={"t": TOKEN, "u": "u_due"},
+        follow_redirects=True)
+    assert "未勾选任何待催客户" in resp.text
+    assert 'data-open="1"' not in resp.text
+    assert kf.menus == [] and kf.sent == []
+
+
+def test_batch_page_of_other_advisor_is_refused(monkeypatch):
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _seed_queue()
+    denied = client.post(
+        "/sidebar/nudge/batch?advisor=jin",
+        data={"t": TOKEN, "u": "u_jin", "target": ["u_due", "u_jin"]},
+        follow_redirects=False)
+    assert denied.status_code == 403
+    assert kf.menus == []
+    anon = TestClient(client.app)
+    blocked = anon.post(
+        "/sidebar/nudge/batch",
+        data={"t": TOKEN, "u": "u_due", "target": ["u_due"]},
+        follow_redirects=False)
+    assert blocked.status_code == 403
+    assert kf.menus == []
+
+
+def test_forged_batch_sent_is_not_shown_as_sent(monkeypatch):
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _seed_queue()
+    page = client.get(f"/sidebar?t={TOKEN}&u=u_due&batch=send&sent_u=u_due")
+    assert page.status_code == 200
+    assert "没有发出记录，请再确认一次" in page.text
+    assert "已发出。客户会看到下面这段。" not in page.text
+    assert "已发出 1 位" not in page.text
+    retry = _form_slice(page.text, "batch-retry-form")
+    assert _values(retry, "target") == ["u_due"]
+    assert _values(retry, "keep_sent") == []
     assert kf.menus == []
