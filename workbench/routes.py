@@ -1995,45 +1995,9 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
     def _send_plan_checkin(session, client, plan, *, draft: str = "",
                            rewrite: str = "") -> dict:
         """确认后才发方案打卡菜单。失败不写流水、不开 24h 窗。"""
-        from ai_platform.shadow.today_queue import (
-            mark_plan_checkin_sent, plan_outreach_reason,
-            refuse_new_plan_checkin, resolve_checkin_copy,
-        )
-        from shared.utils.adherence import adherence_menu_clicks
-        blocked = refuse_new_plan_checkin(session, client, plan)
-        if blocked:
-            return {"ok": False, "reason": blocked, "head": "", "visible": ""}
-        last = MessageLogRepository(session).last_inbound_at(
-            client.external_userid)
-        closed = plan_outreach_reason(last)
-        if closed:
-            return {"ok": False, "reason": closed, "head": "", "visible": ""}
-        copy = resolve_checkin_copy(plan, draft=draft, rewrite=rewrite)
-        if not copy["ok"]:
-            return {"ok": False, "reason": copy["reason"],
-                    "head": "", "visible": ""}
-        okfid = client.open_kfid or ""
-        if kf is None:
-            return {"ok": False, "reason": "客服未接入，未发出",
-                    "head": "", "visible": ""}
-        try:
-            kf.send_msgmenu(
-                client.external_userid, okfid,
-                head_content=copy["head"],
-                clicks=adherence_menu_clicks(),
-                tail_content=copy["tail"],
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("方案打卡催办失败 %s: %s",
-                           (client.external_userid or "")[:8], e)
-            return {"ok": False, "reason": f"客服接口错误：{e}",
-                    "head": "", "visible": ""}
-        mark_plan_checkin_sent(
-            session, open_kfid=okfid,
-            external_userid=client.external_userid,
-            client_id=client.id, plan=plan, visible=copy["visible"])
-        return {"ok": True, "reason": "",
-                "head": copy["head"], "visible": copy["visible"]}
+        from ai_platform.shadow.today_queue import send_plan_checkin
+        return send_plan_checkin(
+            session, client, plan, kf, draft=draft, rewrite=rewrite)
 
     @router.post("/dashboard/task-confirm")
     def dashboard_task_confirm(request: Request, t: str = Query(""),
@@ -4627,16 +4591,25 @@ def _render_advice_view(t, draft, client, ok: str = "", err: str = "") -> str:
 def _render_today_followup(t, queue) -> str:
     """一屏五组。空组显示 0。催办预览在确认前；未吃草稿不自动发。"""
     from ai_platform.shadow.today_queue import (
-        GROUPS, empty_today_queue, missed_revisit_draft,
+        GROUPS, empty_today_queue, missed_revisit_draft, row_state,
     )
     esc = html.escape
     if queue is None:
         queue = empty_today_queue()
+
+    def _chip(group: str) -> str:
+        state_key, state_label = row_state(group)
+        return (f'<span class="qstate" data-state="{esc(state_key)}">'
+                f'{esc(state_label)} <span class="qkey">{esc(state_key)}</span></span>')
+
     bits = []
     for key, full, short in GROUPS:
         n = queue.count(key)
+        state_key, _state_label = row_state(key)
         bits.append(
-            f'<a class="view" href="#group-{key}">{esc(short)} <b>{n}</b></a>')
+            f'<a class="view" data-state="{esc(state_key)}" href="#group-{key}">'
+            f'{esc(short)} <b>{n}</b> '
+            f'<span class="qkey">{esc(state_key)}</span></a>')
     summary = " · ".join(bits)
 
     def _record_link(uid: str) -> str:
@@ -4657,7 +4630,7 @@ def _render_today_followup(t, queue) -> str:
                 win_cls = "green" if it.in_48h else "amber"
                 uid = esc(it.external_userid)
                 cards.append(f"""
-                <div class="scard" id="q-due-{uid}">
+                <div class="scard" id="q-due-{uid}" data-state="pending">
                   <div class="shead">
                     <label style="display:flex;gap:8px;align-items:center">
                       <input form="batch-plan-form" type="checkbox" name="u"
@@ -4665,6 +4638,7 @@ def _render_today_followup(t, queue) -> str:
                       <b>{esc(it.name)}</b>
                     </label>
                     <span class="badge">该催办</span>
+                    {_chip("due")}
                     <span class="st {win_cls}">{esc(it.window_label)}</span>
                   </div>
                   <div class="meta">方案：<b>{esc(it.plan_title)}</b></div>
@@ -4709,9 +4683,10 @@ def _render_today_followup(t, queue) -> str:
                     sent = (f'<pre style="white-space:pre-wrap;background:#f7f7f8;'
                             f'padding:8px;border-radius:6px">{esc(it.last_nudge_text)}</pre>')
                 cards.append(f"""
-                <div class="scard" id="q-awaiting-{esc(it.external_userid)}">
+                <div class="scard" id="q-awaiting-{esc(it.external_userid)}" data-state="awaiting">
                   <div class="shead"><b>{esc(it.name)}</b>
                     <span class="badge">待客户回复</span>
+                    {_chip("awaiting")}
                     <span class="st amber">{esc(state)}{until}</span></div>
                   <div class="meta">方案：<b>{esc(it.plan_title)}</b> · {esc(it.window_label)}</div>
                   {sent}
@@ -4724,9 +4699,10 @@ def _render_today_followup(t, queue) -> str:
             cards = []
             for it in rows:
                 cards.append(f"""
-                <div class="scard" id="q-expired-{esc(it.external_userid)}">
+                <div class="scard" id="q-expired-{esc(it.external_userid)}" data-state="timed-out">
                   <div class="shead"><b>{esc(it.name)}</b>
-                    <span class="badge">已超时</span></div>
+                    <span class="badge">已超时</span>
+                    {_chip("expired")}</div>
                   <div class="meta">方案：<b>{esc(it.plan_title)}</b>
                     · 窗已于 {_when(it.window_until)} 关闭，客户未打卡</div>
                   <div style="margin-top:8px">
@@ -4738,9 +4714,10 @@ def _render_today_followup(t, queue) -> str:
             cards = []
             for it in rows:
                 cards.append(f"""
-                <div class="scard" id="q-taken-{esc(it.external_userid)}">
+                <div class="scard" id="q-taken-{esc(it.external_userid)}" data-state="checked-in">
                   <div class="shead"><b>{esc(it.name)}</b>
-                    <span class="st green">今日已吃</span></div>
+                    <span class="st green">今日已吃</span>
+                    {_chip("taken")}</div>
                   <div class="meta">方案：<b>{esc(it.plan_title)}</b></div>
                   <a class="view" href="{_record_link(it.external_userid)}">看记录</a>
                 </div>""")
@@ -4762,10 +4739,11 @@ def _render_today_followup(t, queue) -> str:
                     missed_at = f'<div class="meta">最近一次未吃：{_when(it.last_missed_at)}</div>'
                 uid = esc(it.external_userid)
                 cards.append(f"""
-                <div class="scard" id="q-missed-{uid}"
+                <div class="scard" id="q-missed-{uid}" data-state="missed"
                      style="border-left:4px solid var(--red)">
                   <div class="shead"><b>{esc(it.name)}</b>
-                    <span class="st red">今日未吃</span></div>
+                    <span class="st red">今日未吃</span>
+                    {_chip("missed")}</div>
                   <div class="meta">方案：<b>{esc(it.plan_title)}</b></div>
                   {missed_at}{followed}
                   <form method="post" action="/workbench/dashboard/followup-note?{_adv_q(t)}"

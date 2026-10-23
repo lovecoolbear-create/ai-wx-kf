@@ -102,7 +102,7 @@ def build_app():
     sb_token = os.environ.get("SIDEBAR_TOKEN", "").strip() or wb_token
     if not os.environ.get("SIDEBAR_TOKEN", "").strip():
         logger.warning("SIDEBAR_TOKEN 未配置，侧边栏暂与工作台共用 token，请尽快配置独立值")
-    app.include_router(create_sidebar_router(sb_token))
+    app.include_router(create_sidebar_router(sb_token, kf=pipeline.kf))
     logger.info("侧边栏地址: /sidebar?t=%s&u=<external_userid>",
                 _mask_token(sb_token))
 
