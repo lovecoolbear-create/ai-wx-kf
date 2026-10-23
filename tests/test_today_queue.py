@@ -484,24 +484,161 @@ def test_missed_revisit_sends_only_after_confirm(monkeypatch):
     client = _boot(monkeypatch, kf)
     cid = _client("u_re", nick="未吃客户")
     _adh(cid, "no")
+    sent = "今天鱼油没吃也没关系，方便说一下原因吗？"
     resp = client.post(
-        f"/workbench/dashboard/followup-send?t={TOKEN}",
-        data={"u": "u_re", "draft": "今天鱼油没吃也没关系，方便说一下原因吗？"},
-        follow_redirects=True)
-    assert "已由客服发出回访" in resp.text
-    assert kf.sent == ["今天鱼油没吃也没关系，方便说一下原因吗？"]
+        f"/workbench/dashboard/followup-send?t={TOKEN}&advisor=someone",
+        data={"u": "u_re", "draft": sent},
+        follow_redirects=False)
+    assert resp.status_code == 303
+    loc = resp.headers["location"]
+    assert "advisor=" not in loc
+    assert "fu_ok=1" in loc
+    assert "#followup-window" in loc
+    page = client.get(loc.split("#", 1)[0])
+    assert "已由客服发出回访" in page.text
+    assert "已发出。客户会看到下面这段。" in page.text
+    assert sent in page.text
+    assert kf.sent == [sent]
     assert kf.menus == []
-    assert 'id="q-missed-u_re"' in resp.text
+    assert 'id="q-missed-u_re"' in page.text
+    assert 'data-open="1"' in page.text
+    import re
+    trail = page.text.split('class="meta followup-trail"', 1)[1].split("</div>", 1)[0]
+    assert "已跟进 · 回访 ·" in trail
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", trail)
+    assert sent in trail
     s = db.get_session()
     try:
         out = s.scalar(select(MessageLog).where(
             MessageLog.external_userid == "u_re",
             MessageLog.direction == "out"))
         pending = s.get(PendingState, (PENDING_NAMESPACE, "kf1", "u_re"))
+        adh = s.scalar(select(HealthRecord).where(
+            HealthRecord.client_id == cid,
+            HealthRecord.adherence.isnot(None)))
     finally:
         s.close()
     assert out is not None and out.gate_action == "followup_send"
+    assert out.content == sent
     assert pending is None
+    assert adh.adherence == "no"
+    prof = client.get(f"/workbench/client?t={TOKEN}&u=u_re")
+    assert 'class="followup-trail"' in prof.text
+    assert sent in prof.text
+    assert "已跟进 · 回访 ·" in prof.text
+
+
+def test_missed_preview_does_not_send_until_confirm(monkeypatch):
+    """打开今日、看到草稿、打开发送窗，都不调用客服。只有确认才发。"""
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    cid = _client("u_prev", nick="未吃客户")
+    _adh(cid, "no")
+    page = client.get(f"/workbench/dashboard?t={TOKEN}")
+    assert page.status_code == 200
+    card = page.text.split('id="q-missed-u_prev"', 1)[1]
+    card = card.split('id="group-', 1)[0]
+    assert card.find("将发出的文案") < card.find("打开发送窗")
+    assert "不会自动发给客户" in card
+    assert "打开这个窗口还没有发给客户" in card
+    assert 'data-open="1"' not in card
+    details = card.split("<details", 1)[1].split("</details>", 1)[0]
+    assert "/workbench/dashboard/followup-send?" in details
+    assert "确认发出" in details
+    assert "advisor" not in details
+    assert "留下次跟" not in details
+    note = card.split("</details>", 1)[1]
+    assert "/workbench/dashboard/followup-note?" in note
+    assert "留下次跟（不发给客户）" in note
+    assert "followup-send" not in note
+    assert "advisor" not in note.split("</form>", 1)[0]
+    assert kf.sent == [] and kf.menus == []
+    s = db.get_session()
+    try:
+        outs = list(s.scalars(select(MessageLog).where(
+            MessageLog.external_userid == "u_prev",
+            MessageLog.direction == "out")))
+        revisit = s.scalar(select(AdviceDraft).where(
+            AdviceDraft.external_userid == "u_prev",
+            AdviceDraft.kind == "plan_revisit"))
+    finally:
+        s.close()
+    assert outs == []
+    assert revisit is None
+    forged = client.get(
+        f"/workbench/dashboard?t={TOKEN}&fu_u=u_prev&fu_ok=1")
+    assert "没有发出记录，请再确认一次" in forged.text
+    assert "已发出。客户会看到下面这段。" not in forged.text
+    assert kf.sent == []
+
+
+def test_followup_send_refuses_when_not_missed(monkeypatch):
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _client("u_due_send", nick="该催客户")
+    resp = client.post(
+        f"/workbench/dashboard/followup-send?t={TOKEN}",
+        data={"u": "u_due_send", "draft": "不该把催办当成未吃回访"},
+        follow_redirects=True)
+    assert "今日不是未吃，不发回访" in resp.text
+    assert "已发出。客户会看到下面这段。" not in resp.text
+    assert kf.sent == [] and kf.menus == []
+
+
+def test_followup_confirm_ignores_forged_advisor(monkeypatch):
+    monkeypatch.setenv("ADVISOR_USERIDS", "DaXiong|jin")
+    monkeypatch.setenv("ADVISOR_SESSION_SECRET", "test-session-secret")
+    monkeypatch.delenv("ADVISOR_AUTH", raising=False)
+    from gateway.auth.wecom_oauth import issue_session_value
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    client.cookies.set("wb_advisor_sess", issue_session_value("DaXiong"))
+    own = _client("u_own", nick="熊客户")
+    other = _client("u_jin", nick="金客户")
+    _adh(own, "no")
+    _adh(other, "no")
+    s = db.get_session()
+    try:
+        ClientRepository(s).bind_advisor("u_own", "kf1", "DaXiong")
+        ClientRepository(s).bind_advisor("u_jin", "kf1", "jin")
+        s.add(MessageLog(
+            open_kfid="kf1", external_userid="u_jin", direction="out",
+            content="金的回访不该被熊看到", gate_action="followup_send",
+            created_at=datetime.utcnow()))
+        s.commit()
+    finally:
+        s.close()
+    page = client.get(f"/workbench/dashboard?t={TOKEN}&advisor=jin")
+    assert page.status_code == 200
+    assert "熊客户" in page.text
+    assert "金客户" not in page.text
+    assert "金的回访不该被熊看到" not in page.text
+    leaked = client.get(
+        f"/workbench/dashboard?t={TOKEN}&advisor=jin&fu_u=u_jin&fu_ok=1")
+    assert "金的回访不该被熊看到" not in leaked.text
+    assert "已发出。客户会看到下面这段。" not in leaked.text
+    denied = client.post(
+        f"/workbench/dashboard/followup-send?t={TOKEN}&advisor=jin",
+        data={"u": "u_jin", "draft": "冒充金发出"},
+        follow_redirects=False)
+    assert denied.status_code == 403
+    assert kf.sent == []
+    anon = TestClient(client.app)
+    blocked = anon.post(
+        f"/workbench/dashboard/followup-send?t={TOKEN}&advisor=DaXiong",
+        data={"u": "u_own", "draft": "没登录不该发出"},
+        follow_redirects=False)
+    assert blocked.status_code == 403
+    assert kf.sent == []
+    sent = "熊顾问确认后的回访"
+    ok = client.post(
+        f"/workbench/dashboard/followup-send?t={TOKEN}&advisor=jin",
+        data={"u": "u_own", "draft": sent},
+        follow_redirects=True)
+    assert ok.status_code == 200
+    assert sent in ok.text
+    assert "已跟进 · 回访 ·" in ok.text
+    assert kf.sent == [sent]
 
 
 def test_scheduler_skips_missed_and_open_window(monkeypatch):

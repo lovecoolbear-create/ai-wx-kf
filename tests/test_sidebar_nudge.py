@@ -2,6 +2,7 @@
 
 不自动发给客户。身份只认企微 OAuth 会话，?advisor= 不能把别人的队列带出来。
 批量打开不发客户；确认后某一位失败不影响已经发出的，重试只含失败的。
+未吃跟进同样先看文案，确认后才发，不进批量。
 """
 from __future__ import annotations
 
@@ -498,3 +499,132 @@ def test_forged_batch_sent_is_not_shown_as_sent(monkeypatch):
     assert _values(retry, "target") == ["u_due"]
     assert _values(retry, "keep_sent") == []
     assert kf.menus == []
+
+
+def test_missed_followup_preview_does_not_send(monkeypatch):
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _seed_queue()
+    page = client.get(f"/sidebar?t={TOKEN}&u=u_no&advisor=jin")
+    assert page.status_code == 200
+    row = page.text.split('id="qrow-u_no"', 1)[1].split("</article>", 1)[0]
+    assert "未吃客户" in row
+    assert 'data-state="missed"' in row
+    assert row.find("将发出的跟进") < row.find("打开发送窗")
+    assert "看到你今天「鱼油」记的是未吃" in row
+    assert "不会自动发给客户" in row
+    assert "打开这个窗口还没有发给客户" in row
+    assert 'data-open="1"' not in row
+    form = row.split('action="/sidebar/followup/send"', 1)[1].split("</form>", 1)[0]
+    assert "advisor" not in form
+    assert "确认发出" in form
+    assert "target" in form
+    assert kf.sent == [] and kf.menus == []
+    forged = client.get(f"/sidebar?t={TOKEN}&u=u_no&fu_u=u_no&fu_ok=1")
+    assert "没有发出记录，请再确认一次" in forged.text
+    assert "已发出。客户会看到下面这段。" not in forged.text
+    assert kf.sent == []
+
+
+def test_missed_followup_confirm_leaves_workbench_trail(monkeypatch):
+    from workbench.routes import create_workbench_router
+
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _seed_queue()
+    sent = "今天鱼油先别补，明天再说"
+    resp = client.post(
+        "/sidebar/followup/send?advisor=jin",
+        data={"t": TOKEN, "u": "u_no", "target": "u_no", "draft": sent},
+        follow_redirects=False)
+    assert resp.status_code == 303
+    loc = resp.headers["location"]
+    assert "advisor=" not in loc
+    assert "fu_ok=1" in loc
+    assert "#followup-window" in loc
+    page = client.get(loc.split("#", 1)[0])
+    assert page.status_code == 200
+    row = page.text.split('id="qrow-u_no"', 1)[1].split("</article>", 1)[0]
+    assert 'data-open="1"' in row
+    assert "已发出。客户会看到下面这段。" in row
+    assert sent in row
+    assert "followup-trail" in row
+    assert re.search(r"已跟进 · 回访 · \d{2}-\d{2} \d{2}:\d{2}", row)
+    assert sent in row.split("followup-trail", 1)[1]
+    assert "还没有发给客户" not in row
+    assert kf.sent == [sent]
+    assert kf.menus == []
+    s = db.get_session()
+    try:
+        out = s.scalar(select(MessageLog).where(
+            MessageLog.external_userid == "u_no",
+            MessageLog.direction == "out",
+            MessageLog.gate_action == "followup_send"))
+        pending = s.get(PendingState, (PENDING_NAMESPACE, "kf1", "u_no"))
+    finally:
+        s.close()
+    assert out is not None and out.content == sent
+    assert pending is None
+
+    wb_app = FastAPI()
+    wb_app.include_router(create_workbench_router("wb-fu-token", kf=kf))
+    wb = TestClient(wb_app)
+    wb.cookies.set("wb_advisor_sess", issue_session_value("DaXiong"))
+    board = wb.get("/workbench/dashboard?t=wb-fu-token&advisor=jin")
+    assert board.status_code == 200
+    assert "未吃客户" in board.text
+    assert "金客户" not in board.text
+    card = board.text.split('id="q-missed-u_no"', 1)[1].split('id="group-', 1)[0]
+    assert "已跟进 · 回访 ·" in card
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", card)
+    assert sent in card
+    prof = wb.get("/workbench/client?t=wb-fu-token&u=u_no&advisor=jin")
+    assert prof.status_code == 200
+    assert "已跟进 · 回访 ·" in prof.text
+    assert sent in prof.text
+
+
+def test_other_advisor_cannot_confirm_missed_followup(monkeypatch):
+    kf = _Kf()
+    client = _boot(monkeypatch, kf)
+    _seed_queue()
+    denied = client.post(
+        "/sidebar/followup/send?advisor=jin",
+        data={"t": TOKEN, "u": "u_no", "target": "u_jin",
+              "draft": "不该发给金的客户"},
+        follow_redirects=False)
+    assert denied.status_code == 403
+    assert kf.sent == []
+    anon = TestClient(client.app)
+    blocked = anon.post(
+        "/sidebar/followup/send?advisor=DaXiong",
+        data={"t": TOKEN, "u": "u_no", "target": "u_no", "draft": "没登录"},
+        follow_redirects=False)
+    assert blocked.status_code == 403
+    assert kf.sent == []
+
+
+def test_missed_followup_failure_does_not_leave_sent_trail(monkeypatch):
+    client = _boot(monkeypatch, kf=None)
+    _seed_queue()
+    resp = client.post(
+        "/sidebar/followup/send",
+        data={"t": TOKEN, "u": "u_no", "target": "u_no",
+              "draft": "客服没接上"},
+        follow_redirects=True)
+    assert "未发出" in resp.text
+    assert "客服未接入，未发出" in resp.text
+    assert "已发出。客户会看到下面这段。" not in resp.text
+    assert 'data-open="1"' in resp.text
+    row = resp.text.split('id="qrow-u_no"', 1)[1].split("</article>", 1)[0]
+    assert 'data-state="missed"' in row
+    assert "客服未接入，未发出" in row
+    assert "followup-trail" not in row
+    s = db.get_session()
+    try:
+        out = s.scalar(select(MessageLog).where(
+            MessageLog.external_userid == "u_no",
+            MessageLog.direction == "out"))
+    finally:
+        s.close()
+    assert out is None

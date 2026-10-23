@@ -18,6 +18,8 @@
 今日跟进在同一屏：催办先给预览，打开发送窗后再确认；结果留在这扇窗里。
 多位客户可以一起打开、一次确认。某一位失败不影响已经打开或已经发出的；
 失败原因单独列出，重试只含失败的那几位。
+未吃跟进同样先看文案。打开发送窗不会发给客户，确认后才发回访，不进批量。
+成功后工作台今日未吃一行留下时间和摘要。
 不在这里自动发给客户。队列只含当前登录顾问名下的客户。
 """
 from __future__ import annotations
@@ -111,6 +113,9 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
         fail_u: list[str] = Query(default=[]),
         batch: str = Query(""),
         batch_err: str = Query(""),
+        fu_u: str = Query(""),
+        fu_ok: str = Query(""),
+        fu_err: str = Query(""),
     ):
         _auth(t)
         adv = _require_advisor(request, advisor)
@@ -150,6 +155,9 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
                 fail_pairs=_parse_fail_params(fail_u),
                 batch_mode=(batch or "").strip(),
                 batch_err=(batch_err or "").strip(),
+                fu_u=(fu_u or "").strip(),
+                fu_ok=(fu_ok or "").strip() == "1",
+                fu_err=(fu_err or "").strip(),
             )
             body = _render_panels(
                 t, u, shadow, pending, howami,
@@ -442,6 +450,41 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
         return RedirectResponse(
             _batch_redirect(t, page_uid, mode="send", sent=sent, fails=fails),
             status_code=303)
+
+    @router.post("/followup/send")
+    def followup_send(
+        request: Request,
+        t: str = Form(...),
+        u: str = Form(""),
+        target: str = Form(""),
+        draft: str = Form(""),
+    ):
+        """未吃回访的确认。预览和打开窗口都不走这里，因此不会自动发给客户。"""
+        _auth(t)
+        adv = _require_advisor(request, "")
+        page_uid = (u or "").strip()
+        target_uid = (target or "").strip() or page_uid
+        if not page_uid:
+            page_uid = target_uid
+        init_db()
+        session = get_session()
+        try:
+            if page_uid:
+                _owned_client_or_none(session, page_uid, adv)
+            client = _owned_client_or_none(session, target_uid, adv)
+            if client is None:
+                result = {"ok": False, "reason": "客户不存在"}
+            else:
+                from ai_platform.shadow.today_queue import send_missed_followup
+                result = send_missed_followup(
+                    session, client, kf, draft=draft)
+        finally:
+            session.close()
+        back = _followup_back(
+            t, page_uid, fu_u=target_uid,
+            ok=bool(result.get("ok")),
+            err="" if result.get("ok") else (result.get("reason") or "未发出"))
+        return RedirectResponse(url=back, status_code=303)
 
     return router
 
@@ -1217,13 +1260,66 @@ def _send_form(t: str, page_uid: str, target: str, head: str) -> str:
     )
 
 
+def _followup_back(t: str, u: str, *, fu_u: str = "", ok: bool = False,
+                   err: str = "") -> str:
+    """回到侧边栏。不附带 ?advisor=，身份只认登录会话。"""
+    q = {"t": t, "u": u}
+    if fu_u:
+        q["fu_u"] = fu_u
+    if ok:
+        q["fu_ok"] = "1"
+    elif err:
+        q["fu_err"] = (err or "未发出").replace("\n", " ")[:180]
+    return "/sidebar?" + urlencode(q) + "#followup-window"
+
+
+def _followup_outcome_block(outcome: dict | None) -> str:
+    if not outcome:
+        return ""
+    if outcome.get("ok"):
+        return (
+            '<p class="okline">已发出。客户会看到下面这段。</p>'
+            f'<pre class="nudge-preview">{html.escape(outcome.get("text") or "")}</pre>'
+            '<p class="hint">工作台今日未吃会留下已跟进的时间和摘要。这一页不会再自动发。</p>'
+        )
+    return (
+        '<p class="badline">未发出。</p>'
+        f'<p>原因：{html.escape(outcome.get("reason") or "未发出")}</p>'
+    )
+
+
+def _followup_send_form(t: str, page_uid: str, target: str, draft: str) -> str:
+    esc = html.escape
+    return (
+        '<form method="post" action="/sidebar/followup/send">'
+        f'<input type="hidden" name="t" value="{esc(t)}">'
+        f'<input type="hidden" name="u" value="{esc(page_uid)}">'
+        f'<input type="hidden" name="target" value="{esc(target)}">'
+        '<p class="hint">可改文案。不改就按上面的预览发出。这是未吃回访，不是方案打卡。'
+        '不点确认不会发给客户。</p>'
+        f'<textarea class="nudge-draft" name="draft" rows="3">{esc(draft)}</textarea>'
+        '<div class="row"><button class="primary" type="submit">确认发出</button></div>'
+        '</form>'
+    )
+
+
+def _followup_trail_html(item) -> str:
+    if not (item.followup_text or "").strip():
+        return ""
+    from ai_platform.shadow.today_queue import followup_trail_text, format_bj
+    line = followup_trail_text(
+        item.followup_kind, format_bj(item.followup_at), item.followup_text)
+    return f'<p class="hint followup-trail">{html.escape(line)}</p>'
+
+
 def _send_window(uid: str, *, opened: bool, preview: str, inner: str,
-                 unsent_hint: bool | None = None, sole: bool | None = None) -> str:
+                 unsent_hint: bool | None = None, sole: bool | None = None,
+                 kind: str = "nudge") -> str:
     esc = html.escape
     open_attr = ' data-open="1" open' if opened else ""
     if sole is None:
         sole = opened
-    wid = "nudge-window" if opened and sole else f"nudge-window-{uid}"
+    wid = f"{kind}-window" if opened and sole else f"{kind}-window-{uid}"
     # 还没确认时写明「打开不等于发出」；有结果后只留结果，避免和「已发出」打架。
     if unsent_hint is None:
         unsent_hint = not opened
@@ -1239,8 +1335,8 @@ def _send_window(uid: str, *, opened: bool, preview: str, inner: str,
 
 def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str, *,
                   opened: bool = False, pick: bool = False,
-                  sole: bool = False) -> str:
-    from ai_platform.shadow.today_queue import row_state
+                  sole: bool = False, followup_outcome=None) -> str:
+    from ai_platform.shadow.today_queue import missed_revisit_draft, row_state
     esc = html.escape
     uid = item.external_userid or ""
     state_key, state_label = row_state(item.group)
@@ -1258,6 +1354,7 @@ def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str, *,
     remind_html = f'<p class="hint">{esc(remind)}</p>' if remind else ""
     preview = ""
     window = ""
+    trail = ""
     pick_html = ""
     if pick and uid:
         pick_html = (
@@ -1275,6 +1372,20 @@ def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str, *,
         window = _send_window(
             uid, opened=bool(outcome) or opened, preview=item.visible, inner=inner,
             unsent_hint=outcome is None, sole=sole and outcome is not None)
+    elif item.group == "missed":
+        draft = missed_revisit_draft(item.plan_title, item.item_names)
+        preview = (
+            '<div class="hint">将发出的跟进</div>'
+            f'<pre class="nudge-preview">{esc(draft)}</pre>'
+            '<p class="hint">跟进草稿不会自动发给客户。</p>'
+        )
+        trail = _followup_trail_html(item)
+        inner = _followup_outcome_block(followup_outcome)
+        if not (followup_outcome and followup_outcome.get("ok")):
+            inner += _followup_send_form(t, page_uid, uid, draft)
+        window = _send_window(
+            uid, opened=followup_outcome is not None, preview=draft, inner=inner,
+            unsent_hint=followup_outcome is None, sole=True, kind="followup")
     elif outcome is not None:
         window = _send_window(
             uid, opened=True, preview=outcome.get("text") or item.visible,
@@ -1287,7 +1398,7 @@ def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str, *,
     return (
         f'<article class="qrow" id="qrow-{esc(uid)}" data-state="{esc(state_key)}"'
         f'{current}><div class="row"><b>{esc(item.name)}</b> {chip} {pick_html}</div>'
-        f'<p class="hint">{meta}</p>{remind_html}{preview}{window}'
+        f'<p class="hint">{meta}</p>{remind_html}{trail}{preview}{window}'
         f'{link}</article>'
     )
 
@@ -1295,9 +1406,11 @@ def _followup_row(t: str, page_uid: str, item, outcome, reminder, today: str, *,
 def _followup_section(session, t: str, page_uid: str, adv: str, *,
                       nudge_u: str, nudge_ok: bool, nudge_err: str,
                       open_uids=(), sent_uids=(), fail_pairs=(),
-                      batch_mode: str = "", batch_err: str = "") -> str:
+                      batch_mode: str = "", batch_err: str = "",
+                      fu_u: str = "", fu_ok: bool = False, fu_err: str = "") -> str:
     from ai_platform.shadow.today_queue import (
-        GROUPS, beijing_day, build_today_queue, nudge_attempt_view, row_state,
+        GROUPS, beijing_day, build_today_queue, followup_attempt_view,
+        nudge_attempt_view, row_state,
     )
     esc = html.escape
     clients = _queue_clients(ClientRepository(session).list_all(), adv, page_uid)
@@ -1314,6 +1427,17 @@ def _followup_section(session, t: str, page_uid: str, adv: str, *,
         else:
             outcome = nudge_attempt_view(
                 session, outcome_uid, claim_ok=nudge_ok, claim_err=nudge_err)
+    followup_outcome = None
+    followup_uid = (fu_u or "").strip()
+    if followup_uid and (fu_ok or fu_err):
+        owner = _owned_client_or_none(session, followup_uid, adv)
+        if owner is None:
+            followup_outcome = {
+                "ok": False, "text": "", "reason": fu_err or "客户不存在",
+            }
+        else:
+            followup_outcome = followup_attempt_view(
+                session, followup_uid, claim_ok=fu_ok, claim_err=fu_err)
     today = beijing_day().isoformat()
     scoped_ids = {c.id for c in clients}
     reminders = {}
@@ -1333,6 +1457,7 @@ def _followup_section(session, t: str, page_uid: str, adv: str, *,
         item.group == "due" and not (outcomes.get(item.external_userid) or {}).get("ok")
         for item in queue.iter_items())
     matched = False
+    fu_matched = False
     first = []
     rest = []
     hot_count = 0
@@ -1341,9 +1466,12 @@ def _followup_section(session, t: str, page_uid: str, adv: str, *,
         this = outcomes.get(uid)
         if this is None and uid == outcome_uid:
             this = outcome
+        fu_this = followup_outcome if uid == followup_uid else None
         if this is not None:
             matched = True
-        hot = this is not None or uid in opened_set
+        if fu_this is not None:
+            fu_matched = True
+        hot = this is not None or uid in opened_set or fu_this is not None
         if hot:
             hot_count += 1
     sole_hot = hot_count == 1
@@ -1352,18 +1480,26 @@ def _followup_section(session, t: str, page_uid: str, adv: str, *,
         this = outcomes.get(uid)
         if this is None and uid == outcome_uid:
             this = outcome
-        hot = this is not None or uid in opened_set
+        fu_this = followup_outcome if uid == followup_uid else None
+        hot = this is not None or uid in opened_set or fu_this is not None
         html_row = _followup_row(
             t, page_uid, item, this, reminders.get(item.client_id), today,
             opened=uid in opened_set,
             pick=due_left and item.group == "due" and not (this and this.get("ok")),
-            sole=sole_hot and hot)
+            sole=sole_hot and hot,
+            followup_outcome=fu_this)
         (first if hot else rest).append(html_row)
     rows = first + rest
     if outcome and not matched:
         rows.insert(0, _send_window(
             outcome_uid, opened=True, preview=outcome.get("text") or "",
             inner=_outcome_block(outcome)))
+    if followup_outcome and not fu_matched:
+        rows.insert(0, _send_window(
+            followup_uid, opened=True,
+            preview=followup_outcome.get("text") or "",
+            inner=_followup_outcome_block(followup_outcome),
+            sole=True, kind="followup"))
     body = "".join(rows) or '<p class="empty">今天没有要跟进的客户。</p>'
     box = _batch_box(
         t, page_uid, mode=batch_mode, batch_err=batch_err, state=batch,
@@ -1372,7 +1508,7 @@ def _followup_section(session, t: str, page_uid: str, adv: str, *,
         '<section id="followup-queue"><h2>今日跟进</h2>'
         '<p class="hint">催办先看下面的文案。发送窗打开后还要再点一次确认，'
         '不会自动发给客户。多位可以勾选后一起打开；没成功的单独重试，'
-        '已经成功的不会重做。</p>'
+        '已经成功的不会重做。未吃跟进不进批量，确认后才发。</p>'
         f'<p class="qsum" id="followup-states">{"".join(bits)}</p>'
         f'{box}{body}</section>'
     )

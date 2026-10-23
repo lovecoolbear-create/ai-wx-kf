@@ -5,7 +5,8 @@
   awaiting 待客户回复 24h 打卡窗还开着，或今日依从不明
   expired  已超时     窗在今天关掉，仍没有吃/未吃
   taken    今日已吃
-  missed   今日未吃   只收监督期内的未吃；无方案不进这组。备注/回访都不自动发
+  missed   今日未吃   只收监督期内的未吃；无方案不进这组。
+                 跟进草稿只出现在预览里。打开窗口不发。确认后才发回访。
 
 硬规则：
   催办必须顾问确认后才走客服；本模块只准备文案和落库，不自己发。
@@ -140,10 +141,24 @@ def resolve_checkin_copy(plan, *, draft: str = "", rewrite: str = "") -> dict:
 
 
 def missed_revisit_draft(plan_title: str, names: Iterable[str]) -> str:
-    """未吃跟进的草稿。只出现在输入框里，顾问不确认就不会发给客户。"""
+    """未吃跟进的草稿。只出现在预览里，顾问不确认就不会发给客户。"""
     picked = [n for n in names if n]
     label = picked[0] if len(picked) == 1 else ((plan_title or "").strip() or "当前方案")
     return f"看到你今天「{label}」记的是未吃。不着急，方便时跟我说一下情况就好。"
+
+
+def format_bj(dt, fmt: str = "%m-%d %H:%M") -> str:
+    """UTC（naive 或 aware）→ 北京时间。空值返回 —。"""
+    if dt is None:
+        return "—"
+    return _as_bj(dt).strftime(fmt)
+
+
+def followup_trail_text(kind: str, when_text: str, text: str) -> str:
+    """已跟进痕迹：时间 + 短摘要。摘要是实际记下或发出的文字。"""
+    label = "备注" if kind == PLAN_NOTE_KIND else "回访"
+    summary = (text or "").replace("\n", " ").strip()[:80]
+    return f"已跟进 · {label} · {when_text or '—'} · {summary}"
 
 
 def plan_outreach_reason(last, now: datetime | None = None) -> str | None:
@@ -423,6 +438,78 @@ def send_plan_checkin_batch(session, jobs, kf) -> list[dict]:
         packed["external_userid"] = uid
         results.append(packed)
     return results
+
+
+def client_is_missed_today(session, client, now: datetime | None = None) -> bool:
+    """今日未吃且方案在监督期。跟进回访只发给这一类，避免把草稿当成普通催办。"""
+    if client is None:
+        return False
+    if RecordRepository(session).today_adherence(client.id) != "no":
+        return False
+    plan = PlanRepository(session).get_active(client.id)
+    if plan is None:
+        return False
+    day = None
+    if now is not None:
+        day = _as_bj(_naive_utc(now)).date()
+    return bool(PlanRepository.supervising_on(plan, day))
+
+
+def send_missed_followup(session, client, kf, *, draft: str) -> dict:
+    """发送窗里的确认才发未吃回访。预览和打开窗口不会调用这里。
+
+    失败不写流水、不记跟进、不开 24h 打卡窗、不改依从。
+    """
+    text = (draft or "").strip()
+    if not text:
+        return {"ok": False, "reason": "回访文案为空", "text": ""}
+    if client is None:
+        return {"ok": False, "reason": "客户不存在", "text": ""}
+    if not client_is_missed_today(session, client):
+        return {"ok": False, "reason": "今日不是未吃，不发回访", "text": ""}
+    last = MessageLogRepository(session).last_inbound_at(client.external_userid)
+    closed = plan_outreach_reason(last)
+    if closed:
+        return {"ok": False, "reason": closed, "text": ""}
+    okfid = (getattr(client, "open_kfid", None) or "")
+    if kf is None:
+        return {"ok": False, "reason": "客服未接入，未发出", "text": ""}
+    try:
+        kf.send_text(client.external_userid, okfid, text)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("未吃回访失败 %s: %s",
+                       (client.external_userid or "")[:8], e)
+        return {"ok": False, "reason": f"客服接口错误：{e}", "text": ""}
+    MessageLogRepository(session).log(
+        okfid, client.external_userid, "out", text,
+        gate_action=FOLLOWUP_SEND_GATE)
+    record_followup(session, client, kind=PLAN_REVISIT_KIND, text=text)
+    return {"ok": True, "reason": "", "text": text}
+
+
+def followup_attempt_view(session, external_userid: str, *, claim_ok: bool,
+                          claim_err: str = "", now: datetime | None = None) -> dict:
+    """未吃回访发送窗里的结果。声称成功时，必须对得上刚写下的出站流水。"""
+    uid = (external_userid or "").strip()
+    err = (claim_err or "").strip()
+    last = None
+    if uid:
+        last = session.scalar(
+            select(MessageLog).where(
+                MessageLog.external_userid == uid,
+                MessageLog.direction == "out",
+                MessageLog.gate_action == FOLLOWUP_SEND_GATE,
+            ).order_by(MessageLog.id.desc()))
+    fresh = False
+    if last is not None and last.created_at is not None:
+        fresh = (_naive_utc(now) - _naive_utc(last.created_at)) <= timedelta(minutes=10)
+    if claim_ok:
+        if fresh:
+            return {"ok": True, "text": last.content or "", "reason": ""}
+        return {"ok": False, "text": "", "reason": "没有发出记录，请再确认一次"}
+    if not err:
+        return {"ok": False, "text": "", "reason": "未发出"}
+    return {"ok": False, "text": "", "reason": err}
 
 
 def nudge_attempt_view(session, external_userid: str, *, claim_ok: bool,
