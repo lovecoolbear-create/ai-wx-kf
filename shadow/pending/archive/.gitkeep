@@ -1,0 +1,2 @@
+# Fixture decrypt output only. The KF reply path does not read this directory.
+# A-PR2 (live GetChatData into production tables) is still blocked.

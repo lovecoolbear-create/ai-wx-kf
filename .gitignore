@@ -20,3 +20,13 @@ persistence/dev.db
 # 本地开发数据库
 data/
 *.db
+
+# 企微 Finance SDK 二进制与密钥（只放服务器，禁止进 git）
+libWeWorkFinanceSdk*
+*.so
+*.pem
+*.key
+
+# A-PR1 fixture 落盘目录（只保留说明文件）
+shadow/pending/archive/*
+!shadow/pending/archive/.gitkeep
