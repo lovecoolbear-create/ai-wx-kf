@@ -593,6 +593,10 @@ def followup_meal_hint(history: list, health: dict | None = None) -> str:
 _TIMELINE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
+# 没有可指的一餐时用这句。不编菜名，也不假装已经点评过。
+NO_MEAL_CRITIQUE_REPLY = "还没有可评的一餐。说一下吃了什么，或发一张餐图，我再看。"
+
+
 def followup_fallback_text(meal_hint: str) -> str:
     """点评为空时的客户句。去掉开头的日期，正文最多 80 字。只剩日期就不说。"""
     hint = (meal_hint or "").strip()

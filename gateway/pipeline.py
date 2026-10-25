@@ -45,6 +45,7 @@ from shared.utils.clarify_followup import (
     customer_sees_meal_critique, dialog_excerpt,
     extracted_symptom_or_critical, followup_kind,
     followup_fallback_text, followup_meal_hint, is_clarify_prompt,
+    NO_MEAL_CRITIQUE_REPLY,
     is_fact_correction,
     is_meal_annotation, is_meal_portion_note,
     last_assistant_text, last_logged_kind, latest_meal_desc,
@@ -59,7 +60,9 @@ from shared.utils.meal_critique import (
     photo_auto_enabled, profile_focus_lines, rule_fallback_critique,
     wants_photo_analysis, wants_photo_auto,
 )
-from shared.utils.claims import handoff_backed, resolve_false_claims
+from shared.utils.claims import (
+    handoff_backed, handoff_claimed, resolve_false_claims,
+)
 from persistence.pending_store import PendingStore
 from shared.utils.report_text import (
     compare_report_numbers, format_lab_report_brief, is_bare_lab_overall_ask,
@@ -302,6 +305,8 @@ class KfPipeline:
         self._effect_msgids: list[str] = []
         self._reply_owned: set[str] = set()
         self._alert_owned: set[str] = set()
+        # 最近一条已经定稿的客户回复落点。测试和本进程复盘用，不进工作台。
+        self.last_landing: dict | None = None
         # 启动补拉 / 关停冲刷的截止时刻（monotonic）。None 表示不限。
         self._deadline_mono: float | None = None
         self._deadline_owner: str | None = None
@@ -1330,8 +1335,21 @@ class KfPipeline:
             return None
         msglog = MessageLogRepository(session)
         msglog.log(open_kfid, external_userid, "in", blob)
-        msglog.log(open_kfid, external_userid, "out", reply,
-                   gate_action="code_hard_gate")
+        has_advisor = bool(
+            (getattr(profile, "bound_advisor_userid", None) or "").strip())
+        reply = self._finalize_outbound(
+            msglog,
+            open_kfid=open_kfid,
+            external_userid=external_userid,
+            reply=reply,
+            gate_action="code_hard_gate",
+            msgid=msgid,
+            alerts=alerts,
+            needs_human=None,
+            claims_stripped=False,
+            decision_mode="send",
+            has_advisor=has_advisor,
+        )
         if alerts:
             self._raise_alerts(
                 AlertRepository(session), open_kfid, external_userid,
@@ -2763,11 +2781,23 @@ class KfPipeline:
                     and single_meal_eval_for_customer(u_only)
                     and not extracted_symptom_or_critical(result.output)):
                 meal_hint = followup_meal_hint(history, health)
+                from shared.schemas.understanding import QaSubtype
+                ex_now = result.output.extracted_data
+                result.output.intent = Intent.QA
+                result.output.qa_subtype = QaSubtype.LIFESTYLE
+                result.output.clarification_needed = False
+                result.output.clarification_question = None
+                # 定稿锁：生成层不再让模型把这句重写成一餐。没有 hint 时也不调用餐评。
+                result.output.reply_lock = "meal_critique"
+                result.output.needs_human = False
+                result.output.needs_human_reason = ""
+                result.output.risk_flags = ["NONE"]
+                ex_now.diet = []
+                ex_now.exercise = []
+                ex_now.symptoms = []
+                ex_now.metrics = []
+                ex_now.adherence = None
                 if meal_hint:
-                    from shared.schemas.understanding import QaSubtype
-                    ex_now = result.output.extracted_data
-                    result.output.intent = Intent.QA
-                    result.output.qa_subtype = QaSubtype.LIFESTYLE
                     result.output.draft_reply = self._compose_photo_critique(
                         meal_hint, profile, health, logged=False,
                         scene="meal", followup=True,
@@ -2776,20 +2806,15 @@ class KfPipeline:
                         fallback = followup_fallback_text(meal_hint)
                         if fallback:
                             result.output.draft_reply = fallback
-                    result.output.clarification_needed = False
-                    result.output.clarification_question = None
-                    result.output.reply_lock = "meal_critique"
-                    result.output.needs_human = False
-                    result.output.needs_human_reason = ""
-                    result.output.risk_flags = ["NONE"]
-                    ex_now.diet = []
-                    ex_now.exercise = []
-                    ex_now.symptoms = []
-                    ex_now.metrics = []
-                    ex_now.adherence = None
                     logger.info(
                         "追问餐点评(用近餐) hint=%.60s -> %s",
                         meal_hint[:60], external_userid[:8])
+                else:
+                    # D6：没有近期记餐。不调用餐评，也不采用模型草稿里的菜名。
+                    result.output.draft_reply = NO_MEAL_CRITIQUE_REPLY
+                    logger.info(
+                        "追问餐评无近餐，不编不点评 -> %s",
+                        external_userid[:8])
 
             # 跳餐叙述：记饮食事实，清掉误判的方案依从（无方案也不走 NO_PLAN 罐头）
             if result.output is not None:
@@ -3092,6 +3117,7 @@ class KfPipeline:
             advisor_userid = (
                 getattr(profile, "bound_advisor_userid", None) or "").strip()
             advisor_bound = bool(advisor_userid)
+            claims_stripped = False
             _lookup = None
             if not redline_now and subject_is_self(user_line):
                 _lookup = parse_record_lookup(user_line)
@@ -3146,13 +3172,19 @@ class KfPipeline:
                 )
                 claim_ok = set() if checkin else saved_claim_types
                 claim_metrics = set() if checkin else saved_metric_types
+                _before_resolve = final_reply or ""
+                _handoff_ok = handoff_backed(
+                    gate_result.alerts, hold_draft=_draft_saved,
+                    advisor_bound=advisor_bound, reply=final_reply)
                 final_reply = resolve_false_claims(
                     final_reply or "", claim_ok, claim_metrics,
                     rewrite_once=lambda current: self._rewrite_false_claim_once(
                         current, text),
-                    handoff_ok=handoff_backed(
-                        gate_result.alerts, hold_draft=_draft_saved,
-                        advisor_bound=advisor_bound, reply=final_reply))
+                    handoff_ok=_handoff_ok)
+                if (not _handoff_ok
+                        and handoff_claimed(_before_resolve)
+                        and not handoff_claimed(final_reply or "")):
+                    claims_stripped = True
 
                 # 画像事实题：模型若否认档案里已有的年龄/性别/档案，代码改口
                 from shared.utils.portrait import guard_portrait_reply
@@ -3253,19 +3285,25 @@ class KfPipeline:
                     hold_draft=decision.mode == "hold" and draft_saved,
                     advisor_bound=advisor_bound, reply=out_text):
                 from shared.utils.claims import without_unbacked_handoff
+                _before_strip = out_text or ""
                 out_text = without_unbacked_handoff(
                     out_text,
                     drop_soft_contact=not advisor_bound,
                     keep_template_clauses=keep_templates)
+                if (_before_strip != (out_text or "")
+                        and handoff_claimed(_before_strip)):
+                    claims_stripped = True
             # 原文点名要人：挂了顾问发升级模板并只留一条告警；没挂顾问不建空单。
             # 危急 / 用药冲突 / 代码升级已经定了回复，这里不盖。
             # 普通 needs_human（方案打卡、餐评、生活方式）不换成这句模板。
+            escalated_reply = False
             if (sm.explicit_human_request(user_line)
                     and result.output is not None
                     and gate_result.action.value == "allow"):
                 handed_off = "ESCALATE_HANDOFF" in (gate_result.alerts or [])
                 if advisor_userid and handed_off:
                     out_text = gate_templates.escalate_handoff_reply()
+                    escalated_reply = True
                 elif not advisor_userid:
                     out_text = gate_templates.NO_ASSIGNED_ADVISOR
             # 模型要转交、但没挂顾问：不建空单。有正文就留下，并补上没有顾问。
@@ -3278,10 +3316,33 @@ class KfPipeline:
                 out_text = self.gate._escalate_text_for_client(profile, out_text)
             if unbound_plan_change:
                 out_text = gate_templates.NO_ASSIGNED_ADVISOR
-            msglog.log(open_kfid, external_userid, "out", out_text,
-                       gate_action=gate_result.action.value,
-                       confidence=gate_result.confidence, model=result.model or None)
-            return out_text
+                escalated_reply = False
+            needs_human_value = None
+            if result.output is not None:
+                needs_human_value = bool(
+                    getattr(result.output, "needs_human", False))
+            symptom_hold = bool(
+                symptom_for_advisor_hold(user_line, result.output)
+                and "ESCALATE_HANDOFF" in (gate_result.alerts or []))
+            return self._finalize_outbound(
+                msglog,
+                open_kfid=open_kfid,
+                external_userid=external_userid,
+                reply=out_text,
+                gate_action=gate_result.action.value,
+                confidence=gate_result.confidence,
+                model=result.model or None,
+                msgid=msgid,
+                intent=intent_val,
+                alerts=list(gate_result.alerts or []),
+                needs_human=needs_human_value,
+                claims_stripped=claims_stripped,
+                decision_mode=decision.mode,
+                draft_saved=draft_saved,
+                symptom_hold=symptom_hold,
+                has_advisor=advisor_bound,
+                escalated_reply=escalated_reply,
+            )
         finally:
             session.close()
 
@@ -4484,6 +4545,56 @@ class KfPipeline:
             if claim == "fresh":
                 self._release_effect("alert")
             raise
+
+    def _finalize_outbound(
+        self,
+        msglog,
+        *,
+        open_kfid: str,
+        external_userid: str,
+        reply: str,
+        gate_action: str | None,
+        confidence: float | None = None,
+        model: str | None = None,
+        msgid: str = "",
+        intent: str | None = None,
+        alerts: list | None = None,
+        needs_human: bool | None = None,
+        claims_stripped: bool = False,
+        decision_mode: str | None = None,
+        draft_saved: bool = False,
+        symptom_hold: bool = False,
+        has_advisor: bool = False,
+        escalated_reply: bool = False,
+    ) -> str:
+        """客户可见回复定稿后的唯一记录点。
+
+        写原来的出站审计，并打一条落点快照。不决定文案。
+        """
+        from ai_platform.generate.generator import composer_enabled
+        from shared.utils.landing import build_landing_snapshot, log_landing_snapshot
+
+        snapshot = build_landing_snapshot(
+            message_id=msgid,
+            customer_id=external_userid,
+            has_advisor=has_advisor,
+            intent=intent,
+            gate_action=gate_action,
+            alerts=alerts,
+            needs_human=needs_human,
+            claims_stripped=claims_stripped,
+            decision_mode=decision_mode,
+            draft_saved=draft_saved,
+            symptom_hold=symptom_hold,
+            escalated_reply=escalated_reply,
+            composer_enabled=composer_enabled(),
+        )
+        log_landing_snapshot(snapshot)
+        self.last_landing = snapshot
+        msglog.log(
+            open_kfid, external_userid, "out", reply,
+            gate_action=gate_action, confidence=confidence, model=model)
+        return reply
 
     def _send(self, open_kfid: str, external_userid: str, content: str) -> bool:
         """发出一条文本。成功返回 True；无接收人、人工接管静默或企微发送失败返回 False。

@@ -25,8 +25,9 @@ from shared.schemas.understanding import (
     DietItem, ExtractedData, Metric, UnderstandingOutput,
 )
 from shared.utils.clarify_followup import (
+    NO_MEAL_CRITIQUE_REPLY,
     already_critiqued_this_meal, customer_sees_meal_critique,
-    extracted_symptom_or_critical, is_meal_critique,
+    extracted_symptom_or_critical, followup_meal_hint, is_meal_critique,
     single_meal_eval_for_customer,
 )
 from shared.utils.utterance_safety import symptom_topic
@@ -287,3 +288,84 @@ def test_plan_change_still_goes_to_advisor(monkeypatch):
     assert SHORT not in reply
     assert not understander.hints
     assert any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+
+
+def test_d6_no_meal_hint_when_nothing_recent():
+    """Alex W1.1 D6：没有近期记餐时 followup_meal_hint 为空，不拿过期的一餐来评。"""
+    assert followup_meal_hint([], None) == ""
+    assert followup_meal_hint([], {}) == ""
+    assert followup_meal_hint([], {"recent_diet": []}) == ""
+    fresh_at = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    assert followup_meal_hint(
+        [], {"recent_diet": ["米饭、青菜"], "recent_diet_at": fresh_at},
+    ) == "米饭、青菜"
+    stale_at = (datetime.now(timezone.utc) - timedelta(hours=40)).isoformat()
+    assert followup_meal_hint(
+        [], {"recent_diet": ["虾仁蛋饼 UNIQUE_STALE"], "recent_diet_at": stale_at},
+    ) == ""
+    old_day = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d")
+    assert followup_meal_hint(
+        [], {"recent_timeline": [f"{old_day} 饮食:红烧肉 UNIQUE_OLD_LINE"]},
+    ) == ""
+    assert followup_meal_hint([], {
+        "recent_diet": ["虾仁蛋饼 UNIQUE_STALE"],
+        "recent_diet_at": stale_at,
+        "recent_timeline": [f"{old_day} 饮食:红烧肉 UNIQUE_OLD_LINE"],
+    }) == ""
+
+
+def _save_stale_meal(item: str):
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        rec = RecordRepository(s).save_input(
+            client_id=profile.id,
+            raw_text=item,
+            extracted=ExtractedData(diet=[DietItem(item=item)]),
+            normalized_metrics=[],
+            confidence=0.9,
+            msgid="stale-meal",
+        )
+        rec.created_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=60)
+        s.commit()
+    finally:
+        s.close()
+
+
+def test_d6_empty_archive_does_not_invent_a_meal(monkeypatch):
+    """没有记餐时问「这顿怎么样」：不调用餐评，也不把模型草稿里的菜当成上一餐。"""
+    invented = "您上一顿是红烧肉配米饭，大约 700 大卡。"
+    pipe, understander = _pipe(monkeypatch, _model(
+        draft_reply=invented, needs_human=False, needs_human_reason=""))
+    reply = pipe._reply(["这顿怎么样"], KF, USER, "d6-empty")
+    assert understander.hints == []
+    assert reply == NO_MEAL_CRITIQUE_REPLY
+    assert "红烧肉" not in reply
+    assert "米饭" not in reply
+    assert "700" not in reply
+    assert "刚才那顿是" not in reply
+    assert "已转达" not in reply
+    assert _diet_count() == 0
+    assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
+    snap = pipe.last_landing
+    assert snap["landing"] == "direct"
+    assert snap["claims_stripped"] is False
+    assert snap["gate_id"] is None
+    assert snap["message_id"] == "d6-empty"
+
+
+def test_d6_stale_meal_is_not_critiqued(monkeypatch):
+    """过了新鲜窗口的饮食不能被重写成「这顿」。"""
+    pipe, understander = _pipe(monkeypatch, _model(
+        draft_reply="按虾仁蛋饼 UNIQUE_STALE 来评，热量不低。",
+        needs_human=True,
+        needs_human_reason="想让顾问评这顿",
+    ))
+    _save_stale_meal("虾仁蛋饼 UNIQUE_STALE")
+    reply = pipe._reply(["这顿怎么样"], KF, USER, "d6-stale")
+    assert understander.hints == []
+    assert "UNIQUE_STALE" not in reply
+    assert "虾仁" not in reply
+    assert reply == NO_MEAL_CRITIQUE_REPLY
+    assert "已转达" not in reply
+    assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
