@@ -343,6 +343,13 @@ def test_pipeline_drops_unbacked_handoff(monkeypatch):
     assert "人工回复" not in reply
     assert "营养师" not in reply
     assert all(row.flag == "PROFILE_INCOMPLETE" for row in _alerts())
+    snap = pipe.last_landing
+    assert snap["landing"] == "direct"
+    assert snap["claims_stripped"] is True
+    assert snap["needs_human"] is False
+    assert snap["gate_id"] is None
+    assert snap["customer_id"] == USER
+    assert snap["message_id"] == "plain-1"
 
 
 def test_gate_transfer_escalate_and_critical_stay_intact(monkeypatch):
@@ -351,6 +358,11 @@ def test_gate_transfer_escalate_and_critical_stay_intact(monkeypatch):
     pipe = _pipe(monkeypatch, critical)
     assert pipe._reply(["血糖2.8"], KF, USER, "crit-1") == (
         gate_templates.CRITICAL_HYPOGLYCEMIA_A)
+    crit_snap = pipe.last_landing
+    assert crit_snap["landing"] == "hard_gate_template"
+    assert crit_snap["gate_id"] == "CRITICAL_HYPOGLYCEMIA"
+    assert crit_snap["claims_stripped"] is False
+    assert crit_snap["needs_human"] is None
     assert "紧急工单" in gate_templates.CRITICAL_HYPOGLYCEMIA_A
     assert any(row.flag == "CRITICAL_HYPOGLYCEMIA" for row in _alerts())
 
