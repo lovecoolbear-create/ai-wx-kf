@@ -8,6 +8,7 @@ from ai_platform.generate.generator import (
     CONTROLLED_NO_TRANSFER, CONTROLLED_TOPIC_HANDOFF,
     is_threshold_question, is_controlled_topic)
 from ai_platform.safety_gate.gate import ClientContext, GateAction, GateResult
+from shared.config.settings import RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT
 from shared.schemas.understanding import Intent, QaSubtype, UnderstandingOutput
 
 
@@ -261,4 +262,116 @@ def test_supplement_effect_科普_not_controlled_defer():
         knowledge_search=lambda q: [])
     assert self_res == CONTROLLED_NO_TRANSFER
     assert "转接" not in self_res
+
+
+# 真机 2026-10-26：顾客要把今天的体成分读数整理成对照格式。
+# 句中多次出现「数据」，不是在问隐私或合规口径。
+_BODY_COMP_DATA_UTTERANCES = (
+    "你帮我把这个图片是今天的数据。根据这个图片里的数据和上面的对话，把它总结成一个今天的对话，然后括号里的内容不变，括号前面的内容是今天新的数据，帮我整理一下",
+    "帮我整理成这样的一个数据，对比对话也行",
+    "帮我整理今天的数据",
+    "帮我整理今天的体成分数据",
+    "体成分数据帮我对照一下",
+)
+
+_DATA_PRIVACY_UTTERANCES = (
+    "你们怎么处理我的隐私数据",
+    "数据会不会泄露",
+    "数据会不会泄漏",
+    "隐私数据怎么保护",
+    "你们的数据安全怎么样",
+    "我的数据怎么用",
+    "个人数据存在哪里",
+    "用户数据会不会拿去训练",
+    "数据泄露了怎么办",
+)
+
+_STILL_CONTROLLED_KEYWORDS = (
+    "收费", "费用", "价格", "退款", "退费", "预约", "报名", "会员", "套餐",
+    "隐私", "资质", "认证", "证书", "保证", "承诺",
+)
+
+
+def test_body_comp_data_word_is_not_controlled_topic():
+    """裸词「数据」不得把整理体成分读数认成合规话题。隐私/泄露说法仍要认。"""
+    assert "数据" not in RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT
+    for kw in _STILL_CONTROLLED_KEYWORDS:
+        assert kw in RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT, kw
+        assert is_controlled_topic(f"请问{kw}怎么说"), kw
+
+    for text in _BODY_COMP_DATA_UTTERANCES:
+        assert not is_controlled_topic(text), text
+    assert not is_controlled_topic("数据")
+    assert not is_controlled_topic("今天的数据")
+
+    for text in _DATA_PRIVACY_UTTERANCES:
+        assert is_controlled_topic(text), text
+
+    # 自定义词表只做子串，不把「数据…泄露」的默认例外套进去。
+    assert not is_controlled_topic("数据会不会泄露", keywords=["退费"])
+    assert is_controlled_topic("数据会不会泄露", keywords=["泄露"])
+
+
+def test_body_comp_data_formatting_not_controlled_no_transfer(monkeypatch):
+    """RAG 未中时，整理体成分「数据」走原回复，不回 CONTROLLED_NO_TRANSFER。
+
+    真隐私/泄露问题仍在知识库未中时不能确认。
+    """
+    monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+    g = ReplyGenerator()
+    draft = "只对照读数，不下结论。体重 70，体脂 22%。"
+    gr = _gres("allow", draft)
+    out = _out("qa")
+    for text in _BODY_COMP_DATA_UTTERANCES:
+        res = g.generate(
+            user_text=text, gate_result=gr, understanding_output=out,
+            knowledge_search=lambda q: [])
+        assert res == draft, text
+        assert res != CONTROLLED_NO_TRANSFER
+        assert res != CONTROLLED_DEFER
+
+    for text in ("你们怎么处理我的隐私数据", "数据会不会泄露"):
+        res = g.generate(
+            user_text=text,
+            gate_result=_gres("allow", "我们会把数据拿去卖"),
+            understanding_output=out,
+            knowledge_search=lambda q: [])
+        assert res == CONTROLLED_NO_TRANSFER, text
+        assert "拿去卖" not in res
+
+
+def test_body_comp_data_formatting_reaches_composer_when_enabled(monkeypatch):
+    """COMPOSER_ENABLED 时，这类 QA 不再被受控词短路，能进终审合成。
+
+    真合规命中仍在合成前返回 CONTROLLED_NO_TRANSFER。
+    """
+    from ai_platform.generate import composer as composer_mod
+
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    seen: list[str] = []
+
+    def _compose(payload):
+        seen.append(payload["user_text"])
+        return "今天对照：体重 70（上次 72）。只列读数。"
+
+    monkeypatch.setattr(composer_mod, "compose", _compose)
+    g = ReplyGenerator()
+    gr = _gres("allow", "只对照读数，不下结论。")
+    out = _out("qa")
+    for text in _BODY_COMP_DATA_UTTERANCES[:2]:
+        res = g.generate(
+            user_text=text, gate_result=gr, understanding_output=out,
+            knowledge_search=lambda q: [], history=[])
+        assert res == "今天对照：体重 70（上次 72）。只列读数。", text
+        assert res != CONTROLLED_NO_TRANSFER
+    assert seen == list(_BODY_COMP_DATA_UTTERANCES[:2])
+
+    seen.clear()
+    blocked = g.generate(
+        user_text="数据会不会泄露",
+        gate_result=_gres("allow", "不会泄露，放心"),
+        understanding_output=_out("qa"),
+        knowledge_search=lambda q: [])
+    assert blocked == CONTROLLED_NO_TRANSFER
+    assert seen == []
 

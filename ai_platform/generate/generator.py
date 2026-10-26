@@ -104,9 +104,19 @@ def is_threshold_question(text: str) -> bool:
 
 
 def is_controlled_topic(text: str, keywords=None) -> bool:
-    """品牌/合规词是否出现。没命中知识库时换成不能确认，不因此建告警。"""
+    """品牌/合规词是否出现。没命中知识库时换成不能确认，不因此建告警。
+
+    裸词「数据」不算：体成分、体检读数里的「今天的数据」是整理请求。
+    「数据」和「泄露/泄漏」同时出现（如「数据会不会泄露」）仍算合规话题。
+    传入自定义 keywords 时只做子串匹配，不再套这条默认例外。
+    """
+    blob = text or ""
     kws = keywords if keywords is not None else RAG_CONTROLLED_TOPIC_KEYWORDS_DEFAULT
-    return any(kw in text for kw in kws)
+    if any(kw in blob for kw in kws):
+        return True
+    if keywords is not None:
+        return False
+    return "数据" in blob and ("泄露" in blob or "泄漏" in blob)
 
 
 def composer_enabled() -> bool:
