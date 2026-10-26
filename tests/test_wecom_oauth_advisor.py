@@ -1,8 +1,11 @@
 """B-PR1：企微 OAuth 会话。伪造 ?advisor= 不能越权；code→UserId 用 fixture，不打外网。"""
 from __future__ import annotations
 
+import logging
 from urllib.parse import parse_qs, unquote, urlparse
 
+import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -80,9 +83,20 @@ def _session_cookie(userid: str) -> str:
     return issue_session_value(userid)
 
 
+def _http_status(url: str, status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", url)
+    response = httpx.Response(status, request=request)
+    return httpx.HTTPStatusError(f"HTTP {status}", request=request, response=response)
+
+
 def test_exchange_code_fixture_uses_getuserinfo(monkeypatch):
     _env(monkeypatch)
-    from gateway.auth.wecom_oauth import WeComOAuthError, clear_token_cache, exchange_code_for_userid
+    from gateway.auth.wecom_oauth import (
+        GETUSERINFO_URL,
+        WeComOAuthError,
+        clear_token_cache,
+        exchange_code_for_userid,
+    )
     clear_token_cache()
     calls = []
 
@@ -92,52 +106,276 @@ def test_exchange_code_fixture_uses_getuserinfo(monkeypatch):
             assert params["corpid"] == "ww_test"
             assert params["corpsecret"] == "oauth-secret"
             return {"errcode": 0, "access_token": "atk", "expires_in": 7200}
-        if url.endswith("/user/getuserinfo"):
+        if url == GETUSERINFO_URL:
             assert params["code"] == "fixture-code"
             assert params["access_token"] == "atk"
             return {"errcode": 0, "errmsg": "ok", "UserId": "DaXiong"}
         raise AssertionError(url)
 
     assert exchange_code_for_userid("fixture-code", get_json=get_json) == "DaXiong"
-    assert any(url.endswith("/user/getuserinfo") for url, _ in calls)
+    assert any(url == GETUSERINFO_URL for url, _ in calls)
     # 缓存后不再打 gettoken
     calls.clear()
 
     def get_json_cached(url, params):
         calls.append(url)
-        assert url.endswith("/user/getuserinfo")
+        assert url == GETUSERINFO_URL
         return {"errcode": 0, "UserId": "DaXiong"}
 
     assert exchange_code_for_userid("fixture-code", get_json=get_json_cached) == "DaXiong"
-    assert calls == ["https://qyapi.weixin.qq.com/cgi-bin/user/getuserinfo"]
+    assert calls == [GETUSERINFO_URL]
 
     def openid_only(url, params):
         if url.endswith("/gettoken"):
             return {"access_token": "atk"}
-        return {"errcode": 0, "OpenId": "external"}
+        assert url == GETUSERINFO_URL
+        return {"errcode": 0, "OpenId": "external-openid-value"}
 
     clear_token_cache()
-    try:
+    with pytest.raises(WeComOAuthError) as raised:
         exchange_code_for_userid("x", get_json=openid_only)
-        raised = False
-    except WeComOAuthError:
-        raised = True
-    assert raised
+    assert str(raised.value) == "不是企业成员"
+    assert raised.value.has_openid is True
+    assert raised.value.errcode is None
+    assert "external-openid-value" not in str(raised.value)
+    assert "external-openid-value" not in repr(raised.value)
 
 
 def test_exchange_falls_back_to_kf_secret(monkeypatch):
     _env(monkeypatch)
     monkeypatch.setenv("WEWORK_OAUTH_SECRET", "")
-    from gateway.auth.wecom_oauth import clear_token_cache, exchange_code_for_userid
+    from gateway.auth.wecom_oauth import GETUSERINFO_URL, clear_token_cache, exchange_code_for_userid
     clear_token_cache()
+    seen = []
 
     def get_json(url, params):
+        seen.append(url)
         if url.endswith("/gettoken"):
             assert params["corpsecret"] == "kf-secret"
             return {"access_token": "atk"}
         return {"userid": "jin"}
 
     assert exchange_code_for_userid("c", get_json=get_json) == "jin"
+    assert GETUSERINFO_URL in seen
+
+
+def test_exchange_openid_only_rejects_without_keeping_the_value(monkeypatch):
+    _env(monkeypatch)
+    from gateway.auth.wecom_oauth import (
+        GETUSERINFO_URL,
+        GETUSERINFO_URL_LEGACY,
+        WeComOAuthError,
+        clear_token_cache,
+        exchange_code_for_userid,
+    )
+
+    def _run(body: dict):
+        clear_token_cache()
+        calls = []
+
+        def get_json(url, params):
+            calls.append(url)
+            if url.endswith("/gettoken"):
+                return {"access_token": "atk-secret"}
+            assert url == GETUSERINFO_URL
+            assert params["code"] == "once-code"
+            return body
+
+        return calls, get_json
+
+    calls, get_json = _run({"errcode": 0, "openid": "o-lowercase-secret"})
+    with pytest.raises(WeComOAuthError) as lower:
+        exchange_code_for_userid("once-code", get_json=get_json)
+    assert str(lower.value) == "不是企业成员"
+    assert lower.value.has_openid is True
+    assert lower.value.errcode is None
+    assert "o-lowercase-secret" not in str(lower.value)
+    assert GETUSERINFO_URL_LEGACY not in calls
+
+    calls, get_json = _run({"errcode": 0, "OpenId": "o-uppercase-secret", "external_userid": "wm-secret"})
+    with pytest.raises(WeComOAuthError) as upper:
+        exchange_code_for_userid("once-code", get_json=get_json)
+    assert upper.value.has_openid is True
+    assert "o-uppercase-secret" not in str(upper.value)
+    assert "wm-secret" not in str(upper.value)
+    assert GETUSERINFO_URL_LEGACY not in calls
+
+    _, get_json = _run({"errcode": 0, "errmsg": "ok", "external_userid": "wm-only"})
+    with pytest.raises(WeComOAuthError) as empty:
+        exchange_code_for_userid("once-code", get_json=get_json)
+    assert str(empty.value) == "不是企业成员"
+    assert empty.value.has_openid is False
+    assert "wm-only" not in str(empty.value)
+
+    _, get_json = _run({"errcode": 0, "userid": "jin", "openid": "o-ignored"})
+    assert exchange_code_for_userid("once-code", get_json=get_json) == "jin"
+
+    _, get_json = _run({"errcode": 0, "openid": "DaXiong"})
+    with pytest.raises(WeComOAuthError) as whitelisted_name:
+        exchange_code_for_userid("once-code", get_json=get_json)
+    assert whitelisted_name.value.has_openid is True
+    assert "DaXiong" not in str(whitelisted_name.value)
+
+    calls, get_json = _run({"errcode": 40029, "errmsg": "invalid code", "openid": "should-not-leak"})
+    with pytest.raises(WeComOAuthError) as invalid:
+        exchange_code_for_userid("once-code", get_json=get_json)
+    assert str(invalid.value) == "getuserinfo 失败"
+    assert invalid.value.errcode == 40029
+    assert invalid.value.has_openid is False
+    assert "should-not-leak" not in str(invalid.value)
+    assert GETUSERINFO_URL_LEGACY not in calls
+
+
+def test_getuserinfo_legacy_path_only_after_http_404(monkeypatch):
+    _env(monkeypatch)
+    from gateway.auth.wecom_oauth import (
+        GETUSERINFO_URL,
+        GETUSERINFO_URL_LEGACY,
+        WeComOAuthError,
+        clear_token_cache,
+        exchange_code_for_userid,
+    )
+    clear_token_cache()
+    calls = []
+
+    def get_json(url, params):
+        calls.append(url)
+        if url.endswith("/gettoken"):
+            return {"access_token": "atk"}
+        if url == GETUSERINFO_URL:
+            raise _http_status(url, 404)
+        if url == GETUSERINFO_URL_LEGACY:
+            assert params["code"] == "once-code"
+            assert params["access_token"] == "atk"
+            return {"errcode": 0, "UserId": "DaXiong"}
+        raise AssertionError(url)
+
+    assert exchange_code_for_userid("once-code", get_json=get_json) == "DaXiong"
+    assert calls == [
+        "https://qyapi.weixin.qq.com/cgi-bin/gettoken",
+        GETUSERINFO_URL,
+        GETUSERINFO_URL_LEGACY,
+    ]
+
+    clear_token_cache()
+    calls.clear()
+
+    def get_json_500(url, params):
+        calls.append(url)
+        if url.endswith("/gettoken"):
+            return {"access_token": "atk"}
+        if url == GETUSERINFO_URL:
+            raise _http_status(url, 500)
+        raise AssertionError(url)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        exchange_code_for_userid("once-code", get_json=get_json_500)
+    assert GETUSERINFO_URL_LEGACY not in calls
+
+    clear_token_cache()
+    calls.clear()
+
+    def get_json_legacy_openid(url, params):
+        calls.append(url)
+        if url.endswith("/gettoken"):
+            return {"access_token": "atk"}
+        if url == GETUSERINFO_URL:
+            raise _http_status(url, 404)
+        if url == GETUSERINFO_URL_LEGACY:
+            return {"errcode": 0, "OpenId": "DaXiong"}
+        raise AssertionError(url)
+
+    with pytest.raises(WeComOAuthError) as legacy_openid:
+        exchange_code_for_userid("once-code", get_json=get_json_legacy_openid)
+    assert str(legacy_openid.value) == "不是企业成员"
+    assert legacy_openid.value.has_openid is True
+    assert "DaXiong" not in str(legacy_openid.value)
+
+
+def _login_state(client: TestClient) -> str:
+    login = client.get("/auth/wecom/login", follow_redirects=False)
+    assert login.status_code == 302
+    return parse_qs(urlparse(login.headers["location"].split("#", 1)[0]).query)["state"][0]
+
+
+def test_callback_openid_only_tells_user_to_open_wecom(monkeypatch, caplog):
+    app, _ = _app(monkeypatch)
+    from gateway.auth import wecom_oauth
+    wecom_oauth.clear_token_cache()
+    # OpenId 碰巧等于白名单 userid 时也不能发会话。
+    secret_openid = "DaXiong"
+    secret_code = "code-secret-value"
+    secret_token = "token-secret-value"
+
+    def get_json(url, params):
+        if url.endswith("/gettoken"):
+            return {"errcode": 0, "access_token": secret_token, "expires_in": 7200}
+        assert url == wecom_oauth.GETUSERINFO_URL
+        assert params["code"] == secret_code
+        assert params["access_token"] == secret_token
+        return {"errcode": 0, "openid": secret_openid, "external_userid": "wm-external-secret"}
+
+    monkeypatch.setattr(wecom_oauth, "_default_get_json", get_json)
+    c = TestClient(app)
+    state = _login_state(c)
+    caplog.set_level(logging.INFO, logger="gateway.auth")
+    r = c.get(
+        f"/auth/wecom/callback?code={secret_code}&state={state}",
+        follow_redirects=False,
+    )
+    assert r.status_code == 502
+    assert "请在企业微信内打开并登录，不要使用微信" in r.text
+    assert "企微授权失败，请重试" not in r.text
+    assert "已通过企业微信登录" not in r.text
+    assert "白名单" not in r.text
+    assert secret_openid not in r.text
+    assert "OpenId" not in r.text
+    cookies = " ".join(r.headers.get_list("set-cookie"))
+    assert "wb_advisor_sess=" not in cookies
+    auth_logs = "\n".join(
+        rec.getMessage() for rec in caplog.records if rec.name == "gateway.auth"
+    )
+    assert "不是企业成员" in auth_logs
+    assert "has_openid=True" in auth_logs
+    assert "errcode=None" in auth_logs
+    assert secret_openid not in auth_logs
+    assert secret_code not in auth_logs
+    assert secret_token not in auth_logs
+    assert "wm-external-secret" not in auth_logs
+    assert "oauth-secret" not in auth_logs
+
+
+def test_callback_other_exchange_errors_stay_generic(monkeypatch, caplog):
+    app, _ = _app(monkeypatch)
+    from gateway.auth import wecom_oauth
+    wecom_oauth.clear_token_cache()
+    secret_code = "invalid-code-secret"
+
+    def get_json(url, params):
+        if url.endswith("/gettoken"):
+            return {"errcode": 0, "access_token": "atk", "expires_in": 7200}
+        assert url == wecom_oauth.GETUSERINFO_URL
+        return {"errcode": 40029, "errmsg": "invalid code"}
+
+    monkeypatch.setattr(wecom_oauth, "_default_get_json", get_json)
+    c = TestClient(app)
+    state = _login_state(c)
+    caplog.set_level(logging.INFO, logger="gateway.auth")
+    r = c.get(
+        f"/auth/wecom/callback?code={secret_code}&state={state}",
+        follow_redirects=False,
+    )
+    assert r.status_code == 502
+    assert "企微授权失败，请重试" in r.text
+    assert "不要使用微信" not in r.text
+    assert "wb_advisor_sess=" not in " ".join(r.headers.get_list("set-cookie"))
+    auth_logs = "\n".join(
+        rec.getMessage() for rec in caplog.records if rec.name == "gateway.auth"
+    )
+    assert "getuserinfo 失败" in auth_logs
+    assert "errcode=40029" in auth_logs
+    assert "has_openid=False" in auth_logs
+    assert secret_code not in auth_logs
 
 
 def test_login_builds_snsapi_base_url(monkeypatch):

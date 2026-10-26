@@ -12,18 +12,24 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 from typing import Any, Callable
 from urllib.parse import quote, urlencode
 
+import httpx
 from fastapi import Request
 
 from ai_platform.shadow.advisor_bot import advisor_userids_from_env
 
+logger = logging.getLogger("gateway.auth")
+
 OAUTH_AUTHORIZE = "https://open.weixin.qq.com/connect/oauth2/authorize"
 GETTOKEN_URL = "https://qyapi.weixin.qq.com/cgi-bin/gettoken"
-GETUSERINFO_URL = "https://qyapi.weixin.qq.com/cgi-bin/user/getuserinfo"
+# 当前文档：获取访问用户身份（path 91023）。旧路径仍可用，仅在新路径 HTTP 404 时再试。
+GETUSERINFO_URL = "https://qyapi.weixin.qq.com/cgi-bin/auth/getuserinfo"
+GETUSERINFO_URL_LEGACY = "https://qyapi.weixin.qq.com/cgi-bin/user/getuserinfo"
 
 SESSION_COOKIE = "wb_advisor_sess"
 STATE_COOKIE = "wb_oauth_state"
@@ -40,11 +46,21 @@ _token_cache: dict[str, tuple[str, float]] = {}
 
 
 class WeComOAuthError(Exception):
-    """企微换票失败。errcode 仅用于日志，不要把 corpsecret / code 放进消息。"""
+    """企微换票失败。errcode 仅用于日志，不要把 corpsecret / code / OpenId 放进消息。
 
-    def __init__(self, message: str, errcode: int | None = None):
+    has_openid 只表示响应里有 OpenId/openid、没有成员 userid。不要把 OpenId 值放进来。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        errcode: int | None = None,
+        *,
+        has_openid: bool = False,
+    ):
         super().__init__(message)
         self.errcode = errcode
+        self.has_openid = bool(has_openid)
 
 
 def advisor_auth_mode() -> str:
@@ -210,8 +226,6 @@ def cookie_secure(request: Request) -> bool:
 
 
 def _default_get_json(url: str, params: dict[str, str]) -> dict[str, Any]:
-    import httpx
-
     resp = httpx.get(url, params=params, timeout=10.0)
     resp.raise_for_status()
     data = resp.json()
@@ -242,23 +256,54 @@ def _access_token(get_json: GetJson) -> str:
     return token
 
 
-def exchange_code_for_userid(code: str, *, get_json: GetJson | None = None) -> str:
-    """GET /cgi-bin/user/getuserinfo ，取成员 UserId。
+def _identity_field(data: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        raw = data.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text:
+            return text
+    return ""
 
-    兼容新接口偶发的小写 userid。只有 OpenId、没有 UserId 时拒绝（不是企业成员）。
+
+def _fetch_getuserinfo(fetch: GetJson, token: str, code: str) -> dict[str, Any]:
+    """先请求当前文档路径。code 只能使用一次，所以只有 HTTP 404 才改试旧路径。
+
+    业务错误（errcode != 0）和其它 HTTP 状态都不重试，避免把已消费的 code 再打一次。
+    """
+    params = {"access_token": token, "code": code}
+    try:
+        return fetch(GETUSERINFO_URL, params)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status != 404:
+            raise
+        logger.info("getuserinfo auth path http 404; trying legacy path")
+        return fetch(GETUSERINFO_URL_LEGACY, params)
+
+
+def exchange_code_for_userid(code: str, *, get_json: GetJson | None = None) -> str:
+    """用 code 换成员 userid。
+
+    优先 GET /cgi-bin/auth/getuserinfo。新路径 HTTP 404 时再试
+    /cgi-bin/user/getuserinfo。兼容 UserId / userid。
+    只有 OpenId / openid、没有 userid 时拒绝（不是企业成员），不授予会话。
     """
     text = (code or "").strip()
     if not text:
         raise WeComOAuthError("缺少 code")
     fetch = get_json or _default_get_json
     token = _access_token(fetch)
-    data = fetch(GETUSERINFO_URL, {"access_token": token, "code": text})
+    data = _fetch_getuserinfo(fetch, token, text)
     errcode = int(data.get("errcode") or 0)
     if errcode != 0:
         raise WeComOAuthError("getuserinfo 失败", errcode=errcode)
-    uid = str(data.get("UserId") or data.get("userid") or "").strip()
+    uid = _identity_field(data, "UserId", "userid")
     if not uid:
-        raise WeComOAuthError("不是企业成员")
+        # 只保留「有没有 OpenId」，不把 OpenId / external_userid 放进异常。
+        has_openid = bool(_identity_field(data, "OpenId", "openid"))
+        raise WeComOAuthError("不是企业成员", has_openid=has_openid)
     return uid
 
 
