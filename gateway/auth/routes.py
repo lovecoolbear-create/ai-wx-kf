@@ -95,8 +95,15 @@ def create_wecom_auth_router() -> APIRouter:
         try:
             userid = exchange_code_for_userid(code)
         except WeComOAuthError as exc:
-            # 不记录 code / access_token
-            logger.info("oauth callback exchange failed errcode=%s", exc.errcode)
+            # 只记失败原因和是否带了 OpenId。不要记 code、token、OpenId 值。
+            logger.info(
+                "oauth callback exchange failed errcode=%s msg=%s has_openid=%s",
+                exc.errcode,
+                exc,
+                exc.has_openid,
+            )
+            if exc.has_openid:
+                return _login_error(502, "请在企业微信内打开并登录，不要使用微信")
             return _login_error(502, "企微授权失败，请重试")
         if not whitelist_allows(userid):
             logger.info("oauth callback userid not in ADVISOR_USERIDS")
