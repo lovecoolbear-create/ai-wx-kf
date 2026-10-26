@@ -23,6 +23,10 @@ def test_future_meal_variants_not_recitique():
     assert should_recritique_recent_meal("明天早餐怎么吃") is False
     assert is_future_meal_advice("晚饭推荐吃什么") is True
     assert is_future_meal_advice("明天早餐如何搭配") is True
+    # 「那顿」是餐次，不是已记下的一餐。「怎么样」仍是点评。
+    assert is_future_meal_advice("中午那顿怎么吃合适") is True
+    assert should_recritique_recent_meal("中午那顿怎么吃合适") is False
+    assert should_recritique_recent_meal("中午那顿怎么样") is True
 
 
 def test_past_meal_reference_still_recitique():

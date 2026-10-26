@@ -219,15 +219,23 @@ def has_meal_deixis(text: str) -> bool:
 
 
 _MEAL_SLOT_NOUN = r"(早餐|早饭|午餐|午饭|晚餐|晚饭|宵夜|夜宵)"
+_MEAL_ASK_VERB = r"(怎么吃|怎么调整|吃什么|吃点什么|推荐|建议|注意什么|如何搭配|如何吃)"
+# 「中午」不进过去指代：单独出现不一定是一餐。只有怎么吃/怎么搭配才算咨询。
+_NOON_SLOT = r"(?:中餐|中饭|中午)"
+_NOON_ASK_VERB = r"(怎么吃|怎么调整|吃什么|吃点什么|如何搭配|如何吃)"
 _FUTURE_MEAL_ASK = re.compile(
-    _MEAL_SLOT_NOUN + r".*(怎么吃|怎么调整|吃什么|吃点什么|推荐|建议|注意什么|如何搭配|如何吃)"
-    r"|(怎么吃|怎么调整|吃什么|吃点什么|推荐|建议|注意什么|如何搭配|如何吃).*"
-    + _MEAL_SLOT_NOUN
+    _MEAL_SLOT_NOUN + r".*" + _MEAL_ASK_VERB
+    + r"|" + _MEAL_ASK_VERB + r".*" + _MEAL_SLOT_NOUN
+    + r"|" + _NOON_SLOT + r".*" + _NOON_ASK_VERB
+    + r"|" + _NOON_ASK_VERB + r".*" + _NOON_SLOT
 )
 
 
 def is_future_meal_advice(text: str) -> bool:
-    """问的是还没吃的一餐（"晚饭怎么吃/怎么调整"），不是追问刚才那顿。"""
+    """问的是还没吃的一餐（"晚饭怎么吃/怎么调整"），不是追问刚才那顿。
+
+    「中午那顿怎么吃合适」里的「那顿」是餐次，问的仍是怎么吃，不是点评已记下的一餐。
+    """
     return bool(_FUTURE_MEAL_ASK.search(text or ""))
 
 
