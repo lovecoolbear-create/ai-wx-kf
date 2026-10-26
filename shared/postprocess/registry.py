@@ -204,6 +204,19 @@ REGISTRY: tuple[PostProcessor, ...] = (
         call_sites=("ai_platform/safety_gate/gate.py:drop_invented_critical(raw_text, normalized",),
         notes="与硬闸「记录须与原话一致」同源。",
     ),
+    PostProcessor(
+        name="strip_daily_life_plan_pivot",
+        target="ai_platform.generate.composer:strip_daily_life_plan_pivot",
+        stage="generator（终审合成出口）",
+        purpose="日常闲聊去掉方案、补剂、打卡、目标和内部代号收尾。",
+        trigger="daily_life_chat_not_plan_ask 为真（堵车、累这类日常，且不是在问方案、补剂或打卡）。"
+                "问方案或打卡时原样返回。整段都是挂钩时返回空串，调用方不把内部代号发出去。",
+        call_sites=(
+            "ai_platform/generate/generator.py:composer_mod.strip_daily_life_plan_pivot(user_text, text)",
+        ),
+        tests=("tests/test_composer.py",),
+        added="2026-10",
+    ),
 )
 
 # 源码扫描时认作「后处理」的函数名前缀；新增同类函数须登记或列入 IGNORED
