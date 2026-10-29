@@ -276,6 +276,60 @@ def _ask(profile_person, report_display, report_age, report_gender,
     )
 
 
+# 近文里能直接当称呼的亲属。不含「家人」这种说不清是谁的词。长的放前面。
+_CLEAR_RELATIVE_TERMS = (
+    "姥爷", "姥姥", "爷爷", "奶奶", "外公", "外婆",
+    "婆婆", "公公", "岳父", "岳母",
+    "爸爸", "妈妈", "父亲", "母亲", "老爸", "老妈",
+    "老公", "老婆", "丈夫", "妻子",
+    "儿子", "女儿", "哥哥", "姐姐", "弟弟", "妹妹",
+    "爸", "妈", "爹", "娘",
+)
+_CLEAR_RELATIVE_RE = re.compile(
+    "|".join(sorted(_CLEAR_RELATIVE_TERMS, key=len, reverse=True))
+)
+# 这些不是报告上的姓名。空着不能当成本人。
+_NOT_A_PATIENT_NAME = {
+    "无", "未知", "未填", "没有", "不详", "空", "无名", "未识别", "未名",
+    "本人", "自己", "我", "客户",
+    "none", "null", "n/a", "na", "unknown",
+}
+
+
+def report_has_patient_name(extraction) -> bool:
+    """图/OCR 上有没有可引用的姓名。空、占位、或「本人」都算没有。"""
+    if extraction is None:
+        return False
+    if isinstance(extraction, dict):
+        raw = extraction.get("patient_name") or ""
+    else:
+        raw = getattr(extraction, "patient_name", None) or ""
+    name = re.sub(r"\s+", "", str(raw).strip())
+    if not name or name.casefold() in _NOT_A_PATIENT_NAME:
+        return False
+    return True
+
+
+def clear_relative_address(texts) -> str | None:
+    """近文里只出现一个明确亲属称呼时返回该称呼。多个或没有则 None，不猜。
+
+    不读 [报告]/[图片] 行，避免从机器摘要里捡称呼。不发明姓名。
+    """
+    found: list[str] = []
+    for text in texts or []:
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line or line.startswith(("[报告]", "[图片]", "[体检")):
+                continue
+            for match in _CLEAR_RELATIVE_RE.finditer(line):
+                term = match.group(0)
+                if term not in found:
+                    found.append(term)
+    if len(found) == 1:
+        return found[0]
+    return None
+
+
 def resolve_report_subject(profile, relatives, extraction) -> SubjectDecision:
     """报告是谁的：对照本人（昵称/年龄/性别）和亲属档。
 
