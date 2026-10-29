@@ -1,6 +1,7 @@
-"""体成分 / 体检图：无姓名先问是谁；近文有明确称呼先确认，确认前不写档案。
+"""体成分 / 体检图：无姓名先问是谁；近文有明确称呼先确认。
 
-数字对比只列代码抽出的读数，不写诊断。化验报告空身份仍默认本人，这条不改。
+确认或回答是谁之后才写入对应档案，只写一次。否认、没确认、没说清都不写。
+数字是代码从这张图抽出的读数，不写诊断，不编姓名。化验报告空身份仍默认本人。
 """
 from __future__ import annotations
 
@@ -9,18 +10,21 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import select
 
 from ai_platform.understand.report_ocr import ReportExtraction, ReportMetric
+from gateway.debounce.debouncer import Debouncer
 from gateway.pipeline import CursorStore, KfPipeline
 from persistence import db
-from persistence.models import HealthReport, RelativeProfile
+from persistence.models import HealthRecord, HealthReport, RelativeProfile
 from persistence.repositories import (
     AdviceDraftRepository, ClientRepository, DraftRepository, MessageLogRepository,
 )
 from shared.constants import service_messages as sm
 from shared.utils.report_identity import (
-    clear_relative_address, report_has_patient_name, resolve_report_subject,
+    body_comp_owner_answer, clear_relative_address, report_has_patient_name,
+    resolve_report_subject,
 )
 from shared.utils.report_text import compare_report_numbers
 
@@ -124,19 +128,76 @@ def _log_in(text: str):
 
 
 def _assert_no_archive():
+    snap = _archive()
+    assert snap["profile"] == {"nickname": "李四", "age": 40, "gender": "女"}
+    assert snap["shadow"] == []
+    assert snap["draft"] is None
+    assert snap["reports"] == []
+    assert snap["relatives"] == []
+    assert snap["records"] == 0
+    assert snap["advice"] == []
+
+
+def _say(pipe, text, msgid="t1"):
+    msg = {
+        "msgtype": "text", "origin": 3, "external_userid": USER,
+        "msgid": msgid, "text": {"content": text},
+    }
+    asyncio.run(pipe._process_msg(KF, msg))
+    asyncio.run(pipe.debouncer.flush(Debouncer.make_key(KF, USER)))
+
+
+def _archive():
     s = db.get_session()
     try:
         profile = ClientRepository(s).get_or_create(USER, KF)
-        assert profile.nickname == "李四"
-        assert profile.age == 40
-        assert profile.gender == "女"
-        assert ClientRepository(s).list_relatives(USER) == []
-        assert DraftRepository(s).get_draft(USER) is None
-        assert list(s.scalars(select(HealthReport))) == []
-        assert list(s.scalars(select(RelativeProfile))) == []
-        assert AdviceDraftRepository(s).list_for_client(USER) == []
+        reports = []
+        for rep in s.scalars(select(HealthReport)).all():
+            reports.append({
+                "subject_type": rep.subject_type,
+                "relative_id": rep.relative_id,
+                "doc_kind": rep.doc_kind,
+                "exam_date": rep.exam_date,
+                "summary": rep.summary,
+                "conclusions": list(rep.conclusions or []),
+                "ai_comment": rep.ai_comment,
+                "metrics": {i.raw_name: i.value for i in rep.indicators},
+            })
+        relatives = [{
+            "id": rel.id, "relation": rel.relation, "name": rel.name,
+            "age": rel.age, "gender": rel.gender,
+        } for rel in s.scalars(select(RelativeProfile)).all()]
+        return {
+            "profile": {
+                "nickname": profile.nickname,
+                "age": profile.age,
+                "gender": profile.gender,
+            },
+            "shadow": ClientRepository(s).list_relatives(USER),
+            "draft": DraftRepository(s).get_draft(USER),
+            "reports": reports,
+            "relatives": relatives,
+            "records": len(list(s.scalars(select(HealthRecord)))),
+            "advice": AdviceDraftRepository(s).list_for_client(USER),
+        }
     finally:
         s.close()
+
+
+def _assert_owner_untouched(snap):
+    assert snap["profile"] == {"nickname": "李四", "age": 40, "gender": "女"}
+    assert snap["draft"] is None
+    assert snap["records"] == 0
+    assert snap["advice"] == []
+
+
+def _assert_sheet_metrics(metrics: dict):
+    assert metrics["体重"] == pytest.approx(72.85)
+    assert metrics["BMI"] == pytest.approx(27.4)
+    assert metrics["体脂率"] == pytest.approx(31.3)
+    assert metrics["骨骼肌"] == pytest.approx(44.3)
+    assert "内脂" not in metrics
+    assert "脂肪肝" not in metrics
 
 
 def _assert_no_diagnosis(text: str):
@@ -296,3 +357,238 @@ def test_organize_uses_code_numbers_not_model(monkeypatch):
         assert ClientRepository(s).list_relatives(USER) == []
     finally:
         s.close()
+
+
+@pytest.mark.parametrize("text,preselected,expected", [
+    ("是", "姥爷", ("relative", "姥爷")),
+    ("是的", "姥爷", ("relative", "姥爷")),
+    ("对", "姥爷", ("relative", "姥爷")),
+    ("姥爷", "", ("relative", "姥爷")),
+    ("是奶奶的", "姥爷", ("relative", "奶奶")),
+    ("不是，是奶奶", "姥爷", ("relative", "奶奶")),
+    ("是我的", "姥爷", ("self", None)),
+    ("不是，是我的", "姥爷", ("self", None)),
+    ("我自己", "", ("self", None)),
+    ("不是", "姥爷", ("reject", None)),
+    ("不是姥爷", "姥爷", ("reject", None)),
+    ("不是我的", "姥爷", ("reject", None)),
+    ("是", "", None),
+    ("是吗", "姥爷", None),
+    ("是不是姥爷", "姥爷", None),
+    ("姥爷和奶奶", "姥爷", None),
+    ("王五", "", ("named", "王五")),
+    ("这是王五的", "", ("named", "王五")),
+    ("家人", "", None),
+    ("嗯嗯", "姥爷", None),
+])
+def test_body_comp_owner_answer(text, preselected, expected):
+    assert body_comp_owner_answer(text, preselected) == expected
+
+
+def test_confirm_yes_writes_laoye_once(monkeypatch):
+    pipe, kf, stub = _pipe(monkeypatch, _image())
+    _log_in(_PRIOR + " 考虑脂肪肝，建议治疗用药")
+    _send_image(pipe)
+    _assert_no_archive()
+    pending = pipe._pending_body_comp.get((KF, USER))
+    assert pending["mode"] == "confirm" and pending["who"] == "姥爷"
+    assert "脂肪肝" not in str(pending)
+    _say(pipe, "是", "yes-1")
+    assert stub.calls == 0
+    reply = kf.sent[-1]
+    assert reply == sm.BODY_COMP_FILED_RELATIVE.format(who="姥爷")
+    assert "李四" not in reply and "张华斌" not in reply
+    assert "本人" not in reply
+    _assert_no_diagnosis(reply)
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert len(snap["reports"]) == 1
+    assert len(snap["relatives"]) == 1
+    rel = snap["relatives"][0]
+    report = snap["reports"][0]
+    assert rel["relation"] == "姥爷" and rel["name"] is None
+    assert rel["age"] == 70 and rel["gender"] == "男"
+    assert report["subject_type"] == "relative"
+    assert report["relative_id"] == rel["id"]
+    assert report["doc_kind"] == "body_comp"
+    assert report["exam_date"] == "2026-10-26"
+    assert report["summary"] == "体成分读数"
+    assert report["conclusions"] == []
+    assert report["ai_comment"] is None
+    assert "脂肪肝" not in report["summary"]
+    _assert_sheet_metrics(report["metrics"])
+    assert len(snap["shadow"]) == 1
+    assert snap["shadow"][0]["relation"] == "姥爷"
+    assert not snap["shadow"][0]["name"]
+    _say(pipe, "是", "yes-2")
+    again = _archive()
+    assert len(again["reports"]) == 1
+    assert len(again["relatives"]) == 1
+    assert pipe._pending_body_comp.get((KF, USER)) is None
+
+
+def test_confirm_reject_does_not_write_and_later_yes_does_not(monkeypatch):
+    pipe, kf, stub = _pipe(monkeypatch, _image())
+    _log_in(_PRIOR)
+    _send_image(pipe)
+    _say(pipe, "不是", "no-1")
+    assert kf.sent[-1] == sm.BODY_COMP_NOT_FILED
+    assert stub.calls == 0
+    _assert_no_archive()
+    assert pipe._pending_body_comp.get((KF, USER)) is None
+    _say(pipe, "是", "yes-after-no")
+    _assert_no_archive()
+
+
+def test_unclear_confirm_does_not_write(monkeypatch):
+    pipe, kf, stub = _pipe(monkeypatch, _image())
+    _log_in(_PRIOR)
+    _send_image(pipe)
+    _say(pipe, "哦", "hm")
+    assert kf.sent[-1] == sm.BODY_COMP_CONFIRM_RETRY.format(who="姥爷")
+    assert "不会写入档案" in kf.sent[-1]
+    assert stub.calls == 0
+    _assert_no_archive()
+    assert pipe._pending_body_comp.get((KF, USER))["who"] == "姥爷"
+
+
+def test_who_ask_bare_yes_still_asks_then_name_writes_once(monkeypatch):
+    pipe, kf, stub = _pipe(monkeypatch, _image())
+    _send_image(pipe)
+    assert kf.sent == [sm.BODY_COMP_WHO_ASK]
+    _assert_no_archive()
+    _say(pipe, "是", "bare")
+    assert kf.sent == [sm.BODY_COMP_WHO_ASK, sm.BODY_COMP_WHO_ASK]
+    assert stub.calls == 0
+    _assert_no_archive()
+    _say(pipe, "姥爷", "who")
+    assert stub.calls == 0
+    assert kf.sent[-1] == sm.BODY_COMP_FILED_RELATIVE.format(who="姥爷")
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert len(snap["reports"]) == 1
+    assert snap["relatives"][0]["relation"] == "姥爷"
+    assert snap["relatives"][0]["name"] is None
+    assert snap["reports"][0]["subject_type"] == "relative"
+    _assert_sheet_metrics(snap["reports"][0]["metrics"])
+    _say(pipe, "姥爷", "who-2")
+    assert len(_archive()["reports"]) == 1
+
+
+def test_who_ask_self_writes_self_without_changing_profile(monkeypatch):
+    pipe, kf, stub = _pipe(monkeypatch, _image())
+    _send_image(pipe)
+    _say(pipe, "是我的", "mine")
+    assert stub.calls == 0
+    assert kf.sent[-1] == sm.BODY_COMP_FILED_SELF
+    assert "姥爷" not in kf.sent[-1]
+    _assert_no_diagnosis(kf.sent[-1])
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert snap["relatives"] == []
+    assert snap["shadow"] == []
+    assert len(snap["reports"]) == 1
+    report = snap["reports"][0]
+    assert report["subject_type"] == "self" and report["relative_id"] is None
+    assert report["doc_kind"] == "body_comp"
+    assert report["conclusions"] == [] and report["ai_comment"] is None
+    _assert_sheet_metrics(report["metrics"])
+
+
+def test_confirm_then_other_person_or_self(monkeypatch):
+    pipe, kf, _stub = _pipe(monkeypatch, _image())
+    _log_in(_PRIOR)
+    _send_image(pipe)
+    _say(pipe, "不是，是奶奶", "grandma")
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert len(snap["reports"]) == 1
+    assert snap["relatives"][0]["relation"] == "奶奶"
+    assert snap["relatives"][0]["name"] is None
+    assert "姥爷" not in kf.sent[-1]
+    assert kf.sent[-1] == sm.BODY_COMP_FILED_RELATIVE.format(who="奶奶")
+
+    pipe, kf, _stub = _pipe(monkeypatch, _image())
+    _log_in(_PRIOR)
+    _send_image(pipe)
+    _say(pipe, "不是，是我的", "mine")
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert snap["relatives"] == []
+    assert len(snap["reports"]) == 1
+    assert snap["reports"][0]["subject_type"] == "self"
+    assert kf.sent[-1] == sm.BODY_COMP_FILED_SELF
+
+
+def test_spoken_name_files_that_name_not_an_invented_one(monkeypatch):
+    pipe, kf, stub = _pipe(monkeypatch, _image())
+    _send_image(pipe)
+    _say(pipe, "王五", "name")
+    assert stub.calls == 0
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert len(snap["reports"]) == 1
+    assert snap["relatives"][0]["name"] == "王五"
+    assert snap["relatives"][0]["relation"] is None
+    assert snap["reports"][0]["subject_type"] == "relative"
+    assert kf.sent[-1] == sm.BODY_COMP_FILED_RELATIVE.format(who="王五")
+    assert "张华斌" not in kf.sent[-1]
+    assert "李四" not in kf.sent[-1]
+
+
+def test_own_nickname_answers_self(monkeypatch):
+    pipe, kf, _stub = _pipe(monkeypatch, _image())
+    _send_image(pipe)
+    _say(pipe, "李四", "nick")
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert snap["relatives"] == []
+    assert len(snap["reports"]) == 1
+    assert snap["reports"][0]["subject_type"] == "self"
+    assert kf.sent[-1] == sm.BODY_COMP_FILED_SELF
+
+
+def test_physical_exam_confirm_writes_that_kind(monkeypatch):
+    pipe, kf, stub = _pipe(monkeypatch, _image("体检数字", kind="physical_exam"))
+    _log_in("姥爷今天测了体检")
+    _send_image(pipe)
+    assert "请确认" in kf.sent[0]
+    _assert_no_archive()
+    _say(pipe, "是的", "yes")
+    assert stub.calls == 0
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert len(snap["reports"]) == 1
+    assert snap["reports"][0]["doc_kind"] == "physical_exam"
+    assert snap["reports"][0]["summary"] == "体检读数"
+    assert snap["reports"][0]["subject_type"] == "relative"
+    assert snap["relatives"][0]["relation"] == "姥爷"
+    _assert_sheet_metrics(snap["reports"][0]["metrics"])
+
+
+def test_full_relative_slots_do_not_write_self(monkeypatch):
+    pipe, kf, stub = _pipe(monkeypatch, _image())
+    s = db.get_session()
+    try:
+        ClientRepository(s).upsert_relative_archive(
+            USER, name="奶奶", relation="奶奶", age=68, gender="女")
+        ClientRepository(s).upsert_relative_archive(
+            USER, name="爷爷", relation="爷爷", age=70, gender="男")
+    finally:
+        s.close()
+    _log_in(_PRIOR)
+    _send_image(pipe)
+    _say(pipe, "是", "yes")
+    assert kf.sent[-1] == sm.BODY_COMP_RELATIVE_FULL
+    assert stub.calls == 0
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert snap["reports"] == []
+    assert [r["relation"] for r in snap["shadow"]] == ["奶奶", "爷爷"]
+    assert all(r["name"] in ("奶奶", "爷爷") for r in snap["shadow"])
+    _say(pipe, "是我的", "mine")
+    snap = _archive()
+    _assert_owner_untouched(snap)
+    assert len(snap["reports"]) == 1
+    assert snap["reports"][0]["subject_type"] == "self"
+    assert [r["relation"] for r in snap["shadow"]] == ["奶奶", "爷爷"]

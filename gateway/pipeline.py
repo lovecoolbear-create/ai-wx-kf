@@ -330,6 +330,9 @@ class KfPipeline:
         # 短句（≤20 字）未选时会回写挂起并续期（见下方 report_identity 处理）。
         self._pending_report_identity = PendingStore(
             "report_identity", ttl_seconds=7 * 24 * 3600)
+        # 无姓名体成分/体检：先问或先确认，客户点头或说是谁之后才写档案。
+        self._pending_body_comp = PendingStore(
+            "body_comp", ttl_seconds=24 * 3600)
         # 方案打卡窗：顾问确认催办成功后 24h。菜单点选或短确认才写依从。
         self._pending_plan_adherence = PendingStore(
             PENDING_NAMESPACE, ttl_seconds=PENDING_TTL_SECONDS)
@@ -688,11 +691,12 @@ class KfPipeline:
                     from shared.utils.report_identity import report_has_patient_name
                     if not report_has_patient_name(extraction):
                         reply = self._unnamed_body_comp_reply(
-                            external_userid, content)
+                            open_kfid, external_userid, content, extraction)
                         self._log_incoming(
                             open_kfid, external_userid, content, "image")
                         self._send(open_kfid, external_userid, reply)
                         return
+                    self._pending_body_comp.pop((open_kfid, external_userid), None)
                     self._log_incoming(
                         open_kfid, external_userid, content, "image")
                     await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
@@ -1489,8 +1493,10 @@ class KfPipeline:
                 lines.append(content)
         return lines
 
-    def _unnamed_body_comp_reply(self, external_userid: str, content: str) -> str:
-        """无姓名的体成分/体检图：问是谁，或按近文称呼请确认。不写档案。"""
+    def _unnamed_body_comp_reply(
+        self, open_kfid: str, external_userid: str, content: str, extraction,
+    ) -> str:
+        """无姓名的体成分/体检图：问是谁，或按近文称呼请确认。这一步不写档案。"""
         from shared.utils.report_identity import clear_relative_address
         session = get_session()
         try:
@@ -1503,6 +1509,8 @@ class KfPipeline:
         ]
         term = clear_relative_address(chat)
         if not term:
+            self._remember_unnamed_body_comp(
+                open_kfid, external_userid, extraction, mode="ask", who="")
             return sm.BODY_COMP_WHO_ASK
         parts: list[str] = []
         seen: set[str] = set()
@@ -1514,7 +1522,139 @@ class KfPipeline:
         if content and content not in seen:
             parts.append(content)
         draft = compare_report_numbers("\n".join(parts))
+        self._remember_unnamed_body_comp(
+            open_kfid, external_userid, extraction, mode="confirm", who=term)
         return sm.BODY_COMP_RELATIVE_CONFIRM.format(who=term, draft=draft)
+
+    def _remember_unnamed_body_comp(
+        self, open_kfid: str, external_userid: str, extraction, *,
+        mode: str, who: str,
+    ) -> None:
+        """挂起这份图的读数。姓名不编；结论和聊天里的诊断句不放进挂起包。"""
+        metrics: list[dict] = []
+        for metric in getattr(extraction, "metrics", None) or []:
+            if hasattr(metric, "model_dump"):
+                raw = metric.model_dump()
+            elif isinstance(metric, dict):
+                raw = dict(metric)
+            else:
+                continue
+            name = str(raw.get("name") or "").strip()
+            if not name or raw.get("value") is None:
+                continue
+            metrics.append({
+                "name": name,
+                "type": raw.get("type") or "other",
+                "value": raw.get("value"),
+                "unit": raw.get("unit") or "",
+                "ref_range": raw.get("ref_range") or "",
+                "flag": raw.get("flag") or "",
+            })
+        self._pending_body_comp[(open_kfid, external_userid)] = {
+            "doc_kind": getattr(extraction, "doc_kind", None) or "body_comp",
+            "mode": mode,
+            "who": who or "",
+            "exam_date": getattr(extraction, "exam_date", None) or "",
+            "age": getattr(extraction, "age", None),
+            "gender": getattr(extraction, "gender", None) or "",
+            "metrics": metrics,
+        }
+
+    def _apply_body_comp_confirm(
+        self, session, profile, open_kfid: str, external_userid: str, text: str,
+    ) -> tuple[str, str] | None:
+        """客户确认或回答是谁之后才归档。没说清、否认、名额满都不写。"""
+        from shared.utils.report_identity import body_comp_owner_answer
+        from shared.utils.report_text import (
+            is_lab_report_overall_ask, looks_like_body_comp_compare,
+            looks_like_body_comp_organize,
+        )
+
+        key = (open_kfid, external_userid)
+        pending = self._pending_body_comp.get(key)
+        if not pending:
+            return None
+        answer = body_comp_owner_answer(text, pending.get("who") or "")
+        if answer is None:
+            stripped = (text or "").strip()
+            if (len(stripped) <= 20
+                    and not looks_like_body_comp_compare(stripped)
+                    and not looks_like_body_comp_organize(stripped)
+                    and not is_lab_report_overall_ask(stripped)):
+                self._pending_body_comp[key] = pending
+                who = (pending.get("who") or "").strip()
+                if pending.get("mode") == "confirm" and who:
+                    return (sm.BODY_COMP_CONFIRM_RETRY.format(who=who),
+                            "body_comp_ask")
+                return sm.BODY_COMP_WHO_ASK, "body_comp_ask"
+            return None
+        kind, who = answer
+        if kind == "reject":
+            self._pending_body_comp.pop(key, None)
+            return sm.BODY_COMP_NOT_FILED, "body_comp_reject"
+        if kind == "named":
+            nick = re.sub(r"\s+", "", (getattr(profile, "nickname", None) or ""))
+            if nick and who == nick and nick.casefold() not in {"本人", "自己", "客户"}:
+                kind, who = "self", None
+        held = self._pending_body_comp.pop(key, None) or pending
+        reply = self._file_body_comp_archive(
+            session, profile, external_userid, held, kind, who)
+        if reply == sm.BODY_COMP_RELATIVE_FULL:
+            self._pending_body_comp[key] = held
+            return reply, "body_comp_full"
+        return reply, "body_comp_archive"
+
+    def _file_body_comp_archive(
+        self, session, profile, external_userid: str, pending: dict,
+        kind: str, who: str | None,
+    ) -> str:
+        """把挂起的图上读数写入本人或亲属档。不改本人年龄性别，不写诊断。"""
+        from persistence.report_repository import ReportRepository
+
+        doc_kind = pending.get("doc_kind") or "body_comp"
+        if doc_kind not in ("body_comp", "physical_exam"):
+            doc_kind = "body_comp"
+        summary = "体检读数" if doc_kind == "physical_exam" else "体成分读数"
+        exam_date = (pending.get("exam_date") or "").strip() or None
+        metrics = list(pending.get("metrics") or [])
+        client_id = profile.id
+        if kind == "self":
+            ReportRepository(session).add_report(
+                client_id, subject_type="self", relative_id=None,
+                doc_kind=doc_kind, exam_date=exam_date, summary=summary,
+                conclusions=[], metrics=metrics, ai_comment=None,
+            )
+            return sm.BODY_COMP_FILED_SELF
+
+        age = pending.get("age")
+        try:
+            age = int(age) if age is not None and age != "" else None
+        except (TypeError, ValueError):
+            age = None
+        if age is not None and not 1 <= age <= 120:
+            age = None
+        gender = (pending.get("gender") or "").strip() or None
+        relation = who if kind == "relative" else None
+        name = who if kind == "named" else None
+        if not relation and not name:
+            return sm.BODY_COMP_NOT_FILED
+        entry = ClientRepository(session).upsert_relative_archive(
+            external_userid,
+            relation=relation, name=name, age=age, gender=gender,
+            exam_date=exam_date, summary=summary,
+            findings=[], metrics=metrics, comments="",
+        )
+        if entry is None:
+            return sm.BODY_COMP_RELATIVE_FULL
+        repo = ReportRepository(session)
+        rel = repo.sync_relative(client_id, entry)
+        repo.add_report(
+            client_id, subject_type="relative", relative_id=rel.id,
+            doc_kind=doc_kind, exam_date=exam_date, summary=summary,
+            conclusions=[], metrics=metrics, ai_comment=None,
+        )
+        label = relation or name or ""
+        return sm.BODY_COMP_FILED_RELATIVE.format(who=label)
 
     def _body_comp_organize_corpus(self, session, external_userid: str,
                                    text: str) -> str:
@@ -2168,6 +2308,18 @@ class KfPipeline:
                                looked, gate_action="self_query")
                     logger.info("记录自查 -> %s", external_userid[:8])
                     return looked
+
+            # 无姓名体成分/体检：上一张图只问过是谁。点头或说出是谁才写，否认不写。
+            if not redline_now and profile.consented_at is not None:
+                filed = self._apply_body_comp_confirm(
+                    session, profile, open_kfid, external_userid, user_line or text)
+                if filed is not None:
+                    reply, action = filed
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action=action)
+                    logger.info("体成分确认归档 -> %s action=%s",
+                                external_userid[:8], action)
+                    return reply
 
             # 体检报告身份不符三选一（须在体成分对比闸之前，避免「整体分析」被 BMI 空回执截走）
             pending_ri = self._pending_report_identity.get(key)

@@ -124,16 +124,25 @@ class ClientRepository:
         rels = list(data.get("relatives") or [])
         g = (gender or "").strip() or None
         n = (name or "").strip() or None
+        rel_term = (relation or "").strip() or None
         match_i = None
-        for i, r in enumerate(rels):
-            if not isinstance(r, dict):
-                continue
-            same_g = (not g or not r.get("gender") or r.get("gender") == g)
-            same_a = (age is None or r.get("age") is None or r.get("age") == age)
-            same_n = (not n or not r.get("name") or r.get("name") == n)
-            if same_g and same_a and same_n and (g or age is not None or n):
-                match_i = i
-                break
+        # 带了称呼就只对齐同一称呼。年龄/性别对得上也不能占到另一位的槽。
+        if rel_term:
+            for i, r in enumerate(rels):
+                if (isinstance(r, dict)
+                        and (r.get("relation") or "").strip() == rel_term):
+                    match_i = i
+                    break
+        if match_i is None and not rel_term:
+            for i, r in enumerate(rels):
+                if not isinstance(r, dict):
+                    continue
+                same_g = (not g or not r.get("gender") or r.get("gender") == g)
+                same_a = (age is None or r.get("age") is None or r.get("age") == age)
+                same_n = (not n or not r.get("name") or r.get("name") == n)
+                if same_g and same_a and same_n and (g or age is not None or n):
+                    match_i = i
+                    break
         entry = {
             "slot": (match_i + 1) if match_i is not None else (len(rels) + 1),
             "relation": (relation or "").strip() or None,
