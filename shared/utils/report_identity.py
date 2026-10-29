@@ -330,6 +330,106 @@ def clear_relative_address(texts) -> str | None:
     return None
 
 
+_BARE_YES = re.compile(
+    r"^\s*(?:是的|是啊|是这位|就是这位|就是|确认|没错|对的|好的|可以|"
+    r"是|对|嗯|行|好)[。!！~～吧呀啊]*\s*$"
+)
+_BARE_NO = re.compile(
+    r"^\s*(?:不是的|不是|不对|不要|不用了|不用|算了|先不记|先不写|先不|"
+    r"别记|不记)[。!！~～吧呀啊]*\s*$"
+)
+_SELF_ANSWER = re.compile(
+    r"(我自己|我本人|是我的|是我(?![\u4e00-\u9fff])|"
+    r"(?<![\u4e00-\u9fff])我的(?![\u4e00-\u9fff])|"
+    r"^(?:是|对|嗯)?(?:我|自己|本人)(?:的)?[。!！~～吧呀啊]*$)"
+)
+_NOT_SELF = re.compile(r"不是我|不是本人|不是自己|不归我|不是这位")
+_SPOKEN_NAME = re.compile(
+    r"^(?:这是|是|记到|放到|给)?(?P<name>[\u4e00-\u9fff]{2,4}?)"
+    r"(?:的)?(?:档案|报告)?[。!！~～吧呀啊]*$"
+)
+_FILLER_NAME = re.compile(r"^[嗯啊哦呀呢吧的了哈喔额呃]+$")
+_NOT_A_SPOKEN_NAME = {
+    "好的", "好好", "可以", "不行", "确认", "不是", "不对", "不知道",
+    "这个", "那个", "什么", "谁的", "看看", "随便", "一下", "图片",
+    "报告", "体成分", "体检", "没有", "无名", "本人", "自己", "我的",
+    "是的", "对的", "不用", "不要", "算了", "先不", "亲戚", "家人",
+    "亲属", "别人", "他人", "哪位", "今天", "昨天", "刚才", "现在",
+    "小朋友", "小孩子", "家里人", "这位", "那位", "什么人", "体脂",
+}
+
+
+def _kinship_terms(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _CLEAR_RELATIVE_RE.finditer(text or ""):
+        term = match.group(0)
+        if term not in found:
+            found.append(term)
+    return found
+
+
+def _one_body_comp_clause(text: str, preselected: str) -> tuple[str, str | None] | None:
+    """一句回答。("relative"|"named"|"self"|"reject", 称呼或姓名或 None)。说不清则 None。"""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    terms = _kinship_terms(raw)
+    if len(terms) > 1:
+        return None
+    if len(terms) == 1:
+        term = terms[0]
+        if re.search(r"不是\s*" + re.escape(term), raw):
+            return ("reject", None)
+        return ("relative", term)
+    if _NOT_SELF.search(raw):
+        return ("reject", None)
+    if _SELF_ANSWER.search(raw):
+        return ("self", None)
+    if _BARE_NO.match(raw):
+        return ("reject", None)
+    if _BARE_YES.match(raw):
+        if preselected:
+            return ("relative", preselected)
+        return None
+    named = _SPOKEN_NAME.match(raw)
+    if named:
+        name = named.group("name")
+        if (name in _NOT_A_SPOKEN_NAME or name in _NOT_A_PATIENT_NAME
+                or _FILLER_NAME.match(name)):
+            return None
+        if name in _CLEAR_RELATIVE_TERMS:
+            return ("relative", name)
+        return ("named", name)
+    return None
+
+
+def body_comp_owner_answer(
+    text: str, preselected: str | None = None,
+) -> tuple[str, str | None] | None:
+    """无姓名体成分/体检图的下一句：确认预选称呼，或回答是谁。
+
+    ("relative", 称呼) 客户说了亲属称呼，或在已问过某位时回复「是」。
+    ("named", 姓名) 客户说出的姓名，不是系统编的。
+    ("self", None) 客户说是本人。
+    ("reject", None) 明确否认，且没有改口说是谁。
+    None 没说清，调用方不写档案。
+
+    多个称呼不猜。疑问句（是吗 / 是不是）不写成确认。
+    """
+    from shared.utils.confirm_intent import looks_like_question
+
+    raw = (text or "").strip()
+    if not raw or looks_like_question(raw) or "是不是" in raw:
+        return None
+    who = (preselected or "").strip()
+    parts = [p.strip() for p in re.split(r"[，,。；;！!？?]+", raw) if p.strip()]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return _one_body_comp_clause(parts[0], who)
+    return _one_body_comp_clause(parts[-1], who)
+
+
 def resolve_report_subject(profile, relatives, extraction) -> SubjectDecision:
     """报告是谁的：对照本人（昵称/年龄/性别）和亲属档。
 

@@ -266,6 +266,17 @@ BODY_COMP_RELATIVE_CONFIRM = (
     "请确认是不是这位的。确认前不会写入档案。\n"
     "{draft}"
 )
+BODY_COMP_CONFIRM_RETRY = (
+    "还没确认。是「{who}」的请回复「是」，或直接说是谁的。确认前不会写入档案。"
+)
+BODY_COMP_FILED_RELATIVE = (
+    "好的，已把这份读数记到「{who}」的档案。只记录图上的数字，不下结论。"
+)
+BODY_COMP_FILED_SELF = (
+    "好的，已把这份读数记到您本人的档案。只记录图上的数字，不下结论。"
+)
+BODY_COMP_NOT_FILED = "好的，先不写入档案。"
+BODY_COMP_RELATIVE_FULL = "亲属档已满 2 位，这份读数先不写入档案。"
 
 # 档案已填好：再说「完善资料」时状态感知回复（不装傻重发一遍链接）
 PROFILE_ALREADY_COMPLETE = (
