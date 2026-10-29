@@ -65,10 +65,11 @@ from shared.utils.claims import (
 )
 from persistence.pending_store import PendingStore
 from shared.utils.report_text import (
-    compare_report_numbers, format_lab_report_brief, is_bare_lab_overall_ask,
+    body_comp_report_line, compare_report_numbers, format_lab_report_brief,
+    has_body_comp_reading, is_bare_lab_overall_ask,
     is_lab_report_overall_ask,
     lab_report_overall_subject, looks_like_body_comp_compare,
-    looks_like_health_report,
+    looks_like_body_comp_organize, looks_like_health_report,
 )
 from shared.utils.utterance_safety import (
     assess_critical, family_reading_ack, subject_is_self,
@@ -680,11 +681,18 @@ class KfPipeline:
             if extraction is not None and extraction.doc_kind in (
                     "lab_report", "body_comp", "physical_exam"):
                 if extraction.doc_kind != "lab_report":
-                    bits = [extraction.summary or "体成分/体检数字"]
-                    for metric in extraction.metrics or []:
-                        label = metric.name or metric.type
-                        bits.append(f"{label} {metric.value}{metric.unit}")
-                    content = "[报告] " + " ".join(bit for bit in bits if bit)
+                    content = body_comp_report_line(extraction)
+                    # 无姓名不走化验归人。化验上空身份会默认本人并落档；
+                    # 体成分/体检图缺姓名先问是谁。近文只有一个明确称呼时先确认，
+                    # 确认前不写本人或亲属档案，也不编一个姓名。
+                    from shared.utils.report_identity import report_has_patient_name
+                    if not report_has_patient_name(extraction):
+                        reply = self._unnamed_body_comp_reply(
+                            external_userid, content)
+                        self._log_incoming(
+                            open_kfid, external_userid, content, "image")
+                        self._send(open_kfid, external_userid, reply)
+                        return
                     self._log_incoming(
                         open_kfid, external_userid, content, "image")
                     await self.debouncer.push(open_kfid, external_userid, BufferedMessage(
@@ -1464,6 +1472,67 @@ class KfPipeline:
         from ai_platform.generate.composer import reply_text
         return reply_text(compose(payload))
 
+    def _recent_inbound_texts(self, session, external_userid: str, *,
+                              minutes: int = 30) -> list[str]:
+        """近几分钟客户原话（不含助手回复）。失败当没有。"""
+        try:
+            rows = MessageLogRepository(session).recent_dialog(
+                external_userid, minutes=minutes, limit=30)
+        except Exception:
+            return []
+        lines = []
+        for row in rows:
+            if getattr(row, "direction", "") != "in":
+                continue
+            content = (getattr(row, "content", "") or "").strip()
+            if content:
+                lines.append(content)
+        return lines
+
+    def _unnamed_body_comp_reply(self, external_userid: str, content: str) -> str:
+        """无姓名的体成分/体检图：问是谁，或按近文称呼请确认。不写档案。"""
+        from shared.utils.report_identity import clear_relative_address
+        session = get_session()
+        try:
+            lines = self._recent_inbound_texts(session, external_userid)
+        finally:
+            session.close()
+        chat = [
+            line for line in lines
+            if not line.startswith(("[报告]", "[图片]", "[体检"))
+        ]
+        term = clear_relative_address(chat)
+        if not term:
+            return sm.BODY_COMP_WHO_ASK
+        parts: list[str] = []
+        seen: set[str] = set()
+        for line in lines:
+            if line in seen or not has_body_comp_reading(line):
+                continue
+            seen.add(line)
+            parts.append(line)
+        if content and content not in seen:
+            parts.append(content)
+        draft = compare_report_numbers("\n".join(parts))
+        return sm.BODY_COMP_RELATIVE_CONFIRM.format(who=term, draft=draft)
+
+    def _body_comp_organize_corpus(self, session, external_userid: str,
+                                   text: str) -> str:
+        """整理请求拼上近文里已有的体成分读数。当前句原文附在最后，不另造数字。"""
+        current = (text or "").strip()
+        parts: list[str] = []
+        seen: set[str] = set()
+        for line in self._recent_inbound_texts(session, external_userid):
+            if not line or line == current or line in seen:
+                continue
+            if not has_body_comp_reading(line):
+                continue
+            seen.add(line)
+            parts.append(line)
+        if current:
+            parts.append(current)
+        return "\n".join(parts)
+
     def _report_compare_reply(
         self, session, profile, open_kfid: str, external_userid: str, text: str,
     ) -> str:
@@ -2148,6 +2217,14 @@ class KfPipeline:
             if looks_like_body_comp_compare(text):
                 return self._report_compare_reply(
                     session, profile, open_kfid, external_userid, text)
+
+            # 整理/对照：当前句往往不带数字。只拼近文里已经有的读数，不走模型，不写档案。
+            if not redline_now and looks_like_body_comp_organize(user_line or text):
+                corpus = self._body_comp_organize_corpus(
+                    session, external_userid, user_line or text)
+                if corpus and has_body_comp_reading(corpus):
+                    return self._report_compare_reply(
+                        session, profile, open_kfid, external_userid, corpus)
 
             # 情绪 / 生活场景轻量标签 → 影子档案（不挡主链路）
             try:

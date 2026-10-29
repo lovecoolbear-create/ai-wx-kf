@@ -93,13 +93,28 @@ _CN_ORD = {
     "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
     "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
 }
-_FIELDS = (
-    ("体重", re.compile(r"体重\s*[:：]?\s*(\d+(?:\.\d+)?)")),
-    ("BMI", re.compile(r"(?:BMI|bmi)\s*[:：]?\s*(\d+(?:\.\d+)?)")),
-    ("体脂率", re.compile(r"体脂率?\s*[:：]?\s*(\d+(?:\.\d+)?)")),
-    ("内脏脂肪", re.compile(r"内脏脂肪(?:等级)?\s*[:：]?\s*(\d+(?:\.\d+)?)")),
-    ("骨骼肌", re.compile(r"骨骼肌(?:量|率)?\s*[:：]?\s*(\d+(?:\.\d+)?)")),
+_NUM = r"(\d+(?:\.\d+)?)"
+# 括号里的旧读数紧挨在当前值（及可选单位）后面。参考区间带横线，对不上。
+_PREV_AFTER = re.compile(
+    r"^\s*(?:kg|公斤|千克|%|％|kcal|千卡|大卡)?\s*"
+    r"[（(]\s*(?:上次|之前|旧值|旧|原|原先)?\s*"
+    + _NUM +
+    r"\s*(?:kg|公斤|千克|%|％|kcal|千卡|大卡)?\s*[）)]"
 )
+_FIELDS = (
+    ("体重", re.compile(r"体重\s*[:：]?\s*" + _NUM)),
+    ("BMI", re.compile(r"(?:BMI|bmi)\s*[:：]?\s*" + _NUM)),
+    ("体脂率", re.compile(r"体脂率?\s*[:：]?\s*" + _NUM)),
+    ("内脏脂肪", re.compile(r"内脏脂肪(?:等级)?\s*[:：]?\s*" + _NUM)),
+    # 「内脂」不是「内脏脂肪」的子串，两处都写到就都保留。
+    ("内脂", re.compile(r"内脂\s*[:：]?\s*" + _NUM)),
+    ("骨骼肌", re.compile(r"骨骼肌(?:量|率)?\s*[:：]?\s*" + _NUM)),
+    ("基础代谢", re.compile(r"基础代谢(?:率)?\s*[:：]?\s*" + _NUM)),
+    ("水分", re.compile(r"(?:体)?水分(?:率|量)?\s*[:：]?\s*" + _NUM)),
+    ("皮下脂肪", re.compile(r"皮下脂肪(?:率|量)?\s*[:：]?\s*" + _NUM)),
+)
+_ORGANIZE_ASK = re.compile(r"(整理|对照|括号)")
+_ORGANIZE_TOPIC = re.compile(r"(数据|体成分|体脂|体重|图片|报告|读数|体测)")
 
 
 def _marked_lab_report(blob: str) -> bool:
@@ -292,19 +307,39 @@ def _ordinal_label_map(text: str) -> dict[int, str]:
     return found
 
 
+def _previous_value(chunk: str, match: re.Match) -> str | None:
+    """当前值后面括号里的旧读数。没有括号就不编一个。"""
+    tail = (chunk or "")[match.end(): match.end() + 32]
+    found = _PREV_AFTER.search(tail)
+    if not found:
+        return None
+    return found.group(1)
+
+
 def _snapshot(chunk: str) -> dict | None:
     fields = {}
+    prev: dict[str, str] = {}
     for label, pattern in _FIELDS:
         match = pattern.search(chunk or "")
-        if match:
-            fields[label] = match.group(1)
+        if not match:
+            continue
+        fields[label] = match.group(1)
+        old = _previous_value(chunk, match)
+        if old:
+            prev[label] = old
     if not fields:
         return None
     date = ""
     found = _DATE.search(_text_for_embedded_date(chunk))
     if found:
         date = found.group(1)
-    return {"date": date, "fields": fields}
+    return {"date": date, "fields": fields, "prev": prev}
+
+
+def _show_value(value: str, prev: str | None) -> str:
+    if prev:
+        return f"{value}（{prev}）"
+    return value
 
 
 def compare_report_numbers(text: str) -> str:
@@ -323,13 +358,22 @@ def compare_report_numbers(text: str) -> str:
         if snap:
             snaps.append(snap)
     labels = _ordinal_label_map(text or "")
-    lines = ["这几份数字我按出现顺序排了一下（只对照读数，不下结论）："]
     if not snaps:
-        lines.append("· 图里没有对上体重、BMI、体脂率或内脏脂肪这些读数。")
-        return "\n".join(lines)
+        return "\n".join([
+            "这几份读数我按出现顺序列在下面（只对照数字，不下结论）：",
+            "· 图里没有对上体重、BMI、体脂、内脂、基础代谢、水分或皮下脂肪这些读数。",
+        ])
+    if len(snaps) == 1:
+        lines = ["这份读数我列在下面（只对照数字，不下结论）："]
+    else:
+        lines = ["这几份读数我按出现顺序列在下面（只对照数字，不下结论）："]
     for index, snap in enumerate(snaps, 1):
         label = labels.get(index) or snap["date"] or f"第{index}份"
-        bits = [f"{name} {value}" for name, value in snap["fields"].items()]
+        prev = snap.get("prev") or {}
+        bits = [
+            f"{name} {_show_value(value, prev.get(name))}"
+            for name, value in snap["fields"].items()
+        ]
         lines.append(f"· {label}：{'，'.join(bits)}")
     if len(snaps) >= 2:
         first, last = snaps[0], snaps[-1]
@@ -340,6 +384,46 @@ def compare_report_numbers(text: str) -> str:
         if changes:
             lines.append("前后变化：" + "；".join(changes) + "。")
     return "\n".join(lines)
+
+
+def has_body_comp_reading(text: str) -> bool:
+    """文里已经有体成分读数。没有读数时不要编。"""
+    return _has_body_comp_snapshot(text or "")
+
+
+def looks_like_body_comp_organize(text: str) -> bool:
+    """整理/对照体成分读数，当前句未必自带数字。
+
+    化验整体分析不走这里。有没有读数由调用方拿近文核对，这里不编数字。
+    """
+    t = (text or "").strip()
+    if not t or is_lab_report_overall_ask(t):
+        return False
+    if not _ORGANIZE_ASK.search(t):
+        return False
+    return bool(_ORGANIZE_TOPIC.search(t))
+
+
+def body_comp_report_line(extraction) -> str:
+    """体成分/体检图收成一行 [报告]。带上日期和已识别读数，不补姓名。"""
+    date = str(getattr(extraction, "exam_date", "") or "").strip()
+    summary = str(getattr(extraction, "summary", "") or "").strip()
+    bits = [date] if date else []
+    bits.append(summary or "体成分/体检数字")
+    for metric in getattr(extraction, "metrics", None) or []:
+        if isinstance(metric, dict):
+            label = metric.get("name") or metric.get("type") or ""
+            value = metric.get("value", "")
+            unit = metric.get("unit") or ""
+        else:
+            label = getattr(metric, "name", None) or getattr(metric, "type", None) or ""
+            value = getattr(metric, "value", "")
+            unit = getattr(metric, "unit", "") or ""
+        label = str(label).strip()
+        if not label:
+            continue
+        bits.append(f"{label} {value}{unit}")
+    return "[报告] " + " ".join(bit for bit in bits if bit)
 
 
 
