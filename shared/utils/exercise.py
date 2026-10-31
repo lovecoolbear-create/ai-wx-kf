@@ -2,6 +2,7 @@
 
 只提取类型 + 时长/距离原文，不做卡路里/心率区间估算。
 「运动建议 / 怎么锻炼」等求问句不抽，避免把咨询改成打卡。
+「有没有记录 / 上个月也没有骑行记录吗」是在查历史，同样不抽。
 """
 from __future__ import annotations
 
@@ -35,13 +36,43 @@ _ADVICE_ASK = re.compile(
     r"计划|方案|指导|问问|想减重|想减肥|想瘦)"
 )
 
+# 在问记录在不在（含否定追问）。带公里/时长的陈述仍是打卡，不走这里。
+_HISTORY_ASK = re.compile(
+    r"有没有|有无|没有"
+    r"|有[^。！？?\n]{0,12}记录"
+    r"|记录(?:吗|么)"
+)
+_EXERCISE_TOPIC = re.compile(
+    r"运动|锻炼|健身|骑行|骑车|跑步|游泳|走路|散步|徒步|瑜伽"
+)
+_NEW_EFFORT = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:公里|km|千米|分钟|小时)",
+    re.IGNORECASE,
+)
+# 「么」要躲开「什么 / 怎么样」里的那个字，避免把陈述句收成查历史。
+_QUESTION_MARK = re.compile(r"吗|？|\?|(?<![什怎])么")
+
+
+def is_exercise_history_question(text: str) -> bool:
+    """问运动记录在不在，不是在报一次新的运动。"""
+    t = (text or "").strip()
+    if not t or len(t) > 80:
+        return False
+    if not _QUESTION_MARK.search(t):
+        return False
+    if _NEW_EFFORT.search(t):
+        return False
+    if not _EXERCISE_TOPIC.search(t) or not _HISTORY_ASK.search(t):
+        return False
+    return True
+
 
 def infer_exercise(text: str) -> Optional[list[ExerciseItem]]:
-    """从原文规则抽取运动；无运动语义 / 求问句则返回 None。"""
+    """从原文规则抽取运动；无运动语义 / 求问句 / 查历史则返回 None。"""
     t = (text or "").strip()
     if not t:
         return None
-    if _ADVICE_ASK.search(t):
+    if is_exercise_history_question(t) or _ADVICE_ASK.search(t):
         return None
 
     activity = None

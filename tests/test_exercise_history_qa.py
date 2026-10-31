@@ -1,0 +1,357 @@
+"""2026-10-31 大熊：最近运动问句漏掉已有骑行，追问被当成重复打卡。
+
+事实进上下文和终审卡片；存在性/否定问句留在问答，不走运动兜底。
+"""
+from __future__ import annotations
+
+import logging
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+from ai_platform.generate.composer import COMPOSER_SYSTEM, build_profile_card
+from ai_platform.understand.understander import UnderstandResult
+from gateway.pipeline import CursorStore, KfPipeline
+from persistence import db
+from persistence.models import HealthRecord
+from persistence.repositories import ClientRepository, RecordRepository
+from shared.constants import service_messages as sm
+from shared.schemas.understanding import (
+    ExerciseItem, ExtractedData, UnderstandingOutput,
+)
+from shared.utils.exercise import infer_exercise, is_exercise_history_question
+from shared.utils.health_context import (
+    build_health_context, guard_false_empty_exercise,
+)
+
+KF = "kf_ex_hist"
+USER = "u_ex_hist"
+UTC = timezone.utc
+CN = timezone(timedelta(hours=8))
+ASK_RECENT = "我最近的运动情况怎么样"
+ASK_LAST_MONTH = "上个月也没有骑行记录吗"
+NOW = datetime(2026, 10, 31, 21, 9, tzinfo=CN)
+
+
+def _at_utc(day: str, hour: int = 2) -> datetime:
+    y, m, d = (int(x) for x in day.split("-"))
+    return datetime(y, m, d, hour, tzinfo=UTC)
+
+
+def _rec(**kwargs):
+    base = dict(
+        created_at=_at_utc("2026-10-31", 5),
+        metrics=[], diet=[], adherence=None, exercise=[], raw_text="",
+    )
+    base.update(kwargs)
+    return SimpleNamespace(**base)
+
+
+def test_infer_skips_existence_question_but_keeps_statements():
+    assert is_exercise_history_question(ASK_LAST_MONTH) is True
+    assert infer_exercise(ASK_LAST_MONTH) is None
+    assert infer_exercise("上个月骑行有记录吗") is None
+    assert is_exercise_history_question("有没有骑行记录？") is True
+    assert infer_exercise("有没有骑行记录？") is None
+    # 「怎么样」仍是问答，规则兜底本来就不会抽成打卡。
+    assert is_exercise_history_question(ASK_RECENT) is False
+    assert infer_exercise(ASK_RECENT) is None
+    assert is_exercise_history_question("没有运动，感觉怎么样") is False
+    items = infer_exercise("今天骑行20公里")
+    assert items is not None and items[0].activity == "骑车"
+    assert "20" in (items[0].distance_text or "")
+    assert infer_exercise("今天慢跑了40分钟")[0].activity == "跑步"
+    assert is_exercise_history_question("燃尽了") is False
+    assert infer_exercise("燃尽了") is None
+
+
+def test_health_context_lists_ride_distance_and_duration():
+    records = [
+        _rec(
+            created_at=_at_utc("2026-10-31", 5),
+            raw_text="距离79.44km，移动时间3:17:12",
+            exercise=[{
+                "activity": "骑车",
+                "duration_text": "3:17:12",
+                "distance_text": "79.44km",
+            }],
+        ),
+        _rec(
+            created_at=_at_utc("2026-10-17", 6),
+            raw_text="晨间骑行34.07公里",
+            exercise=[{
+                "activity": "骑车",
+                "distance_text": "34.07公里",
+                "measured_at": "2026-10-17",
+            }],
+        ),
+        _rec(
+            created_at=_at_utc("2026-10-11", 2),
+            raw_text=(
+                "[图片] 骑行记录：距离90.72km，移动时间3:05:35，"
+                "均速29.3km/h。"
+            ),
+            exercise=[{"activity": "运动"}],
+        ),
+        _rec(
+            created_at=_at_utc("2026-10-10", 8),
+            raw_text="户外骑行。距离89.15km，时间3:38:09。感觉不错",
+            exercise=[{
+                "activity": "骑车",
+                "duration_text": "3:38:09",
+                "distance_text": "89.15km",
+                "feeling": "感觉不错",
+            }],
+        ),
+        _rec(
+            created_at=_at_utc("2026-09-30", 2),
+            raw_text="我今天跑步了，3公里",
+            exercise=[{"activity": "跑步", "distance_text": "3公里"}],
+        ),
+        _rec(
+            created_at=_at_utc("2026-10-09", 1),
+            raw_text="[已撤销] 跑步",
+            exercise=[{"activity": "跑步", "distance_text": "5公里"}],
+        ),
+    ]
+    h = build_health_context(SimpleNamespace(), records, now=NOW)
+    blob = "\n".join(h["recent_exercise"])
+    timeline = "\n".join(h["recent_timeline"])
+    assert "79.44" in blob and "3:17:12" in blob
+    assert "34.07" in blob
+    assert "89.15" in blob and "3:38:09" in blob and "感觉不错" in blob
+    assert "90.72" in blob and "3:05:35" in blob
+    assert "29.3" not in blob
+    assert "2026-10-10（本月）" in blob
+    assert "2026-10-17（本月）" in blob
+    assert "2026-10-31（本月）" in blob
+    assert "2026-09-30（上个月）" in blob and "3公里" in blob
+    assert "5公里" not in blob
+    assert "79.44" in timeline
+    assert h["exercise_window"] == "截至2026-10-31的近90天"
+    assert "暂无其他运动记录" in h["note"]
+    card = build_profile_card(None, h)
+    card_blob = "\n".join(card["recent_exercise"])
+    assert "79.44" in card_blob and "34.07" in card_blob and "89.15" in card_blob
+    assert card["exercise_window"].startswith("截至2026-10-31")
+    assert "recent_exercise" in COMPOSER_SYSTEM
+    assert "暂无其他运动记录" in COMPOSER_SYSTEM
+    empty = build_health_context(SimpleNamespace(), [], now=NOW)
+    assert empty["recent_exercise"] == []
+
+
+def test_guard_replaces_false_empty_claim_with_timeline():
+    health = {
+        "as_of": "2026-10-31",
+        "exercise_window": "截至2026-10-31的近90天",
+        "recent_exercise": [
+            "2026-10-31（本月） 骑车 79.44km 3:17:12",
+            "2026-10-17（本月） 骑车 34.07公里",
+            "2026-10-10（本月） 骑车 89.15km 3:38:09",
+        ],
+    }
+    reply = guard_false_empty_exercise(
+        ASK_RECENT,
+        "您最近有一次明确记录的骑行。目前档案中暂无其他运动记录。",
+        health,
+    )
+    assert "暂无其他" not in reply
+    assert "79.44" in reply and "34.07" in reply and "89.15" in reply
+    assert "截至2026-10-31的近90天" in reply
+    kept = guard_false_empty_exercise(
+        ASK_RECENT,
+        "本月有三次骑行，包括 10 月 10 日 89.15km。",
+        health,
+    )
+    assert kept.startswith("本月有三次")
+    only_today = guard_false_empty_exercise(
+        ASK_RECENT,
+        "目前档案中暂无其他运动记录。",
+        {**health, "recent_exercise": [health["recent_exercise"][0]]},
+    )
+    assert "暂无其他运动记录" in only_today
+
+
+class _FakeKf:
+    def send_text(self, external_userid, open_kfid, content):
+        pass
+
+    def trans_service_state(self, *a, **k):
+        pass
+
+
+class _Stub:
+    def __init__(self, output):
+        self.output = output
+        self.calls = 0
+        self.contexts = []
+
+    def understand(self, message_batch, client_context, session_summary=""):
+        self.calls += 1
+        self.contexts.append(client_context)
+        return UnderstandResult(
+            output=self.output, parse_error=False, model="stub", raw="")
+
+
+def _pipe(monkeypatch, output):
+    workdir = tempfile.mkdtemp(prefix="t_ex_hist_", dir="/tmp")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{workdir}/t.db")
+    db.reset_for_tests()
+    db.init_db()
+    stub = _Stub(output)
+    pipe = KfPipeline(
+        kf=_FakeKf(), understander=stub,
+        cursor_store=CursorStore(Path(workdir) / "c.json"),
+    )
+    s = db.get_session()
+    try:
+        ClientRepository(s).set_consent(USER, KF, sm.CONSENT_VERSION)
+    finally:
+        s.close()
+    return pipe, stub
+
+
+def _save(raw: str, exercise: list[ExerciseItem], when: datetime) -> None:
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        rec = RecordRepository(s).save_input(
+            profile.id, raw, ExtractedData(exercise=exercise),
+            [], 0.9, None,
+        )
+        row = s.get(HealthRecord, rec.id)
+        row.created_at = when
+        s.commit()
+    finally:
+        s.close()
+
+
+def _seed_rides() -> None:
+    _save(
+        "距离89.15km，时间3:38:09",
+        [ExerciseItem(activity="骑车", distance_text="89.15km",
+                      duration_text="3:38:09", feeling="感觉不错")],
+        _at_utc("2026-10-10", 8).replace(tzinfo=None),
+    )
+    _save(
+        "晨间骑行34.07公里",
+        [ExerciseItem(activity="骑车", distance_text="34.07公里",
+                      measured_at="2026-10-17")],
+        _at_utc("2026-10-17", 6).replace(tzinfo=None),
+    )
+    _save(
+        "距离79.44km，移动时间3:17:12",
+        [ExerciseItem(activity="骑车", distance_text="79.44km",
+                      duration_text="3:17:12")],
+        datetime.now(UTC).replace(tzinfo=None),
+    )
+
+
+def _exercise_count() -> int:
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        n = 0
+        for rec in RecordRepository(s).list_for_client(profile.id):
+            n += len(rec.exercise or [])
+        return n
+    finally:
+        s.close()
+
+
+def _qa(draft: str) -> UnderstandingOutput:
+    return UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply=draft, risk_flags=["NONE"],
+        clarification_needed=False,
+    )
+
+
+def test_recent_exercise_qa_puts_rides_in_context_and_reply(monkeypatch):
+    pipe, stub = _pipe(monkeypatch, _qa(
+        "您最近有一次明确记录的骑行。目前档案中暂无其他运动记录。"))
+    _seed_rides()
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    seen = []
+
+    def _compose(payload):
+        seen.append(payload)
+        return "目前档案中暂无其他运动记录。"
+
+    monkeypatch.setattr("ai_platform.generate.composer.compose", _compose)
+    reply = pipe._reply([ASK_RECENT], KF, USER, "m-recent")
+    assert stub.calls == 1
+    blob = "\n".join(stub.contexts[0]["health"]["recent_exercise"])
+    assert "89.15" in blob and "34.07" in blob and "79.44" in blob
+    assert "3:38:09" in blob and "3:17:12" in blob
+    card = "\n".join(seen[0]["profile_card"]["recent_exercise"])
+    assert "89.15" in card and "34.07" in card and "79.44" in card
+    assert seen[0]["profile_card"]["exercise_window"]
+    assert "暂无其他" not in reply
+    assert "89.15" in reply and "34.07" in reply and "79.44" in reply
+    assert "近90天" in reply
+
+
+def test_last_month_question_stays_qa_and_skips_checkin(monkeypatch, caplog):
+    output = UnderstandingOutput(
+        intent="input",
+        extracted_data=ExtractedData(exercise=[
+            ExerciseItem(activity="骑车"),
+        ]),
+        draft_reply="已记下骑车～",
+        risk_flags=["NONE"],
+        clarification_needed=False,
+    )
+    pipe, stub = _pipe(monkeypatch, output)
+    _seed_rides()
+    before = _exercise_count()
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+    seen = []
+
+    def _compose(payload):
+        seen.append(payload)
+        return "按健康本把上个月和本月分开说。"
+
+    monkeypatch.setattr("ai_platform.generate.composer.compose", _compose)
+    caplog.set_level(logging.INFO, logger="pipeline")
+    reply = pipe._reply([ASK_LAST_MONTH], KF, USER, "m-last")
+    logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "pipeline")
+    assert "运动规则兜底" not in logs
+    assert "运动重复打卡拦截" not in logs
+    assert stub.calls == 1
+    assert seen, "应走终审合成，而不是打卡回执"
+    assert reply == "按健康本把上个月和本月分开说。"
+    assert _exercise_count() == before
+    card = "\n".join(seen[0]["profile_card"]["recent_exercise"])
+    assert "89.15" in card and "34.07" in card
+
+
+def test_duplicate_checkin_still_blocks_feeling_only(monkeypatch, caplog):
+    output = UnderstandingOutput(
+        intent="input",
+        extracted_data=ExtractedData(exercise=[
+            ExerciseItem(activity="骑车"),
+        ]),
+        draft_reply=(
+            "已记下今天的骑行记录：距离 79.44km。"
+            "感觉燃尽了啊，辛苦了！休息一下好好恢复，明天再骑也来得及，今天先到这里，别硬撑。"
+        ),
+        risk_flags=["NONE"],
+        clarification_needed=False,
+    )
+    pipe, _stub = _pipe(monkeypatch, output)
+    _seed_rides()
+    before = _exercise_count()
+    monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+    caplog.set_level(logging.INFO, logger="pipeline")
+    reply = pipe._reply(["燃尽了"], KF, USER, "m-burn")
+    logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "pipeline")
+    assert "运动重复打卡拦截" in logs
+    assert "运动规则兜底" not in logs
+    assert "燃尽了" in reply
+    assert "已记下" not in reply
+    assert _exercise_count() == before

@@ -65,6 +65,128 @@ def is_revoked_record(record) -> bool:
     return str(raw).startswith(REVOKED_MARK)
 
 
+_EXERCISE_CAP = 12
+# 只在结构化距离为空时，从这一条原文补公里。均速里的 km/h 不算距离。
+_RAW_DISTANCE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(?:km|公里|千米)(?!/)",
+    re.IGNORECASE,
+)
+_RAW_DURATION = re.compile(r"\d{1,2}:\d{2}:\d{2}")
+_RAW_RIDE = re.compile(r"骑车|骑行|单车|自行车")
+_DENY_OTHER_EXERCISE = re.compile(
+    r"(?:目前)?(?:档案(?:中|里)?)?暂无其他运动(?:记录)?"
+    r"|没有其他运动记录"
+    r"|无其他运动记录"
+    r"|没有别的运动记录"
+)
+_ASKS_EXERCISE = re.compile(r"运动|锻炼|骑行|骑车|跑步|健身")
+
+
+def _as_exercise_dict(item) -> dict:
+    if isinstance(item, dict):
+        return item
+    return {
+        "activity": getattr(item, "activity", None),
+        "duration_text": getattr(item, "duration_text", None),
+        "distance_text": getattr(item, "distance_text", None),
+        "feeling": getattr(item, "feeling", None),
+        "measured_at": getattr(item, "measured_at", None),
+    }
+
+
+def _month_label(day: str, today) -> str:
+    """行上的时间范围。本月 / 上个月用日历月，更早的写月份。"""
+    if not day or len(day) < 7 or day[4] != "-":
+        return ""
+    try:
+        year, month = int(day[:4]), int(day[5:7])
+    except ValueError:
+        return ""
+    if year == today.year and month == today.month:
+        return "本月"
+    prev = today.replace(day=1) - timedelta(days=1)
+    if year == prev.year and month == prev.month:
+        return "上个月"
+    if year == today.year:
+        return f"{month}月"
+    return f"{year}-{month:02d}"
+
+
+def _exercise_fact(item, raw: str = "", day: str = "") -> str | None:
+    """活动 + 距离/时长。字段空且这条原文里写了，才补进展示，不改库。"""
+    row = _as_exercise_dict(item)
+    act = str(row.get("activity") or "").strip()
+    blob = raw or ""
+    if act in ("", "运动") and _RAW_RIDE.search(blob):
+        act = "骑车"
+    if not act:
+        return None
+    dist = str(row.get("distance_text") or "").strip()
+    dur = str(row.get("duration_text") or "").strip()
+    if not dist and blob:
+        matched = _RAW_DISTANCE.search(blob)
+        if matched:
+            dist = re.sub(r"\s+", "", matched.group(0))
+    if not dur and blob:
+        matched = _RAW_DURATION.search(blob)
+        if matched:
+            dur = matched.group(0)
+    feel = str(row.get("feeling") or "").strip()
+    when = str(row.get("measured_at") or "").strip()
+    if when and day and (when == day or when.startswith(day)):
+        when = ""
+    head = " ".join(bit for bit in (act, dist, dur) if bit)
+    notes = "，".join(bit for bit in (when, feel) if bit)
+    if notes:
+        return f"{head}（{notes}）"
+    return head
+
+
+def _timeline_parts(parts: list[str], limit: int = 6) -> list[str]:
+    """一行有上限。运动被饮食挤出窗口时，至少留一条。"""
+    if len(parts) <= limit:
+        return parts
+    shown = list(parts[:limit])
+    if any(p.startswith("运动:") for p in shown):
+        return shown
+    for extra in parts[limit:]:
+        if extra.startswith("运动:"):
+            shown[-1] = extra
+            break
+    return shown
+
+
+def guard_false_empty_exercise(user_text: str, reply: str,
+                               health: dict | None) -> str:
+    """档案里已有更早的运动时，删掉「暂无其他运动记录」并补上这些行。
+
+    只改这一句假空档。其余措辞仍留给模型。
+    """
+    health = health or {}
+    rows = [
+        str(x).strip() for x in (health.get("recent_exercise") or [])
+        if str(x).strip()
+    ]
+    today = str(health.get("as_of") or "")
+    earlier = [row for row in rows if not (today and row.startswith(today))]
+    text = reply or ""
+    if not earlier or not _ASKS_EXERCISE.search(user_text or ""):
+        return text
+    if not _DENY_OTHER_EXERCISE.search(text):
+        return text
+    cleaned = _DENY_OTHER_EXERCISE.sub("", text)
+    cleaned = re.sub(r"[，,；;]{2,}", "，", cleaned)
+    cleaned = re.sub(r"。{2,}", "。", cleaned).strip(" ，,；; \n")
+    window = str(health.get("exercise_window") or "最近").strip()
+    # 触发条件是「还有更早的记录」；列出来时带上今天，避免只剩半条时间线。
+    fact = f"{window}的运动记录：{'；'.join(rows[:6])}。"
+    if not cleaned:
+        return fact
+    if not cleaned.endswith(("。", "！", "？", "…")):
+        cleaned += "。"
+    return f"{cleaned}{fact}"
+
+
 _MEAL_CN = {
     "breakfast": "早餐",
     "lunch": "午餐",
@@ -294,6 +416,7 @@ def build_health_context(profile, records: list, plan=None,
     by_type: dict[str, list[tuple[datetime, float]]] = defaultdict(list)
     bp_pairs: list[tuple[datetime, float, float]] = []
     recent_lines: list[str] = []
+    exercise_rows: list[tuple[datetime, str, str]] = []
     diet_items: list[str] = []
     diet_events: list[dict] = []
     newest_diet_at = None
@@ -357,19 +480,20 @@ def build_health_context(profile, records: list, plan=None,
             newest_diet_at = created
             parts.append(f"饮食:{fact['shown']}")
             diet_events.append({"day": day, **fact})
-        for e in (getattr(r, "exercise", None) or []):
-            act = (e.get("activity") or "").strip()
-            feel = (e.get("feeling") or "").strip()
-            when = (e.get("measured_at") or "").strip()
-            notes = "，".join(bit for bit in (when, feel) if bit)
-            if act and notes:
-                parts.append(f"运动:{act}（{notes}）")
-            elif act:
-                parts.append(f"运动:{act}")
+        ex_list = list(getattr(r, "exercise", None) or [])
+        raw_text = str(getattr(r, "raw_text", None) or "")
+        # 一条记录里多段运动时，原文里的公里对不上某一段，不拿来填。
+        raw_for_fill = raw_text if len(ex_list) == 1 else ""
+        for e in ex_list:
+            fact = _exercise_fact(e, raw_for_fill, day)
+            if not fact:
+                continue
+            parts.append(f"运动:{fact}")
+            exercise_rows.append((created, day, fact))
         if adh:
             parts.append(f"方案:{'已吃' if adh == 'yes' else ('未吃' if adh == 'no' else adh)}")
         if parts:
-            recent_lines.append(f"{day} " + "；".join(parts[:6]))
+            recent_lines.append(f"{day} " + "；".join(_timeline_parts(parts)))
 
     metrics_out = {}
     for t, series in by_type.items():
@@ -429,6 +553,15 @@ def build_health_context(profile, records: list, plan=None,
         cutoff = (today - timedelta(days=n - 1)).isoformat()
         return sum(1 for d in days_with_record if d >= cutoff)
 
+    exercise_rows.sort(key=lambda x: x[0], reverse=True)
+    recent_exercise: list[str] = []
+    for _created, day, fact in exercise_rows:
+        label = _month_label(day, today)
+        prefix = f"{day}（{label}）" if label else day
+        recent_exercise.append(f"{prefix} {fact}".strip())
+        if len(recent_exercise) >= _EXERCISE_CAP:
+            break
+
     open_meal = _open_meal_fact(recs, now)
     health = {
         "as_of": today.isoformat(),
@@ -453,6 +586,9 @@ def build_health_context(profile, records: list, plan=None,
         "open_meal": open_meal,
         # 最新在前，最多 18 条。旧实现 [:18] 留的是窗口里最早的几天。
         "recent_timeline": list(reversed(recent_lines[-18:])),
+        # 运动单独成列，避免被饮食行挤出时间线。新到旧，带日期和本月/上个月。
+        "recent_exercise": recent_exercise,
+        "exercise_window": f"截至{today.isoformat()}的近{window_days}天",
         "plan": {
             "title": plan_title,
             "window": plan_window,
@@ -466,6 +602,9 @@ def build_health_context(profile, records: list, plan=None,
             "（有菜名清单用清单，只有识图长描述时用短标签）。这是事实，不是建议。"
             "open_meal 只在最近一餐仍处于短窗口内时给出（record_id、foods、meal、age_minutes）；"
             "为 null 表示没有可补的那一餐，不要编一餐出来，也不要自己判断窗口过没过。"
+            "recent_exercise 是近窗运动，新到旧，每条有日期、本月或上个月、活动，"
+            "有距离或时长才写。问最近运动或某月有没有骑行时引用这些行并点明时间范围；"
+            "列表里已有更早记录时，不要说暂无其他运动记录。没写出的功率、爬升不要编。"
             "plan.title 是正在执行的补充方案名，不是已经完成的目标。"
             "today_adherence 只表示今天方案吃没吃（yes 已吃 / no 未吃 / unknown 还不清楚），不等于目标完成。"
         ),
