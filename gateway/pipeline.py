@@ -55,7 +55,7 @@ from shared.utils.clarify_followup import (
 from shared.utils.confirm_intent import (
     confirm_decision, explicit_confirm_combo, looks_like_question,
 )
-from shared.utils.exercise import infer_exercise
+from shared.utils.exercise import infer_exercise, is_exercise_history_question
 from shared.utils.meal_critique import (
     photo_auto_enabled, profile_focus_lines, rule_fallback_critique,
     wants_photo_analysis, wants_photo_auto,
@@ -3073,8 +3073,29 @@ class KfPipeline:
                 external_userid, _pl, plan_names, redline_now)
             if not adh_subject:
                 adh_subject = adherence_subject_name(None, _pl)
-            # 运动兜底：只看客户原文，不看 [图片] VL 描述（避免图里「骑车」误记）
-            if result.output is not None:
+            # 运动兜底：只看客户原文，不看 [图片] VL 描述（避免图里「骑车」误记）。
+            # 查历史（「上个月也没有骑行记录吗」）不是打卡：不抽、不改成 input、不进重复拦截。
+            if result.output is not None and is_exercise_history_question(
+                    user_text_only(texts)):
+                ex_data = result.output.extracted_data
+                if ex_data is not None and ex_data.exercise:
+                    ex_data.exercise = []
+                only_exercise_shaped = (
+                    ex_data is None
+                    or (
+                        not ex_data.metrics and not ex_data.diet
+                        and not ex_data.symptoms and ex_data.adherence is None
+                    )
+                )
+                if only_exercise_shaped and result.output.intent in (
+                        Intent.CHAT, Intent.INPUT):
+                    from shared.schemas.understanding import QaSubtype
+                    result.output.intent = Intent.QA
+                    if result.output.qa_subtype is None:
+                        result.output.qa_subtype = QaSubtype.LIFESTYLE
+                    result.output.clarification_needed = False
+                    result.output.clarification_question = None
+            elif result.output is not None:
                 ex_data = result.output.extracted_data
                 if not ex_data.exercise:
                     guessed_ex = infer_exercise(user_text_only(texts))
@@ -3419,6 +3440,9 @@ class KfPipeline:
                 from shared.utils.portrait import guard_portrait_reply
                 final_reply = guard_portrait_reply(
                     text, final_reply or "", locals().get("portrait"))
+                from shared.utils.health_context import guard_false_empty_exercise
+                final_reply = guard_false_empty_exercise(
+                    user_line, final_reply or "", locals().get("health"))
 
             # 发送策略：问答直出。挂顾问不再按 lifestyle/medical 整段暂缓。
             # needs_human、红线、点名转人工才进草稿。记录查询即使漏进模型也不暂缓。
