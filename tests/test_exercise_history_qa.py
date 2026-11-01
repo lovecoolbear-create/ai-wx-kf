@@ -54,9 +54,19 @@ def test_infer_skips_existence_question_but_keeps_statements():
     assert infer_exercise("上个月骑行有记录吗") is None
     assert is_exercise_history_question("有没有骑行记录？") is True
     assert infer_exercise("有没有骑行记录？") is None
-    # 「怎么样」仍是问答，规则兜底本来就不会抽成打卡。
-    assert is_exercise_history_question(ASK_RECENT) is False
+    # 「最近运动怎么样」是在问档案，模型若抽成运动也不能落成打卡。
+    assert is_exercise_history_question(ASK_RECENT) is True
     assert infer_exercise(ASK_RECENT) is None
+    for utterance in (
+        "我最近的骑行情况怎么样",
+        "上个月骑行怎么样",
+        "上次骑行呢",
+        "之前有骑行吗",
+        "帮我看看最近的骑行",
+        "骑行怎么样",
+    ):
+        assert is_exercise_history_question(utterance) is True, utterance
+        assert infer_exercise(utterance) is None, utterance
     assert is_exercise_history_question("没有运动，感觉怎么样") is False
     items = infer_exercise("今天骑行20公里")
     assert items is not None and items[0].activity == "骑车"
@@ -64,6 +74,11 @@ def test_infer_skips_existence_question_but_keeps_statements():
     assert infer_exercise("今天慢跑了40分钟")[0].activity == "跑步"
     assert is_exercise_history_question("燃尽了") is False
     assert infer_exercise("燃尽了") is None
+    # 带了量的回顾仍是在报这次，不是空问句。
+    assert is_exercise_history_question("我昨天骑车骑了八十多公里") is False
+    assert is_exercise_history_question("上个月骑车八十公里吗") is False
+    reported = infer_exercise("上个月骑车八十公里吗")
+    assert reported is not None and "公里" in (reported[0].distance_text or "")
 
 
 def test_health_context_lists_ride_distance_and_duration():
@@ -171,6 +186,56 @@ def test_guard_replaces_false_empty_claim_with_timeline():
         {**health, "recent_exercise": [health["recent_exercise"][0]]},
     )
     assert "暂无其他运动记录" in only_today
+    for false_claim in (
+        "目前档案中没有其他记录。",
+        "没有别的记录。",
+        "只有这一次骑行，79.44km。",
+        "只有刚记下的这一次。",
+        "没看到其他运动记录。",
+    ):
+        blocked = guard_false_empty_exercise(ASK_RECENT, false_claim, health)
+        assert "没有其他记录" not in blocked
+        assert "没有别的记录" not in blocked
+        assert "只有这一次" not in blocked
+        assert "没看到其他" not in blocked
+        assert "34.07" in blocked and "89.15" in blocked
+    diet_aside = guard_false_empty_exercise(
+        ASK_RECENT,
+        "饮食没有其他记录。运动这边 10 月 10 日有 89.15km。",
+        health,
+    )
+    assert diet_aside.startswith("饮食没有其他记录")
+    true_month = guard_false_empty_exercise(
+        ASK_LAST_MONTH,
+        "上个月没有骑行记录。本月有 79.44km 和 34.07。",
+        health,
+    )
+    assert true_month.startswith("上个月没有骑行记录")
+    with_sept = {
+        **health,
+        "recent_exercise": health["recent_exercise"] + [
+            "2026-09-20（上个月） 骑车 40km",
+        ],
+    }
+    false_month = guard_false_empty_exercise(
+        ASK_LAST_MONTH,
+        "上个月没有骑行记录。",
+        with_sept,
+    )
+    assert "没有骑行记录" not in false_month
+    assert "40km" in false_month and "79.44" in false_month
+    run_only = guard_false_empty_exercise(
+        ASK_LAST_MONTH,
+        "上个月没有骑行记录。",
+        {**health, "recent_exercise": ["2026-09-30（上个月） 跑步 3公里"]},
+    )
+    assert run_only == "上个月没有骑行记录。"
+    discomfort = guard_false_empty_exercise(
+        ASK_RECENT,
+        "上个月没有不舒服。本月骑了 79.44km 和 34.07。",
+        with_sept,
+    )
+    assert discomfort.startswith("上个月没有不舒服")
 
 
 class _FakeKf:
@@ -355,3 +420,57 @@ def test_duplicate_checkin_still_blocks_feeling_only(monkeypatch, caplog):
     assert "燃尽了" in reply
     assert "已记下" not in reply
     assert _exercise_count() == before
+
+
+def test_empty_record_phrasing_is_replaced_with_archive(monkeypatch):
+    pipe, _stub = _pipe(monkeypatch, _qa(
+        "您最近有一次明确记录的骑行。没有其他记录。"))
+    _seed_rides()
+    monkeypatch.setenv("COMPOSER_ENABLED", "true")
+
+    def _compose(_payload):
+        return "只有这一次骑行。目前档案中没有其他记录。"
+
+    monkeypatch.setattr("ai_platform.generate.composer.compose", _compose)
+    reply = pipe._reply([ASK_RECENT], KF, USER, "m-empty-phrase")
+    assert "没有其他记录" not in reply
+    assert "只有这一次" not in reply
+    assert "89.15" in reply and "34.07" in reply and "79.44" in reply
+
+
+def test_status_questions_do_not_write_exercise(monkeypatch, caplog):
+    utterances = (
+        ASK_RECENT,
+        "我最近的骑行情况怎么样",
+        "上个月骑行怎么样",
+        "上次骑行呢",
+        "帮我看看最近的骑行",
+    )
+    for i, utterance in enumerate(utterances):
+        output = UnderstandingOutput(
+            intent="input",
+            extracted_data=ExtractedData(exercise=[
+                ExerciseItem(activity="骑车"),
+            ]),
+            draft_reply="已记下骑车～",
+            risk_flags=["NONE"],
+            clarification_needed=False,
+        )
+        pipe, _stub = _pipe(monkeypatch, output)
+        _seed_rides()
+        before = _exercise_count()
+        monkeypatch.setenv("COMPOSER_ENABLED", "true")
+
+        def _compose(_payload, _utterance=utterance):
+            return f"按健康本回答：{_utterance}"
+
+        monkeypatch.setattr("ai_platform.generate.composer.compose", _compose)
+        caplog.clear()
+        caplog.set_level(logging.INFO, logger="pipeline")
+        reply = pipe._reply([utterance], KF, USER, f"m-status-{i}")
+        logs = "\n".join(
+            r.getMessage() for r in caplog.records if r.name == "pipeline")
+        assert "运动规则兜底" not in logs, utterance
+        assert "运动重复打卡拦截" not in logs, utterance
+        assert "已记下" not in reply, utterance
+        assert _exercise_count() == before, utterance

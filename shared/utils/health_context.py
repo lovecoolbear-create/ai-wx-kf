@@ -73,11 +73,28 @@ _RAW_DISTANCE = re.compile(
 )
 _RAW_DURATION = re.compile(r"\d{1,2}:\d{2}:\d{2}")
 _RAW_RIDE = re.compile(r"骑车|骑行|单车|自行车")
+# 没带「运动」的「没有其他记录」也算空档。饮食/用药那句前面有主语，不在这里删。
 _DENY_OTHER_EXERCISE = re.compile(
-    r"(?:目前)?(?:档案(?:中|里)?)?暂无其他运动(?:记录)?"
-    r"|没有其他运动记录"
-    r"|无其他运动记录"
-    r"|没有别的运动记录"
+    r"(?:目前|现在)?(?:档案(?:中|里|内)?)?"
+    r"(?:暂无|没有|无|未见|没看到|没找到)"
+    r"(?:其他|别的|更多|其余)(?:的)?"
+    r"(?:"
+    r"(?:运动|骑行|骑车|锻炼|跑步)(?:记录|数据)?"
+    r"|(?:记录|数据)"
+    r")"
+)
+_ONLY_THIS_EXERCISE = re.compile(
+    r"(?:目前|现在)?(?:档案(?:中|里|内)?)?"
+    r"(?:只(?:有|剩下)|就)"
+    r"(?:刚记下的|刚记录的|今天的|今天这)?"
+    r"这一(?:次|条|趟)"
+    r"(?:骑行|骑车|运动|记录)?"
+)
+_SCOPE_BEFORE = re.compile(
+    r"(?:上个月|这个月|本月|上月|今天|昨天|上周|这周)\s*$"
+)
+_NON_EXERCISE_PREFACE = re.compile(
+    r"(?:饮食|用餐|用药|药物|慢病|症状)\s*$"
 )
 _ASKS_EXERCISE = re.compile(r"运动|锻炼|骑行|骑车|跑步|健身")
 
@@ -156,11 +173,72 @@ def _timeline_parts(parts: list[str], limit: int = 6) -> list[str]:
     return shown
 
 
+def _scrub_unscoped(pattern: re.Pattern[str], text: str) -> tuple[str, bool]:
+    """删未限定到某月的空档说法。上个月/饮食开头的那句留给别的规则。"""
+    changed = False
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal changed
+        prev = text[max(0, match.start() - 8):match.start()]
+        if _SCOPE_BEFORE.search(prev) or _NON_EXERCISE_PREFACE.search(prev):
+            return match.group(0)
+        changed = True
+        return ""
+
+    return pattern.sub(repl, text), changed
+
+
+def _last_month_denial_false(sentence: str, user_text: str,
+                             last_rows: list[str]) -> bool:
+    """「上个月没有骑行」只有该月真有对得上的活动时才算假。"""
+    if "上个月" not in sentence and "上月" not in sentence:
+        return False
+    if not re.search(r"没有|也无|并无|没见", sentence):
+        return False
+    # 「上个月没有不舒服」不是在说运动档案是空的。
+    if not re.search(r"骑|跑|走|泳|运动|锻炼|健身|记录|打卡", sentence):
+        bare = re.sub(r"[。！？\s]", "", sentence)
+        if bare not in {"上个月没有", "上个月也没有", "上月没有", "上月也没有"}:
+            return False
+    if "骑" in sentence:
+        return any("骑" in row for row in last_rows)
+    if "跑" in sentence:
+        return any("跑" in row for row in last_rows)
+    if re.search(r"走路|散步|步行", sentence):
+        return any(re.search(r"走|散步", row) for row in last_rows)
+    # 没点活动：问的是骑行就只看骑行；问的是运动整体，有上个月的行即算假。
+    if "骑" in (user_text or "") and "运动" not in (user_text or ""):
+        return any("骑" in row for row in last_rows)
+    return True
+
+
+def _drop_false_month(user_text: str, text: str,
+                      rows: list[str]) -> tuple[str, bool]:
+    last = [row for row in rows if "上个月" in row]
+    if not last or not text:
+        return text, False
+    parts = re.findall(r"[^。！？\n]+[。！？\n]?", text)
+    if not parts:
+        return text, False
+    kept: list[str] = []
+    dropped = False
+    for part in parts:
+        if _last_month_denial_false(part, user_text, last):
+            dropped = True
+            continue
+        kept.append(part)
+    if not dropped:
+        return text, False
+    return "".join(kept).strip(), True
+
+
 def guard_false_empty_exercise(user_text: str, reply: str,
                                health: dict | None) -> str:
-    """档案里已有更早的运动时，删掉「暂无其他运动记录」并补上这些行。
+    """档案里已有更早的运动时，删掉空档说法并补上这些行。
 
-    只改这一句假空档。其余措辞仍留给模型。
+    空档包括「暂无其他运动记录」「没有其他记录」「只有这一次」。
+    只有当天一条时不动。上个月的否定句，该月对不上就不改。
+    只改这句假空档。其余措辞仍留给模型。
     """
     health = health or {}
     rows = [
@@ -170,15 +248,23 @@ def guard_false_empty_exercise(user_text: str, reply: str,
     today = str(health.get("as_of") or "")
     earlier = [row for row in rows if not (today and row.startswith(today))]
     text = reply or ""
-    if not earlier or not _ASKS_EXERCISE.search(user_text or ""):
+    if not rows or not _ASKS_EXERCISE.search(user_text or ""):
         return text
-    if not _DENY_OTHER_EXERCISE.search(text):
-        return text
-    cleaned = _DENY_OTHER_EXERCISE.sub("", text)
-    cleaned = re.sub(r"[，,；;]{2,}", "，", cleaned)
+    changed = False
+    if earlier:
+        text, hit = _scrub_unscoped(_DENY_OTHER_EXERCISE, text)
+        changed = changed or hit
+        text, hit = _scrub_unscoped(_ONLY_THIS_EXERCISE, text)
+        changed = changed or hit
+    text, hit = _drop_false_month(user_text, text, rows)
+    changed = changed or hit
+    if not changed:
+        return reply or ""
+    cleaned = re.sub(r"[，,；;]{2,}", "，", text)
+    cleaned = re.sub(r"[，,]\s*。", "。", cleaned)
     cleaned = re.sub(r"。{2,}", "。", cleaned).strip(" ，,；; \n")
     window = str(health.get("exercise_window") or "最近").strip()
-    # 触发条件是「还有更早的记录」；列出来时带上今天，避免只剩半条时间线。
+    # 触发条件是「还有更早的记录」或上个月被说空；列出来时带上今天。
     fact = f"{window}的运动记录：{'；'.join(rows[:6])}。"
     if not cleaned:
         return fact
@@ -604,7 +690,8 @@ def build_health_context(profile, records: list, plan=None,
             "为 null 表示没有可补的那一餐，不要编一餐出来，也不要自己判断窗口过没过。"
             "recent_exercise 是近窗运动，新到旧，每条有日期、本月或上个月、活动，"
             "有距离或时长才写。问最近运动或某月有没有骑行时引用这些行并点明时间范围；"
-            "列表里已有更早记录时，不要说暂无其他运动记录。没写出的功率、爬升不要编。"
+            "列表里已有更早记录时，不要说暂无其他运动记录、没有其他记录、"
+            "没有别的记录或只有这一次。没写出的功率、爬升不要编。"
             "plan.title 是正在执行的补充方案名，不是已经完成的目标。"
             "today_adherence 只表示今天方案吃没吃（yes 已吃 / no 未吃 / unknown 还不清楚），不等于目标完成。"
         ),
