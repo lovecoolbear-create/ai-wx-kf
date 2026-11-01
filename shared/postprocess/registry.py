@@ -217,6 +217,22 @@ REGISTRY: tuple[PostProcessor, ...] = (
         tests=("tests/test_composer.py",),
         added="2026-10",
     ),
+    PostProcessor(
+        name="guard_false_empty_exercise",
+        target="shared.utils.health_context:guard_false_empty_exercise",
+        stage="pipeline（发送前，画像守卫之后）",
+        purpose="档案里已有更早的运动时，删掉「暂无其他运动记录」「没有其他记录」"
+                "「只有这一次」，并补上这些行。上个月被说成没有、但该月对得上时同样改。",
+        trigger="客户原话在问运动或骑行，recent_exercise 里有不在 as_of 当天的行，"
+                "且回复命中空档说法。只有当天一条时不动。"
+                "饮食/用药开头的「没有其他记录」不动。该月没有对得上的活动时，上个月的否定句不动。",
+        call_sites=(
+            "gateway/pipeline.py:final_reply = guard_false_empty_exercise(",
+            "harness/composer_runner.py:reply = guard_false_empty_exercise(",
+        ),
+        tests=("tests/test_exercise_history_qa.py",),
+        added="2026-10-31",
+    ),
 )
 
 # 源码扫描时认作「后处理」的函数名前缀；新增同类函数须登记或列入 IGNORED

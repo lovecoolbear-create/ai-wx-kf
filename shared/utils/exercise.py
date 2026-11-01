@@ -2,7 +2,8 @@
 
 只提取类型 + 时长/距离原文，不做卡路里/心率区间估算。
 「运动建议 / 怎么锻炼」等求问句不抽，避免把咨询改成打卡。
-「有没有记录 / 上个月也没有骑行记录吗」是在查历史，同样不抽。
+「有没有记录 / 上个月也没有骑行记录吗 / 最近骑行怎么样 / 上次骑行呢」
+是在查历史，同样不抽。带了公里或时长的陈述仍是打卡。
 """
 from __future__ import annotations
 
@@ -45,26 +46,51 @@ _HISTORY_ASK = re.compile(
 _EXERCISE_TOPIC = re.compile(
     r"运动|锻炼|健身|骑行|骑车|跑步|游泳|走路|散步|徒步|瑜伽"
 )
+# 阿拉伯数字或中文数量都算「这次报了量」。问句里带了量仍是打卡。
 _NEW_EFFORT = re.compile(
-    r"\d+(?:\.\d+)?\s*(?:公里|km|千米|分钟|小时)",
+    r"(?:\d+(?:\.\d+)?|[一二三四五六七八九十百两半]+)\s*多?"
+    r"\s*(?:公里|km|千米|分钟|个?小时)"
+    r"|半个?小时|一个半小时",
     re.IGNORECASE,
 )
 # 「么」要躲开「什么 / 怎么样」里的那个字，避免把陈述句收成查历史。
 _QUESTION_MARK = re.compile(r"吗|？|\?|(?<![什怎])么")
+# 回头看已有记录，不是在报一次新的。
+_LOOKBACK = re.compile(
+    r"最近|近来|近期|上次|之前|以前|上个月|这个月|本月|上月|历史|情况|记录"
+)
+_STATUS_HOW = re.compile(r"怎么样|如何|咋样|怎样")
+_SOFT_Q = re.compile(r"呢|了没|了没有|有吗|有没有")
+_LOOKUP = re.compile(r"看看|看下|查一下|查查|回顾|有哪些|列一下|汇总")
+# 「骑行怎么样 / 运动情况怎么样」。不把「没有运动，感觉怎么样」收进来。
+_BARE_STATUS = re.compile(
+    r"(?:骑行|骑车|跑步|走路|散步|游泳|锻炼|健身|运动)"
+    r"(?:情况|记录)?怎么样"
+)
+_TOPIC_Q = re.compile(
+    r"(?:骑行|骑车|跑步|走路|散步|游泳|锻炼|健身|运动)"
+    r"(?:记录|情况)?(?:呢|吗)"
+)
 
 
 def is_exercise_history_question(text: str) -> bool:
-    """问运动记录在不在，不是在报一次新的运动。"""
+    """问运动记录在不在或最近怎么样，不是在报一次新的运动。"""
     t = (text or "").strip()
     if not t or len(t) > 80:
         return False
-    if not _QUESTION_MARK.search(t):
-        return False
     if _NEW_EFFORT.search(t):
         return False
-    if not _EXERCISE_TOPIC.search(t) or not _HISTORY_ASK.search(t):
+    if not _EXERCISE_TOPIC.search(t):
         return False
-    return True
+    if _QUESTION_MARK.search(t) and _HISTORY_ASK.search(t):
+        return True
+    if _LOOKBACK.search(t) and (
+            _STATUS_HOW.search(t) or _SOFT_Q.search(t)
+            or _QUESTION_MARK.search(t) or _LOOKUP.search(t)):
+        return True
+    if _BARE_STATUS.search(t) or _TOPIC_Q.search(t):
+        return True
+    return False
 
 
 def infer_exercise(text: str) -> Optional[list[ExerciseItem]]:

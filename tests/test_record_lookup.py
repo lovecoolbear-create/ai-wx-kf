@@ -486,7 +486,7 @@ def test_advice_seeking_is_not_a_pre_model_lookup(monkeypatch):
 
 def test_needs_human_prompt_names_cases_without_canned_replies():
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.21" in prompt.splitlines()[0]
+    assert "v1.1.22" in prompt.splitlines()[0]
     assert "改正在执行的方案" in prompt
     assert "读数持续变差" in prompt
     assert "这周血糖一直偏高怎么办" in prompt

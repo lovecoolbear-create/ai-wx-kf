@@ -28,6 +28,7 @@ from ai_platform.generate import composer as composer_mod
 from ai_platform.generate.generator import ReplyGenerator
 from ai_platform.safety_gate.gate import GateAction
 from shared.schemas.understanding import ExtractedData, Intent, QaSubtype, UnderstandingOutput
+from shared.utils.health_context import guard_false_empty_exercise
 from shared.utils.portrait import build_portrait_facts, guard_portrait_reply
 
 HERE = Path(__file__).resolve().parent
@@ -101,9 +102,11 @@ def run_case(case: dict, *, real: bool = False) -> CaseResult:
                 health=health, history=history)
     finally:
         composer_mod.compose = real_compose
-    # 与 pipeline 同序：发送前画像守卫
+    # 与 pipeline 同序：发送前画像守卫，再拦运动史空档
     portrait = build_portrait_facts(client, health)
     reply = guard_portrait_reply(case["user_text"], reply or "", portrait)
+    reply = guard_false_empty_exercise(
+        case["user_text"], reply or "", health)
 
     res = CaseResult(case["case_id"], True, reply, len(payloads))
     want_calls = case["expect_compose_called"].strip()

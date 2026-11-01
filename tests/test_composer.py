@@ -207,6 +207,34 @@ def test_payload_budget_truncation():
     assert len(cut["history"]) >= 1  # 至少保留 1 条
 
 
+def test_payload_budget_keeps_earlier_rides():
+    """超预算时先砍饮食和草稿，运动史各条都还在，不能只剩今天。"""
+    rides = [
+        "2026-10-31（本月） 骑车 79.44km",
+        "2026-10-17（本月） 骑车 34.07公里",
+        "2026-10-11（本月） 骑车 90.72km",
+        "2026-10-10（本月） 骑车 89.15km",
+    ]
+    payload = build_composer_payload(
+        user_text="我最近的运动情况怎么样",
+        history=[_msg("in", "x" * 1500) for _ in range(6)],
+        profile_card={
+            "portrait": "p" * 2000,
+            "recent_diet": ["d" * 400] * 6,
+            "diet_by_day": ["食" * 400] * 8,
+            "recent_exercise": rides,
+            "exercise_window": "截至2026-10-31的近90天",
+        },
+        reference_draft="r" * 4000,
+        gate_verdict={"action": "allow"},
+    )
+    cut = truncate_payload(payload, budget=6000)
+    assert len(json.dumps(cut, ensure_ascii=False)) <= 6000
+    kept = cut["profile_card"].get("recent_exercise")
+    assert kept == rides
+    assert cut["profile_card"].get("exercise_window") == "截至2026-10-31的近90天"
+
+
 def test_build_profile_card_compact():
     client = types.SimpleNamespace(
         tags=["血糖", "血压"], meds=["二甲双胍"])
