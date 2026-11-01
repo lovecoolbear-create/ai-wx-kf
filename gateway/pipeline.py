@@ -3074,7 +3074,8 @@ class KfPipeline:
             if not adh_subject:
                 adh_subject = adherence_subject_name(None, _pl)
             # 运动兜底：只看客户原文，不看 [图片] VL 描述（避免图里「骑车」误记）。
-            # 查历史（「上个月也没有骑行记录吗」）不是打卡：不抽、不改成 input、不进重复拦截。
+            # 查历史（「上个月也没有骑行记录吗」「上次骑行」「最近运动」）不是打卡：
+            # 不抽、不改成 input、不进重复拦截。没带语气词的回头看也走这里。
             if result.output is not None and is_exercise_history_question(
                     user_text_only(texts)):
                 ex_data = result.output.extracted_data
