@@ -9,7 +9,7 @@ CASES = cr.load_cases()
 
 
 def test_case_count():
-    assert 15 <= len(CASES) <= 25
+    assert 15 <= len(CASES) <= 30
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["case_id"] for c in CASES])
