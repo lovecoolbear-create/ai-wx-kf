@@ -40,6 +40,27 @@ def test_infer_skips_advice_questions():
     assert infer_exercise("运动计划怎么定") is None
 
 
+def test_infer_skips_bare_lookback_keeps_distance_statement():
+    """没带呢/吗/怎么样的「上次/最近 + 话题」是查历史，带公里或时长的陈述仍是打卡。"""
+    from shared.utils.exercise import is_exercise_history_question
+
+    for text in ("上次骑行", "最近骑行", "上次运动", "最近运动"):
+        assert is_exercise_history_question(text) is True, text
+        assert infer_exercise(text) is None, text
+    assert is_exercise_history_question("上次骑行呢") is True
+    assert is_exercise_history_question("最近骑行怎么样") is True
+    assert is_exercise_history_question("昨天骑了20公里") is False
+    assert is_exercise_history_question("上周骑行1小时") is False
+    assert is_exercise_history_question("最近骑行20公里") is False
+    hour = infer_exercise("上周骑行1小时")
+    assert hour is not None and hour[0].activity == "骑车"
+    assert hour[0].duration_text and "小时" in hour[0].duration_text
+    ride = infer_exercise("今天骑行20公里")
+    assert ride is not None and "20" in (ride[0].distance_text or "")
+    recent = infer_exercise("最近骑行20公里")
+    assert recent is not None and "20" in (recent[0].distance_text or "")
+
+
 def test_infer_generic_done_still_works():
     items = infer_exercise("我今天运动了40分钟")
     assert items is not None
