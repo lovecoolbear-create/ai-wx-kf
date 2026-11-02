@@ -36,10 +36,12 @@ from shared.schemas.understanding import AdherenceStatus, Intent
 from shared.utils.adherence import (
     ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY,
     PENDING_NAMESPACE, PENDING_TTL_SECONDS,
-    adherence_for_plan_context, adherence_receipt, adherence_subject_name,
-    food_diet_item,
+    adherence_for_plan_context, adherence_receipt, adherence_record_at,
+    adherence_span_receipt, adherence_subject_name,
+    dated_checkin_plan, food_diet_item,
     infer_skipped_meal, is_adherence_topic_change, is_meal_history,
-    is_meal_skip_report, pending_checkin, statement_checkin,
+    is_meal_skip_report, pending_checkin, reply_covers_day_facts,
+    statement_checkin, window_day_checkins,
 )
 from shared.utils.clarify_followup import (
     customer_sees_meal_critique, dialog_excerpt,
@@ -2154,6 +2156,34 @@ class KfPipeline:
 
     # ---------- 回复生成：档案读取 → 理解层 → 安全闸门 → 落库 ----------
 
+    def _write_dated_adherence(
+            self, records, client_id: int, raw_text: str, plan,
+            confidence: float, msgid: str) -> bool:
+        """按客户点名的日历日各写一条依从。这一天已经有记录则不覆盖。"""
+        from shared.schemas.understanding import ExtractedData
+        wrote = False
+        use_msgid = bool(msgid)
+        ordered = sorted(
+            plan,
+            key=lambda item: item.offset if item.offset is not None else 0,
+        )
+        for item in ordered:
+            offset = 0 if item.offset is None else item.offset
+            if records.adherence_on_beijing_offset(client_id, offset) is not None:
+                continue
+            records.save_input(
+                client_id=client_id,
+                raw_text=raw_text,
+                extracted=ExtractedData(adherence=item.status),
+                normalized_metrics=[],
+                confidence=confidence,
+                msgid=msgid if use_msgid else None,
+                created_at=adherence_record_at(offset),
+            )
+            use_msgid = False
+            wrote = True
+        return wrote
+
     def _apply_adherence_window(
             self, result, src: str, open_kfid: str, external_userid: str,
             plan, plan_names, redline_now: str | None) -> str:
@@ -2169,6 +2199,7 @@ class KfPipeline:
         from shared.utils.utterance_metrics import extract_explicit_metrics
         from shared.utils.utterance_safety import subject_is_self
 
+        self._adh_dated_plan = []
         if result is None or result.output is None:
             return ""
         ex = result.output.extracted_data
@@ -2215,11 +2246,27 @@ class KfPipeline:
 
         checkin = False
         if pending_open:
-            signal = pending_checkin(src, names, title)
-            ex.adherence = signal
-            checkin = signal is not None
-            if signal is not None:
-                # 模型常把「吃过了」当成含糊闲聊并标澄清；窗内短确认已认定，
+            # 窗开着才认「昨天的没吃 / 今天的吃了」。同一句里的两天都要留下，
+            # 不能因为后半句对上了「今天吃了」就丢掉「昨天没吃」。
+            days = window_day_checkins(src, names, title)
+            day_plan = dated_checkin_plan(days)
+            if days:
+                todayish = [item for item in days if item.offset in (None, 0)]
+                ex.adherence = (
+                    todayish[-1].status if todayish else days[-1].status)
+                checkin = True
+                if day_plan:
+                    self._adh_dated_plan = day_plan
+                    logger.info(
+                        "跨日打卡 %s -> %s",
+                        [(item.offset, item.status.value) for item in day_plan],
+                        external_userid[:8])
+            else:
+                signal = pending_checkin(src, names, title)
+                ex.adherence = signal
+                checkin = signal is not None
+            if checkin:
+                # 模型常把短确认当成含糊闲聊并标澄清；窗内已经认定，
                 # 清掉澄清标记，避免闸门再问「记饮食还是运动」。
                 result.output.clarification_needed = False
                 result.output.clarification_question = None
@@ -3068,9 +3115,11 @@ class KfPipeline:
                                 skipped.item if skipped else "?")
             # 饮食史仍不是方案打卡。打卡窗、食物宾语、窗外裸「吃了」在这里收紧。
             # 回执主语在关窗前取好；窗口已关或这轮不是打卡时，再向当前方案补一次。
+            self._adh_dated_plan = []
             adh_subject = self._apply_adherence_window(
                 result, user_text_only(texts) or text, open_kfid,
                 external_userid, _pl, plan_names, redline_now)
+            adh_dated_plan = list(getattr(self, "_adh_dated_plan", None) or [])
             if not adh_subject:
                 adh_subject = adherence_subject_name(None, _pl)
             # 运动兜底：只看客户原文，不看 [图片] VL 描述（避免图里「骑车」误记）。
@@ -3210,6 +3259,24 @@ class KfPipeline:
                 # 别人的餐即使理解层抽成了饮食，也不进当前档案
                 if third_party_meal and ex.diet:
                     ex.diet = []
+                restore_adh = None
+                if adh_dated_plan and ex.adherence is not None:
+                    # 昨天/前天按那个日历日写，今天另写。不要再走下面的「只记今天」。
+                    wrote_dated = self._write_dated_adherence(
+                        records, profile.id, text, adh_dated_plan,
+                        gate_result.confidence, msgid)
+                    only_adh = (not ex.metrics and not ex.diet
+                                and not ex.symptoms and not ex.exercise)
+                    if not wrote_dated and only_adh:
+                        reply = ADH_RECEIPT_ALREADY
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="adh_dup")
+                        logger.info("跨日依从都已记下 -> %s", external_userid[:8])
+                        return reply
+                    if wrote_dated:
+                        saved_claim_types.add("logged_adherence")
+                        restore_adh = ex.adherence
+                    ex.adherence = None
                 if (ex.adherence is not None
                         and records.today_adherence(profile.id) is not None):
                     only_adh = (not ex.metrics and not ex.diet
@@ -3256,7 +3323,8 @@ class KfPipeline:
                     records.save_input(
                         client_id=profile.id, raw_text=text, extracted=ex,
                         normalized_metrics=gate_result.normalized_metrics,
-                        confidence=gate_result.confidence, msgid=msgid,
+                        confidence=gate_result.confidence,
+                        msgid=None if restore_adh is not None else (msgid or None),
                     )
                     if ex.metrics or gate_result.normalized_metrics:
                         saved_claim_types.add("logged_metric")
@@ -3273,6 +3341,8 @@ class KfPipeline:
                         "打卡已落库 client=%s metrics=%d diet=%d exercise=%d",
                         external_userid[:8], len(ex.metrics), len(ex.diet),
                         len(ex.exercise))
+                if restore_adh is not None:
+                    ex.adherence = restore_adh
             if meal_append_ok:
                 saved_claim_types.add("logged_meal")
                 saved_claim_types.add("updated_meal")
@@ -3345,7 +3415,19 @@ class KfPipeline:
                 and not (saved_claim_types & {
                     "logged_metric", "logged_meal", "logged_exercise"})
             )
-            if (result.output is not None
+            _span_reply = ""
+            if (adh_dated_plan
+                    and "logged_adherence" in saved_claim_types
+                    and result.output is not None
+                    and result.output.extracted_data.adherence is not None):
+                # 哪几天记下了由代码决定。模型稿可以换说法，但不能只留今天或只留催办日。
+                _span_reply = adherence_span_receipt(adh_subject, adh_dated_plan)
+                if (not (final_reply or "").strip()
+                        or _generic_clarify
+                        or _only_adh_logged
+                        or not reply_covers_day_facts(final_reply, adh_dated_plan)):
+                    final_reply = _span_reply
+            elif (result.output is not None
                     and result.output.intent.value == "input"
                     and result.output.extracted_data.adherence is not None
                     and "logged_adherence" in saved_claim_types

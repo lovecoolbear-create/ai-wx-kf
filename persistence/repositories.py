@@ -716,11 +716,18 @@ class RecordRepository:
 
     def today_adherence(self, client_id: int) -> Optional[str]:
         """当日最新一条带依从标记的记录状态；无则 None"""
-        start = _beijing_today_start()
+        return self.adherence_on_beijing_offset(client_id, 0)
+
+    def adherence_on_beijing_offset(self, client_id: int, offset: int) -> Optional[str]:
+        """北京日历日（今天 + offset）上最新一条依从；没有则 None。"""
+        from datetime import timedelta
+        start = _beijing_today_start() + timedelta(days=offset)
+        end = start + timedelta(days=1)
         rec = self.s.scalar(
             select(HealthRecord)
             .where(HealthRecord.client_id == client_id,
                    HealthRecord.created_at >= start,
+                   HealthRecord.created_at < end,
                    HealthRecord.adherence.isnot(None))
             .order_by(HealthRecord.created_at.desc())
             .limit(1))
@@ -757,7 +764,8 @@ class RecordRepository:
                    msgid: Optional[str] = None,
                    ai_comment: Optional[str] = None,
                    ai_comment_status: Optional[str] = None,
-                   source: str = "auto") -> HealthRecord:
+                   source: str = "auto",
+                   created_at: Optional[datetime] = None) -> HealthRecord:
         """落库一条 input 打卡：结构化提取 + 代码侧归一化结果
 
         normalized_metrics 为 None 时（如 S17 体检报告确认落库，未经闸门归一化）
@@ -778,6 +786,9 @@ class RecordRepository:
         adh = getattr(extracted, "adherence", None)
         if adh is not None and hasattr(adh, "value"):
             adh = adh.value
+        stamp = created_at
+        if stamp is not None and stamp.tzinfo is not None:
+            stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
         rec = HealthRecord(
             client_id=client_id,
             msgid=msgid or None,
@@ -792,6 +803,8 @@ class RecordRepository:
             ai_comment_status=status,
             source=source,
         )
+        if stamp is not None:
+            rec.created_at = stamp
         self.s.add(rec)
         self.s.commit()
         return rec
