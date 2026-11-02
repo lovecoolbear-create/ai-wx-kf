@@ -4,10 +4,14 @@
 都不推断依从。宾语看结构（吃过前后的实词），不靠品牌词表。
 自由叙述的「今天没吃晚饭/早饭」是饮食事实。只有短确认（吃了/没吃）
 或明确补剂/方案语境，才推断 adherence。
+打卡窗开着时，短确认可以带「的」，也可以带昨天/前天/今天。
+同一句里点了两天就各记各的日历日，不能只留今天或只留催办日。
 """
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from shared.schemas.understanding import AdherenceStatus, DietItem, Meal
@@ -208,27 +212,54 @@ WINDOW_CUE = "现在回「吃了 / 吃过了 / 已吃」或「没吃 / 未吃」
 
 _CLAUSE_SPLIT = re.compile(r"[，,。！？!?；;\n]+")
 # 「吃了」起句，后面还剩实词才是食物宾语。语气词、问号收尾仍是短确认。
+# 「的」只跟在今天/昨天后面，避免「的吃了苹果」被当成食物。
 _ATE_HEAD = re.compile(
-    r"^(?:我们|咱们|我)?(?:今天|今日|昨天|前天)?(?:已经|按时)?吃了(.+)$"
+    r"^(?:我们|咱们|我)?(?:(?:今天|今日|昨天|前天|昨日)的?)?(?:已经|按时)?吃了(.+)$"
 )
 _PARTICLE_ONLY = re.compile(
     r"^[了啦啊呀哦噢哈吧呢吗么嘛！!。．?？~，,、\s]*$"
 )
 # 整句/整子句短确认。不要「吗」——「吃了吗」是在问，不是在报。
 # 长的说法放前面。人称、今天由前缀吃掉，避免「今天今天吃了」。
+# 「的」可有可无，但只贴在今天/今日上。昨天/前天不在这里认，
+# 否则窗外「昨天的没吃」会被当成方案短确认。
 _SHORT_YES_CLAUSE = re.compile(
-    r"^(?:我们|咱们|我)?(?:今天|今日)?"
+    r"^(?:我们|咱们|我)?(?:(?:今天|今日)的?)?"
     r"(?:已经|按时)?"
     r"(?:吃完了|吃过了|已吃|吃了|吃过|吃啦)"
     r"(?:啦|啊|呀|哦|噢)?[!！。.~…\s]*$"
 )
 _SHORT_NO_CLAUSE = re.compile(
-    r"^(?:我们|咱们|我)?(?:今天|今日)?"
+    r"^(?:我们|咱们|我)?(?:(?:今天|今日)的?)?"
     r"(?:已经)?"
     r"(?:我今天没吃过|还没有吃|没有吃过|还没吃过|今天没吃|忘记吃了|忘记吃|"
     r"没有吃|忘了吃|还没吃|没吃过|没按时吃|没按时|未吃|没吃)"
     r"(?:了|啦|啊|呀|哦|噢)?[!！。.~…\s]*$"
 )
+# 打卡窗开着时才用：昨天/前天/今天/今日，后面的「的」可有可无。
+# 前天放在昨天前面。每个子句单独全匹配，不能因为后半句「今天吃了」丢掉前半句。
+_DAY_WORD = r"(?P<day>前天|昨天|昨日|今天|今日)"
+_SHORT_YES_WINDOW = re.compile(
+    rf"^(?:我们|咱们|我)?(?:{_DAY_WORD}的?)?"
+    r"(?:已经|按时)?"
+    r"(?:吃完了|吃过了|已吃|吃了|吃过|吃啦)"
+    r"(?:啦|啊|呀|哦|噢)?[!！。.~…\s]*$"
+)
+_SHORT_NO_WINDOW = re.compile(
+    rf"^(?:我们|咱们|我)?(?:{_DAY_WORD}的?)?"
+    r"(?:已经)?"
+    r"(?:还没有吃|没有吃过|还没吃过|忘记吃了|忘记吃|"
+    r"没有吃|忘了吃|还没吃|没吃过|没按时吃|没按时|未吃|没吃)"
+    r"(?:了|啦|啊|呀|哦|噢)?[!！。.~…\s]*$"
+)
+_DAY_OFFSET = {
+    "前天": -2,
+    "昨天": -1,
+    "昨日": -1,
+    "今天": 0,
+    "今日": 0,
+}
+_OFFSET_LABEL = {0: "今天", -1: "昨天", -2: "前天"}
 _METRIC_TOPIC = re.compile(r"(血糖|血压|体重|心率|体温|公斤|千克|mmol|mmHg)")
 _DOSE_NOISE = re.compile(
     r"(?:[0-9一二两三几]+\s*)?(?:粒|片|颗|包|袋|次|勺|毫克|mg|g|克)"
@@ -398,14 +429,159 @@ def has_supplement_or_plan_context(
     return any(n in t for n in _context_names(plan_names, plan_title))
 
 
+@dataclass(frozen=True)
+class DayCheckin:
+    """一个短确认子句。offset 是相对北京今天的天数；None 表示没写哪一天。"""
+
+    offset: Optional[int]
+    status: AdherenceStatus
+
+
+def _match_window_clause(clause: str) -> Optional[DayCheckin]:
+    """窗内短确认。没吃优先。没写日子时 offset 为 None。"""
+    text = (clause or "").strip()
+    if not text:
+        return None
+    matched = _SHORT_NO_WINDOW.match(text)
+    status = AdherenceStatus.NO
+    if matched is None:
+        matched = _SHORT_YES_WINDOW.match(text)
+        status = AdherenceStatus.YES
+    if matched is None:
+        return None
+    word = matched.group("day")
+    offset = None if not word else _DAY_OFFSET[word]
+    return DayCheckin(offset, status)
+
+
+def _strip_plan_names(clause: str, names: list[str]) -> str:
+    text = clause
+    for name in sorted(names, key=len, reverse=True):
+        if name and len(name) >= 2:
+            text = text.replace(name, "")
+    return text.strip()
+
+
+def _collapse_day_checkins(found: list[DayCheckin]) -> list[DayCheckin]:
+    """同一天以后一句为准。有写明的日子时，没写日子的子句算今天，不能丢掉。"""
+    if not found:
+        return []
+    has_explicit = any(item.offset is not None for item in found)
+    normalized: list[DayCheckin] = []
+    for item in found:
+        if item.offset is None and has_explicit:
+            normalized.append(DayCheckin(0, item.status))
+        else:
+            normalized.append(item)
+    if not has_explicit:
+        statuses = {item.status for item in normalized}
+        if len(statuses) != 1:
+            return []
+        return [DayCheckin(None, normalized[-1].status)]
+    by_offset: dict[int, DayCheckin] = {}
+    order: list[int] = []
+    for item in normalized:
+        assert item.offset is not None
+        if item.offset not in by_offset:
+            order.append(item.offset)
+        by_offset[item.offset] = item
+    return [by_offset[key] for key in order]
+
+
+def window_day_checkins(text: str, plan_names=(), plan_title: str = "") -> list[DayCheckin]:
+    """打卡窗内按子句拆短确认。带不带「的」都认，昨天和今天各算各的。
+
+    窗外不要用这个结果落库。没开窗时「昨天的没吃」仍可能是在说吃饭。
+    """
+    if not text or not str(text).strip():
+        return []
+    if is_meal_history(text) or is_meal_skip_report(text):
+        return []
+    names = _context_names(plan_names, plan_title)
+    found: list[DayCheckin] = []
+    for clause in _split_clauses(text):
+        if _ate_object(clause):
+            continue
+        hit = _match_window_clause(clause)
+        if hit is None and names:
+            stripped = _strip_plan_names(clause, names)
+            if stripped and stripped != clause.strip() and not _ate_object(stripped):
+                hit = _match_window_clause(stripped)
+        if hit is not None:
+            found.append(hit)
+    return _collapse_day_checkins(found)
+
+
+def dated_checkin_plan(days: list[DayCheckin]) -> list[DayCheckin]:
+    """需要按日历日分别落库的计划。只有今天、或根本没写日子时返回空，走原来的当日写入。"""
+    if not days:
+        return []
+    if any(item.offset not in (None, 0) for item in days):
+        return list(days)
+    explicit = {item.offset for item in days if item.offset is not None}
+    if len(explicit) > 1:
+        return list(days)
+    return []
+
+
+def adherence_record_at(offset: int, now: Optional[datetime] = None) -> datetime:
+    """落在北京日历日（今天 + offset）上的 naive UTC。
+
+    今天用当前时刻。更早的日子用正午，避免卡在日界上被算进另一天。
+    """
+    if now is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+    elif now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
+    if offset == 0:
+        return now
+    bj = timezone(timedelta(hours=8))
+    midnight = now.replace(tzinfo=timezone.utc).astimezone(bj).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    target = midnight + timedelta(days=offset, hours=12)
+    return target.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def adherence_span_receipt(name: str, days: list[DayCheckin]) -> str:
+    """跨日回执。每一天都写明，不只留今天或只留催办日。"""
+    label = (name or "").strip() or _RECEIPT_NAME_FALLBACK
+    parts: list[str] = []
+    ordered = sorted(
+        days,
+        key=lambda item: item.offset if item.offset is not None else 0,
+    )
+    for item in ordered:
+        offset = 0 if item.offset is None else item.offset
+        word = _OFFSET_LABEL.get(offset, "今天")
+        state = "已吃" if item.status == AdherenceStatus.YES else "未吃"
+        parts.append(f"{word}{label}{state}")
+    return "已记下：" + "，".join(parts)
+
+
+def reply_covers_day_facts(reply: str, days: list[DayCheckin]) -> bool:
+    """模型稿若漏了其中一天，就不能拿来当回执。"""
+    text = reply or ""
+    for item in days:
+        offset = 0 if item.offset is None else item.offset
+        word = _OFFSET_LABEL.get(offset, "")
+        if not word or word not in text:
+            return False
+    return True
+
+
 def statement_checkin(text: str) -> Optional[AdherenceStatus]:
-    """整句或标点切开的子句是短确认。子串「吃了」不算。没吃优先。"""
+    """整句或标点切开的子句是短确认。子串「吃了」不算。没吃优先。
+
+    今天/今日可以带「的」。昨天/前天不在这里认。
+    同一句里还有这类日子时，不能只返回另一子句的是或否。
+    """
     if not text or not str(text).strip():
         return None
     if is_meal_history(text) or is_meal_skip_report(text):
         return None
     saw_yes = False
     saw_no = False
+    saw_other_day = False
     for clause in _split_clauses(text):
         if _ate_object(clause):
             continue
@@ -413,6 +589,10 @@ def statement_checkin(text: str) -> Optional[AdherenceStatus]:
             saw_no = True
         elif _SHORT_YES_CLAUSE.match(clause):
             saw_yes = True
+        elif _match_window_clause(clause) is not None:
+            saw_other_day = True
+    if saw_other_day:
+        return None
     if saw_no and not saw_yes:
         return AdherenceStatus.NO
     if saw_yes and not saw_no:
@@ -421,14 +601,22 @@ def statement_checkin(text: str) -> Optional[AdherenceStatus]:
 
 
 def pending_checkin(text: str, plan_names=(), plan_title: str = "") -> Optional[AdherenceStatus]:
-    """打卡窗内只认：短确认、或补剂/方案名语境。不用宽子串。"""
+    """打卡窗内只认：短确认、或补剂/方案名语境。不用宽子串。
+
+    同一句写了两天时这里返回 None。落哪几天由 window_day_checkins 决定，
+    不能收成单独的今天或单独的没吃。
+    """
     if not text or not str(text).strip():
         return None
     if is_meal_history(text) or is_meal_skip_report(text):
         return None
-    short = statement_checkin(text)
-    if short is not None:
-        return short
+    days = window_day_checkins(text, plan_names, plan_title)
+    if days:
+        statuses = {item.status for item in days}
+        offsets = {item.offset for item in days}
+        if len(statuses) == 1 and len(offsets) == 1:
+            return next(iter(statuses))
+        return None
     if not has_supplement_or_plan_context(text, plan_names, plan_title):
         return None
     if ate_food_item(text, plan_names, plan_title):
@@ -454,6 +642,8 @@ def is_adherence_topic_change(
         text: str, *, has_log: bool = False,
         plan_names=(), plan_title: str = "") -> bool:
     """没有打卡信号时，这轮已经明显在说饮食、指标或另一件事。"""
+    if window_day_checkins(text, plan_names, plan_title):
+        return False
     if statement_checkin(text) is not None:
         return False
     if pending_checkin(text, plan_names, plan_title) is not None:

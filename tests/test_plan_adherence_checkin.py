@@ -32,8 +32,8 @@ from shared.utils.adherence import (
     ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY,
     PENDING_NAMESPACE, PENDING_TTL_SECONDS, WINDOW_CUE,
     adherence_menu_clicks, adherence_menu_head, adherence_receipt,
-    adherence_subject_name, ate_food_item,
-    infer_adherence, pending_checkin, statement_checkin,
+    adherence_span_receipt, adherence_subject_name, ate_food_item,
+    infer_adherence, pending_checkin, statement_checkin, window_day_checkins,
 )
 from workbench.routes import create_workbench_router
 
@@ -597,4 +597,185 @@ def test_pending_chila_is_yes(monkeypatch):
     reply = _reply(pipe, "吃啦", "t-chila")
     assert _adh(_records()) == ["yes"]
     assert reply == "已记下：今天鱼油已吃"
+
+
+def _bj_day(dt):
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone(timedelta(hours=8))).date()
+
+
+def _adh_by_day(rows):
+    out = {}
+    for row in rows:
+        if not row.adherence:
+            continue
+        out[_bj_day(row.created_at)] = row.adherence
+    return out
+
+
+def _clarify_output(intent=Intent.INPUT, adherence=None, draft=""):
+    """复现 2026-11-02：模型没抽出依从，闸门置信度 0.65 要澄清。"""
+    return UnderstandingOutput(
+        intent=intent,
+        extracted_data=ExtractedData(adherence=adherence),
+        draft_reply=draft,
+        clarification_needed=True,
+        clarification_question=(
+            "想跟您确认一下：您是要记饮食、运动或身体指标，"
+            "还是有营养/生活方式方面的问题？直接回一句，我按您的意思处理～"
+        ),
+    )
+
+
+def test_optional_de_and_cross_day_clauses_stay_independent():
+    """「的」不能让短确认落空；后半句今天吃了不能吃掉昨天没吃。"""
+    assert statement_checkin("吃了") == AdherenceStatus.YES
+    assert statement_checkin("没吃") == AdherenceStatus.NO
+    assert statement_checkin("今天的吃了") == AdherenceStatus.YES
+    assert statement_checkin("今天的没吃") == AdherenceStatus.NO
+    assert statement_checkin("昨天的没吃") is None
+    assert statement_checkin("前天的没吃") is None
+    assert statement_checkin("昨天没吃，今天吃了") is None
+    assert statement_checkin("昨天的没吃，今天的吃了") is None
+    assert pending_checkin("今天的吃了") == AdherenceStatus.YES
+    assert pending_checkin("昨天的没吃") == AdherenceStatus.NO
+    assert pending_checkin("前天没吃") == AdherenceStatus.NO
+    assert pending_checkin("昨天没吃，今天吃了") is None
+    assert pending_checkin("昨天的没吃，今天的吃了") is None
+    assert pending_checkin("吃了") == AdherenceStatus.YES
+    assert pending_checkin("没吃") == AdherenceStatus.NO
+
+    def pairs(text, names=()):
+        return [(item.offset, item.status) for item in window_day_checkins(
+            text, plan_names=names)]
+
+    both = [(-1, AdherenceStatus.NO), (0, AdherenceStatus.YES)]
+    assert pairs("昨天的没吃，今天的吃了") == both
+    assert pairs("昨天没吃，今天吃了") == both
+    assert pairs("今天的吃了，昨天的没吃") == [
+        (0, AdherenceStatus.YES), (-1, AdherenceStatus.NO)]
+    assert pairs("今天的吃了") == [(0, AdherenceStatus.YES)]
+    assert pairs("吃了") == [(None, AdherenceStatus.YES)]
+    assert pairs("没吃") == [(None, AdherenceStatus.NO)]
+    assert pairs("前天的没吃") == [(-2, AdherenceStatus.NO)]
+    assert pairs("我昨天的没吃") == [(-1, AdherenceStatus.NO)]
+    assert pairs("鱼油昨天没吃，今天吃了", ["鱼油"]) == both
+    assert pairs("吃了苹果") == []
+    assert pairs("今天的吃了苹果") == []
+    assert ate_food_item("今天的吃了苹果") == "苹果"
+    assert statement_checkin("今日的吃了") == AdherenceStatus.YES
+    assert pairs("昨日的没吃，今日的吃了") == both
+    assert pairs("我昨天没吃晚饭") == []
+    assert pairs("昨天吃过肯德基") == []
+    days = window_day_checkins("今天的吃了，昨天的没吃")
+    assert adherence_span_receipt("鱼油", days) == "已记下：昨天鱼油未吃，今天鱼油已吃"
+
+
+def test_pending_cross_day_with_de_writes_both_and_closes(monkeypatch):
+    """2026-11-02 大熊：窗还开着，『昨天的没吃，今天的吃了』要记两天，不能再追问。"""
+    pipe, stub, _kf = _setup(monkeypatch, _clarify_output(
+        draft="今天吃了。"))
+    _open_window(pipe)
+    reply = _reply(pipe, "昨天的没吃，今天的吃了", "t-cross-de")
+    assert stub.calls == 1
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    rows = _records()
+    assert len([r for r in rows if r.adherence]) == 2
+    assert _adh_by_day(rows) == {today - timedelta(days=1): "no", today: "yes"}
+    assert reply == "已记下：昨天鱼油未吃，今天鱼油已吃"
+    assert "想跟您确认一下" not in reply
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_pending_cross_day_without_de_does_not_drop_yesterday(monkeypatch):
+    pipe, _stub, _kf = _setup(monkeypatch, _clarify_output())
+    _open_window(pipe)
+    reply = _reply(pipe, "昨天没吃，今天吃了", "t-cross")
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    rows = _records()
+    assert len([r for r in rows if r.adherence]) == 2
+    assert _adh_by_day(rows) == {
+        today - timedelta(days=1): "no", today: "yes"}
+    assert reply == "已记下：昨天鱼油未吃，今天鱼油已吃"
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_pending_today_de_is_single_today_yes(monkeypatch):
+    pipe, _stub, _kf = _setup(monkeypatch, _clarify_output())
+    _open_window(pipe)
+    reply = _reply(pipe, "今天的吃了", "t-today-de")
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    assert _adh_by_day(_records()) == {today: "yes"}
+    assert reply == "已记下：今天鱼油已吃"
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_pending_yesterday_de_writes_that_day_only(monkeypatch):
+    pipe, _stub, _kf = _setup(monkeypatch, _clarify_output())
+    _open_window(pipe)
+    reply = _reply(pipe, "昨天的没吃", "t-y-de")
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    assert _adh_by_day(_records()) == {today - timedelta(days=1): "no"}
+    assert reply == "已记下：昨天鱼油未吃"
+    assert "今天" not in reply
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_outside_window_yesterday_de_not_swallowed(monkeypatch):
+    """窗外、句里没有方案名：不能把『昨天的没吃』当成方案短确认。"""
+    out = _clarify_output(
+        adherence=AdherenceStatus.NO, draft="您是说哪一餐没吃？")
+    pipe, _stub, _kf = _setup(monkeypatch, out)
+    reply = _reply(pipe, "昨天的没吃", "out-yde")
+    assert _adh(_records()) == []
+    assert sm.NO_PLAN_GUIDE not in reply
+    assert "鱼油未吃" not in reply
+
+    pipe, _stub, _kf = _setup(monkeypatch, out, with_plan=False)
+    reply = _reply(pipe, "昨天的没吃", "out-yde-np")
+    assert _records() == []
+    assert reply != sm.NO_PLAN_GUIDE
+
+
+def test_outside_window_cross_day_does_not_write_only_today(monkeypatch):
+    out = _clarify_output(
+        adherence=AdherenceStatus.YES, draft="已记下今天吃了。")
+    pipe, _stub, _kf = _setup(monkeypatch, out)
+    reply = _reply(pipe, "昨天没吃，今天吃了", "out-cross")
+    assert _adh(_records()) == []
+    assert "鱼油已吃" not in reply
+    assert "鱼油未吃" not in reply
+
+    pipe, _stub, _kf = _setup(monkeypatch, out, with_plan=False)
+    reply = _reply(pipe, "昨天的没吃，今天的吃了", "out-cross-np")
+    assert reply != sm.NO_PLAN_GUIDE
+    assert _records() == []
+
+
+def test_skip_meal_and_diet_history_not_checkin_inside_window(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="晚饭空着的话，可以先垫一点。",
+    )
+    pipe, _stub, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    reply = _reply(pipe, "我昨天没吃晚饭", "skip-y")
+    assert _adh(_records()) == []
+    assert "鱼油" not in reply
+
+    out = UnderstandingOutput(
+        intent=Intent.QA,
+        extracted_data=ExtractedData(adherence=AdherenceStatus.NO),
+        draft_reply="这周的记录里没有这一项。",
+    )
+    pipe, _stub, _kf = _setup(monkeypatch, out)
+    _open_window(pipe)
+    reply = _reply(pipe, "昨天吃过肯德基", "kfc-y")
+    assert _adh(_records()) == []
+    assert "鱼油未吃" not in reply
+    assert sm.NO_PLAN_GUIDE not in reply
 
