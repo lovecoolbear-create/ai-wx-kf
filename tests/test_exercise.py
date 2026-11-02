@@ -103,6 +103,56 @@ def test_infer_skips_bare_calendar_lookback_keeps_checkin():
     assert yesterday is not None and yesterday[0].activity == "骑车"
 
 
+def test_infer_skips_bare_current_and_next_calendar_keeps_checkin():
+    """没带语气词的「本周/这周/下个月 + 话题」是查历史。
+
+    带公里或时长、句尾完成态、中间「开始」、星期几仍是打卡。
+    """
+    from shared.utils.exercise import is_exercise_history_question
+
+    for text in (
+        "本周骑行",
+        "这周运动",
+        "这个星期骑行",
+        "这个礼拜跑步",
+        "本星期运动",
+        "下个月骑行",
+        "下一月运动",
+        "下月骑行",
+        "问下本周骑行",
+        "本周的骑行",
+        "下个月骑行情况",
+        "我这周跑步",
+    ):
+        assert is_exercise_history_question(text) is True, text
+        assert infer_exercise(text) is None, text
+    assert is_exercise_history_question("本周骑行怎么样") is True
+    assert is_exercise_history_question("下个月骑行呢") is True
+    assert is_exercise_history_question("本周骑行20公里") is False
+    assert is_exercise_history_question("这周骑行1小时") is False
+    assert is_exercise_history_question("下个月骑行了") is False
+    assert is_exercise_history_question("本周开始骑行") is False
+    assert is_exercise_history_question("本周日骑行") is False
+    km = infer_exercise("本周骑行20公里")
+    assert km is not None and km[0].activity == "骑车"
+    assert "20" in (km[0].distance_text or "")
+    hour = infer_exercise("这周骑行1小时")
+    assert hour is not None and "小时" in (hour[0].duration_text or "")
+    done = infer_exercise("下个月骑行了")
+    assert done is not None and done[0].activity == "骑车"
+    started = infer_exercise("本周开始骑行")
+    assert started is not None and started[0].activity == "骑车"
+    weekday = infer_exercise("本周日骑行")
+    assert weekday is not None and weekday[0].activity == "骑车"
+    # #79 的上个月/上周/这个月不被这次窗口改掉。
+    assert is_exercise_history_question("上个月骑行") is True
+    assert infer_exercise("上个月骑行") is None
+    assert is_exercise_history_question("上周运动") is True
+    assert infer_exercise("上周运动") is None
+    assert is_exercise_history_question("上个月骑行了") is False
+    assert infer_exercise("上个月骑行了")[0].activity == "骑车"
+
+
 def test_infer_generic_done_still_works():
     items = infer_exercise("我今天运动了40分钟")
     assert items is not None

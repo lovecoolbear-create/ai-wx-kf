@@ -154,6 +154,43 @@ _BARE_CALENDAR_LOOKBACK = (
 )
 
 
+# 本周/这周/下个月 + 话题。没带呢/吗/怎么样。近义说法和轻前缀算同一类。
+_BARE_CURRENT_NEXT_CALENDAR = (
+    "本周骑行",
+    "这周运动",
+    "这个星期骑行",
+    "这个礼拜跑步",
+    "本星期运动",
+    "下个月骑行",
+    "下一月运动",
+    "下月骑行",
+    "本周的骑行",
+    "这周的运动",
+    "下个月的骑行",
+    "下月的运动",
+    "本周骑行情况",
+    "这周运动记录",
+    "下个月骑行的情况",
+    "下一月运动记录",
+    "下个月那次骑行",
+    "我本周骑行",
+    "我这周运动",
+    "咱们下个月骑行",
+    "问下本周骑行",
+    "问下这周运动",
+    "说说下个月骑行",
+    "嗯本星期骑行",
+    "这个星期游泳",
+    "这个礼拜健身",
+    "本周走路",
+    "下月跑步",
+    "下一月骑车",
+    "这个礼拜的骑行",
+    "「本周骑行」",
+    "下个月骑行。",
+)
+
+
 def test_bare_lookback_is_history_not_checkin():
     for utterance in _BARE_LOOKBACK:
         assert is_exercise_history_question(utterance) is True, utterance
@@ -912,6 +949,219 @@ def test_calendar_distance_and_completion_still_check_in(monkeypatch, caplog):
         caplog.clear()
         caplog.set_level(logging.INFO, logger="pipeline")
         reply = pipe._reply([utterance], KF, USER, f"m-cal-done-{i}")
+        logs = "\n".join(
+            r.getMessage() for r in caplog.records if r.name == "pipeline")
+        assert "运动规则兜底" in logs, utterance
+        assert "已记下" in reply, utterance
+        assert _exercise_count() == before + 1, utterance
+
+
+def test_bare_current_next_calendar_is_history_not_checkin():
+    for utterance in _BARE_CURRENT_NEXT_CALENDAR:
+        assert is_exercise_history_question(utterance) is True, utterance
+        assert infer_exercise(utterance) is None, utterance
+    for utterance in (
+        "本周骑行怎么样",
+        "这周骑行呢",
+        "下个月运动吗",
+        "下月骑行如何",
+        "这个星期骑行怎么样",
+        "帮我看看本周的骑行",
+        "下个月骑行了吗",
+    ):
+        assert is_exercise_history_question(utterance) is True, utterance
+        assert infer_exercise(utterance) is None, utterance
+    # 距离、时长压过本周/下个月。
+    assert is_exercise_history_question("本周骑行20公里") is False
+    assert is_exercise_history_question("这周骑行1小时") is False
+    assert is_exercise_history_question("下个月骑行20公里") is False
+    assert is_exercise_history_question("下月运动了40分钟") is False
+    week_km = infer_exercise("本周骑行20公里")
+    assert week_km is not None and week_km[0].activity == "骑车"
+    assert "20" in (week_km[0].distance_text or "")
+    hour = infer_exercise("这周骑行1小时")
+    assert hour is not None and hour[0].activity == "骑车"
+    assert "小时" in (hour[0].duration_text or "")
+    # 完成态、开始、星期几，仍是打卡，不是空问句。
+    assert is_exercise_history_question("下个月骑行了") is False
+    assert infer_exercise("下个月骑行了")[0].activity == "骑车"
+    assert is_exercise_history_question("本周运动了") is False
+    assert infer_exercise("本周运动了")[0].activity == "运动"
+    assert is_exercise_history_question("本周开始骑行") is False
+    assert infer_exercise("本周开始骑行")[0].activity == "骑车"
+    assert is_exercise_history_question("下个月开始跑步") is False
+    assert infer_exercise("下个月开始跑步")[0].activity == "跑步"
+    assert is_exercise_history_question("本周日骑行") is False
+    assert infer_exercise("本周日骑行")[0].activity == "骑车"
+    assert is_exercise_history_question("本星期天骑行") is False
+    assert infer_exercise("本星期天骑行")[0].activity == "骑车"
+    assert is_exercise_history_question("这个星期天骑行") is False
+    assert infer_exercise("这个星期天骑行")[0].activity == "骑车"
+    assert is_exercise_history_question("这个礼拜天骑行") is False
+    assert infer_exercise("这个礼拜天骑行")[0].activity == "骑车"
+    assert is_exercise_history_question("昨天骑行") is False
+    assert infer_exercise("昨天骑行")[0].activity == "骑车"
+    assert is_exercise_history_question("今天骑行") is False
+    # #78/#79 不被这次窗口改掉。
+    assert is_exercise_history_question("上次骑行") is True
+    assert infer_exercise("上次骑行") is None
+    assert is_exercise_history_question("最近运动") is True
+    assert infer_exercise("最近运动") is None
+    assert is_exercise_history_question("上个月骑行") is True
+    assert infer_exercise("上个月骑行") is None
+    assert is_exercise_history_question("上周运动") is True
+    assert infer_exercise("上周运动") is None
+    assert is_exercise_history_question("这个月运动") is True
+    assert infer_exercise("这个月运动") is None
+    assert is_exercise_history_question("上个月骑行了") is False
+    assert infer_exercise("上个月骑行了")[0].activity == "骑车"
+    assert is_exercise_history_question("上周开始骑行") is False
+    assert infer_exercise("上周开始骑行")[0].activity == "骑车"
+    assert is_exercise_history_question("上周日骑行") is False
+    assert infer_exercise("上周日骑行")[0].activity == "骑车"
+    assert is_exercise_history_question("最近骑行了") is False
+    assert infer_exercise("最近骑行了")[0].activity == "骑车"
+    assert is_exercise_history_question("最近开始骑行") is False
+    assert infer_exercise("最近骑行20公里")[0].activity == "骑车"
+
+
+def test_bare_current_next_calendar_does_not_check_in(monkeypatch, caplog):
+    """模型抽成运动，或规则兜底看见「本周骑行」「下个月骑行」，都不写档案。"""
+    utterances = (
+        "本周骑行",
+        "这周运动",
+        "这个星期骑行",
+        "这个礼拜跑步",
+        "本星期运动",
+        "下个月骑行",
+        "下月骑行",
+        "问下本周骑行",
+        "下个月骑行怎么样",
+    )
+    for i, utterance in enumerate(utterances):
+        output = UnderstandingOutput(
+            intent="input",
+            extracted_data=ExtractedData(exercise=[
+                ExerciseItem(activity="骑车"),
+            ]),
+            draft_reply="已记下骑车～",
+            risk_flags=["NONE"],
+            clarification_needed=False,
+        )
+        pipe, _stub = _pipe(monkeypatch, output)
+        _seed_rides()
+        before = _exercise_count()
+        monkeypatch.setenv("COMPOSER_ENABLED", "true")
+
+        def _compose(_payload, _utterance=utterance):
+            return f"按健康本回答：{_utterance}"
+
+        monkeypatch.setattr("ai_platform.generate.composer.compose", _compose)
+        caplog.clear()
+        caplog.set_level(logging.INFO, logger="pipeline")
+        reply = pipe._reply([utterance], KF, USER, f"m-near-{i}")
+        logs = "\n".join(
+            r.getMessage() for r in caplog.records if r.name == "pipeline")
+        assert "运动规则兜底" not in logs, utterance
+        assert "运动重复打卡拦截" not in logs, utterance
+        assert "已记下" not in reply, utterance
+        assert _exercise_count() == before, utterance
+
+    for i, utterance in enumerate((
+            "本周骑行", "这周运动", "下个月骑行", "这个星期骑行")):
+        output = UnderstandingOutput(
+            intent="chat",
+            extracted_data=ExtractedData(),
+            draft_reply="想聊聊运动",
+            risk_flags=["NONE"],
+            clarification_needed=False,
+        )
+        pipe, _stub = _pipe(monkeypatch, output)
+        _seed_rides()
+        before = _exercise_count()
+        monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+        caplog.clear()
+        caplog.set_level(logging.INFO, logger="pipeline")
+        pipe._reply([utterance], KF, USER, f"m-near-fallback-{i}")
+        logs = "\n".join(
+            r.getMessage() for r in caplog.records if r.name == "pipeline")
+        assert "运动规则兜底" not in logs, utterance
+        assert _exercise_count() == before, utterance
+
+
+def test_bare_current_next_calendar_qa_sees_archive_rides(monkeypatch):
+    """「本周骑行」「下个月骑行」被模型当成打卡时，仍改走问答，能看见档案骑行。"""
+    for utterance, msg_id in (("本周骑行", "m-near-week"), ("下个月骑行", "m-near-next")):
+        output = UnderstandingOutput(
+            intent="input",
+            extracted_data=ExtractedData(exercise=[
+                ExerciseItem(activity="骑车"),
+            ]),
+            draft_reply="已记下骑车～",
+            risk_flags=["NONE"],
+            clarification_needed=False,
+        )
+        pipe, stub = _pipe(monkeypatch, output)
+        _seed_rides()
+        before = _exercise_count()
+        monkeypatch.setenv("COMPOSER_ENABLED", "true")
+        seen = []
+
+        def _compose(payload):
+            seen.append(payload)
+            return "您最近有一次明确记录的骑行。目前档案中暂无其他运动记录。"
+
+        monkeypatch.setattr("ai_platform.generate.composer.compose", _compose)
+        reply = pipe._reply([utterance], KF, USER, msg_id)
+        assert stub.calls == 1, utterance
+        blob = "\n".join(stub.contexts[0]["health"]["recent_exercise"])
+        assert "89.15" in blob and "34.07" in blob and "79.44" in blob, utterance
+        assert seen, utterance
+        card = "\n".join(seen[0]["profile_card"]["recent_exercise"])
+        assert "89.15" in card and "34.07" in card and "79.44" in card, utterance
+        assert _exercise_count() == before, utterance
+        assert "已记下" not in reply, utterance
+        assert "暂无其他" not in reply, utterance
+        assert "89.15" in reply and "34.07" in reply and "79.44" in reply, utterance
+
+
+def test_current_next_calendar_distance_and_completion_still_check_in(
+        monkeypatch, caplog):
+    """本周/下个月里带了距离，或完成态/开始，仍是打卡。"""
+    output = UnderstandingOutput(
+        intent="qa",
+        qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="",
+        risk_flags=["NONE"],
+        clarification_needed=False,
+    )
+    pipe, _stub = _pipe(monkeypatch, output)
+    before = _exercise_count()
+    monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+    caplog.set_level(logging.INFO, logger="pipeline")
+    reply = pipe._reply(["本周骑行20公里"], KF, USER, "m-near-km")
+    logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name == "pipeline")
+    assert "运动规则兜底" in logs
+    assert "已记下" in reply and "20公里" in reply
+    assert _exercise_count() == before + 1
+
+    for i, utterance in enumerate(("下个月骑行了", "本周开始骑行")):
+        fresh = UnderstandingOutput(
+            intent="qa",
+            qa_subtype="lifestyle",
+            extracted_data=ExtractedData(),
+            draft_reply="",
+            risk_flags=["NONE"],
+            clarification_needed=False,
+        )
+        pipe, _stub = _pipe(monkeypatch, fresh)
+        before = _exercise_count()
+        monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
+        caplog.clear()
+        caplog.set_level(logging.INFO, logger="pipeline")
+        reply = pipe._reply([utterance], KF, USER, f"m-near-done-{i}")
         logs = "\n".join(
             r.getMessage() for r in caplog.records if r.name == "pipeline")
         assert "运动规则兜底" in logs, utterance
