@@ -2061,8 +2061,11 @@ class KfPipeline:
                     self._send(open_kfid, external_userid, reply)
                     logger.info("纠错处理 -> %s action=%s", external_userid[:8], cspec.action)
                     return True
-                # S9 画像自填入口（已授权客户）：已填好则状态感知回复
-                if hit(sm.PROFILE_ASK_PATTERNS):
+                # S9 画像自填入口（已授权客户）：只有明确要打开/修改表单才短路。
+                # 完整度只选文案（已填好 vs 请填写），不决定是否进入本入口。
+                # 带建议/适不适合/根据/结合/看看等问答线索时落入四步问答。
+                if (hit(sm.PROFILE_ASK_PATTERNS)
+                        and not hit(sm.PROFILE_QA_CUE_PATTERNS)):
                     url = profile_url(external_userid)
                     if profile.profile_completeness >= 1.0:
                         prompt = sm.PROFILE_ALREADY_COMPLETE.format(
