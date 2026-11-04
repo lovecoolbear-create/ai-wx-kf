@@ -67,11 +67,12 @@ from shared.utils.claims import (
 )
 from persistence.pending_store import PendingStore
 from shared.utils.report_text import (
-    body_comp_report_line, compare_report_numbers, format_lab_report_brief,
-    has_body_comp_reading, is_bare_lab_overall_ask,
-    is_lab_report_overall_ask,
+    body_comp_report_line, compare_report_numbers, format_lab_period_compare,
+    format_lab_report_brief, has_body_comp_reading, is_bare_lab_overall_ask,
+    is_lab_report_compare_ask, is_lab_report_overall_ask,
     lab_report_overall_subject, looks_like_body_comp_compare,
     looks_like_body_comp_organize, looks_like_health_report,
+    summarize_lab_reports_for_card,
 )
 from shared.utils.utterance_safety import (
     assess_critical, family_reading_ack, subject_is_self,
@@ -2378,6 +2379,15 @@ class KfPipeline:
             if pending_ri is not None and not redline_now:
                 from shared.utils.report_identity import report_identity_choice
                 choice = report_identity_choice(text)
+                # 对比/比较/对照在报告挂起时直接整理这一份，不改成建档选择，
+                # 也不丢掉挂起包。身份口令（亲属/朋友/只解读/新建）仍优先。
+                if choice is None and is_lab_report_compare_ask(
+                        text, report_context=lab_ctx):
+                    overall = self._lab_report_overall_reply(
+                        session, profile, open_kfid, external_userid, text,
+                        pending_ri=pending_ri)
+                    if overall:
+                        return overall
                 # 「整体分析这份体检报告」在挂起态视作只解读
                 if choice is None and is_lab_report_overall_ask(
                         text, report_context=lab_ctx):
@@ -2572,6 +2582,15 @@ class KfPipeline:
             today_adh = records.today_adherence(profile.id)
             health = build_health_context(
                 profile, hist_recs, plan=_pl, today_adh=today_adh)
+            try:
+                from persistence.report_repository import ReportRepository
+                lab_lines = summarize_lab_reports_for_card(
+                    ReportRepository(session).list_reports(profile.id))
+                if lab_lines:
+                    health["recent_lab_reports"] = lab_lines
+            except Exception:
+                logger.exception(
+                    "体检报告卡片注入失败 -> %s", external_userid[:8])
             # 会话上下文：近期对话摘要喂给理解层（澄清追问的后续回答依赖它，
             # 如「今天体重」→追问→「70」，没有上下文 70 就是无意义文本）
             history = msglog.recent_dialog(external_userid)
@@ -4278,6 +4297,176 @@ class KfPipeline:
             "comments": str(chosen.get("comments") or ""),
         }
 
+    def _lab_compare_reply(
+        self, session, profile, open_kfid: str, external_userid: str,
+        text: str, payload: dict | None,
+    ) -> str:
+        """体检报告对比：只列同名指标的数值和参考标记，不走终审，也不走体成分模板。"""
+        periods, note = self._collect_lab_compare_periods(
+            session, profile, text, payload)
+        if note == "ambiguous":
+            reply = (
+                "您名下有不止一位亲属（朋友也记在亲属档，最多 2 位）。"
+                "请说一下要对照哪一位的体检报告。我不会把不同人的指标混在一起。"
+            )
+        elif note == "no_friend":
+            reply = (
+                "目前没有识别到这位朋友的体检报告。朋友和亲属记在同一档（最多 2 位）。"
+                "请再传一份报告，我按同名项目列数值和参考标记，不下结论。"
+            )
+        else:
+            body = format_lab_period_compare(periods)
+            reply = body or (
+                "目前还没有识别到可对照的体检报告。"
+                "请再传一份，我按同名项目列数值和参考标记，不下结论。"
+            )
+        MessageLogRepository(session).log(
+            open_kfid, external_userid, "out", reply,
+            gate_action="lab_report_overall")
+        self._lab_overall_sent_at[(open_kfid, external_userid)] = time.time()
+        logger.info(
+            "体检报告对照整理 -> %s periods=%d note=%s",
+            external_userid[:8], len(periods or []), note or "-")
+        return reply
+
+    def _collect_lab_compare_periods(
+        self, session, profile, text: str, payload: dict | None,
+    ) -> tuple[list[dict], str]:
+        """同一位就诊人的各体检日。不把本人和亲属混在一份对照里，也不编第二期。"""
+        from persistence.report_repository import ReportRepository
+
+        payload = payload if isinstance(payload, dict) else {}
+        if self._payload_is_unfiled_lab(payload):
+            one = self._period_from_lab_payload(payload)
+            return ([one] if one else []), ""
+
+        repo = ReportRepository(session)
+        client_id = profile.id
+        rows = [
+            row for row in repo.list_reports(client_id)
+            if (row.doc_kind or "") != "body_comp"
+        ]
+        relatives = {rel.id: rel for rel in repo.list_relatives(client_id)}
+
+        def subject_key(row):
+            if (row.subject_type or "") == "relative":
+                return ("relative", row.relative_id)
+            return ("self", None)
+
+        keys: list[tuple] = []
+        for row in rows:
+            key = subject_key(row)
+            if key not in keys:
+                keys.append(key)
+
+        friend = bool(re.search(r"朋友|亲属|家人", text or ""))
+        pinned = self._pin_lab_compare_subject(payload, text, relatives, friend)
+        relative_keys = [key for key in keys if key[0] == "relative"]
+        if pinned is None and friend:
+            if len(relative_keys) == 1:
+                pinned = relative_keys[0]
+            elif len(relative_keys) > 1:
+                return [], "ambiguous"
+            else:
+                one = self._period_from_lab_payload(payload)
+                archive = payload.get("archive_target") or ""
+                if one and (
+                        payload.get("subject_type") == "relative"
+                        or archive == "relative"):
+                    return [one], ""
+                return [], "no_friend"
+        if pinned is None:
+            if len(keys) == 1:
+                pinned = keys[0]
+            elif len(keys) > 1:
+                return [], "ambiguous"
+            else:
+                one = self._period_from_lab_payload(payload)
+                return ([one] if one else []), ""
+
+        chosen = [row for row in rows if subject_key(row) == pinned]
+        who = ""
+        if pinned[0] == "relative" and pinned[1] in relatives:
+            who = (relatives[pinned[1]].name or "").strip()
+        if not who:
+            who = str(payload.get("patient_name") or "").strip()
+        periods = [{
+            "exam_date": str(row.exam_date or "").strip(),
+            "patient_name": who,
+            "metrics": [
+                {
+                    "name": (ind.raw_name or ind.name or "").strip(),
+                    "value": ind.value,
+                    "unit": ind.unit or "",
+                    "ref_range": ind.ref_range or "",
+                    "flag": ind.abnormal_flag or "",
+                }
+                for ind in (row.indicators or [])
+            ],
+        } for row in chosen]
+        if not periods:
+            one = self._period_from_lab_payload(payload)
+            if one:
+                if who and not one.get("patient_name"):
+                    one["patient_name"] = who
+                periods = [one]
+        return periods, ""
+
+    @staticmethod
+    def _payload_is_unfiled_lab(payload: dict) -> bool:
+        """身份还没落档的挂起包：只整理这一份，不拿其他亲属的历史来凑第二期。"""
+        if not payload.get("metrics"):
+            return False
+        if payload.get("subject_relative_id"):
+            return False
+        if payload.get("subject_type") in ("self", "relative"):
+            return False
+        if payload.get("archive_target") in ("relative", "self"):
+            return False
+        return True
+
+    @staticmethod
+    def _period_from_lab_payload(payload: dict) -> dict | None:
+        metrics = [
+            item for item in (payload.get("metrics") or [])
+            if isinstance(item, dict)
+        ]
+        date = str(payload.get("exam_date") or "").strip()
+        if not metrics and not date:
+            return None
+        return {
+            "exam_date": date,
+            "patient_name": str(payload.get("patient_name") or "").strip(),
+            "metrics": metrics,
+        }
+
+    @staticmethod
+    def _pin_lab_compare_subject(payload, text, relatives, friend):
+        subject_type = payload.get("subject_type") or ""
+        archive = payload.get("archive_target") or ""
+        relative_id = payload.get("subject_relative_id")
+        if subject_type == "relative" or archive == "relative":
+            if relative_id:
+                return ("relative", relative_id)
+            name = str(payload.get("patient_name") or "").strip()
+            matches = [
+                rid for rid, rel in relatives.items()
+                if name and (rel.name or "").strip() == name
+            ]
+            if len(matches) == 1:
+                return ("relative", matches[0])
+        named = lab_report_overall_subject(text or "")
+        if named:
+            matches = [
+                rid for rid, rel in relatives.items()
+                if (rel.name or "").strip() == named
+            ]
+            if len(matches) == 1:
+                return ("relative", matches[0])
+        if not friend and subject_type == "self":
+            return ("self", None)
+        return None
+
     def _lab_report_overall_reply(
         self, session, profile, open_kfid: str, external_userid: str, text: str,
         *, pending_ri: dict | None = None,
@@ -4307,6 +4496,9 @@ class KfPipeline:
                 session, external_userid, text)
             if rel_payload:
                 payload = rel_payload
+        if is_lab_report_compare_ask(text or "", report_context=True):
+            return self._lab_compare_reply(
+                session, profile, open_kfid, external_userid, text, payload)
         if not payload:
             return None
         if not (payload.get("metrics") or payload.get("findings")

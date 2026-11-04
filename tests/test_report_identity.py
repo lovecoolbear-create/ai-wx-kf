@@ -49,6 +49,12 @@ def test_no_mismatch_report_without_identity():
 
 def test_choice_parsing():
     assert report_identity_choice("记到亲属档") == "relative"
+    assert report_identity_choice("朋友") == "relative"
+    assert report_identity_choice("朋友。") == "relative"
+    assert report_identity_choice("记到朋友档") == "relative"
+    assert report_identity_choice("是我朋友") == "relative"
+    assert report_identity_choice("朋友推荐我补铬，要不要买？") is None
+    assert report_identity_choice("这是我一个朋友两份体检报告") is None
     assert report_identity_choice("只解读，不建档") == "analyze_only"
     assert report_identity_choice("新建客户") == "new_client"
     assert report_identity_choice("2") == "analyze_only"
