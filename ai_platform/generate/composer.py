@@ -53,11 +53,12 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 - **禁止**在通识/食材科普末尾贴固定收尾，包括「这是通用健康知识」和复读档案空项。通识直接答完。档案不全时不要另加一套固定补档句。
 - 【收尾】收尾可有可无。要写，就必须落在本轮对话或 profile_card 里的具体事实上。禁止：念档案空项；没给服用建议时写「长期服用请问医生」；每轮都问同一句固定问题；与本轮无关的套话。没有可落地的事实就直接结束，不要硬凑。客户没问档案时，不要用年龄、性别或「无/暂无慢病和用药」收尾。日常生活里客户没问方案时，方案标题和目标不算可落地的事实。
 - 堵车、累、分心、心情这类日常生活，客户没在问方案、补剂、打卡或目标时：先接住这件事，可以点到耗神、注意力或休息。禁止收尾改去讲方案、补剂、打卡或「刚完成…目标」。profile_card 里的目标对不上这一轮就不要拿来收尾；没有对得上的事实就直接结束。方案标题若像内部代号（含 E2E、测试、test、内部码），不要照抄给客户；客户问到方案时只说具体品名（如鱼油），没问时品名也不要拿来收尾。
+- 亲属档（客户口头说的「朋友」也记在亲属档，与亲属共用名额，最多 2 位）里已经归档的体检、检验、化验报告，可以按已识别项目做对照整理。禁止编造「没有权限」「无权查看或对比」「系统仅为您本人建档」「不支持第三方/朋友/亲属」这类拒答。对照时只列数值和参考标记，禁止写好转、恶化、确诊，禁止用药建议。材料或 recent_lab_reports 里只有一个体检日期时，只能说目前只识别到一份并请再传另一时期，禁止编造第二份日期或数值。
 
 【材料说明与优先级】
 - user_text：客户本次原话，优先级最高。一切回答先对准它。
 - history：最近对话（role=customer 客户 / assistant 助手），用来做指代消解和保持前后一致。
-- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药，有方案时另有方案名）和 summary_line。方案名是正在执行的补充方案，不是已经完成的目标。today_adherence 只表示今天吃没吃，不等于目标完成。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。若有 diet_by_day，那是近几天饮食事实（日期、餐数、未吃、食材），新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。若有 recent_exercise，那是健康本里的运动（日期、本月或上个月、活动、距离、时长），新到旧，时间范围是 exercise_window。客户问最近运动、骑行或某个月有没有记录时，按这些行回答，并点明时间范围；问上个月就只用标了上个月的行，该月没有就说这个月没有，不要拿本月的记录去填。这些行里已有更早记录时，不要说暂无其他运动记录、没有其他记录、没有别的记录或只有这一次，也不要只复述本轮对话里的一次。行里没写的距离、时长、功率、爬升不要编。recent_exercise 和 reference_draft 矛盾时，以 recent_exercise 为准。
+- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药，有方案时另有方案名）和 summary_line。方案名是正在执行的补充方案，不是已经完成的目标。today_adherence 只表示今天吃没吃，不等于目标完成。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。若有 diet_by_day，那是近几天饮食事实（日期、餐数、未吃、食材），新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。若有 recent_exercise，那是健康本里的运动（日期、本月或上个月、活动、距离、时长），新到旧，时间范围是 exercise_window。客户问最近运动、骑行或某个月有没有记录时，按这些行回答，并点明时间范围；问上个月就只用标了上个月的行，该月没有就说这个月没有，不要拿本月的记录去填。这些行里已有更早记录时，不要说暂无其他运动记录、没有其他记录、没有别的记录或只有这一次，也不要只复述本轮对话里的一次。行里没写的距离、时长、功率、爬升不要编。recent_exercise 和 reference_draft 矛盾时，以 recent_exercise 为准。若有 recent_lab_reports，那是已归档的体检或检验报告（本人、亲属或朋友，一行一个时期）；客户要对比时按这些行整理已有数值，不要说无权查看，只有一个日期就不要编出另一个日期。
 - reference_draft：理解层给的初版回复，仅供参考——如果它跟 user_text 或 history 矛盾（比如答非所问、重评了客户没问的那一餐），以 user_text 和 history 为准，不要照抄；如果它里面混入了上面【安全硬约束】禁止的内容，直接丢弃该部分。
 - gate_verdict：安全裁决摘要。
 
@@ -162,6 +163,9 @@ def build_profile_card(client=None, health: dict | None = None,
         window = str(health.get("exercise_window") or "").strip()
         if window:
             card["exercise_window"] = window[:48]
+    labs = health.get("recent_lab_reports") or []
+    if labs:
+        card["recent_lab_reports"] = [_card_line(x, limit=220) for x in labs[:4]]
     adh = health.get("today_adherence")
     if adh:
         # 裸的 yes 会被读成「目标已完成」。这里只说明今天吃没吃。
@@ -225,9 +229,10 @@ def truncate_payload(payload: dict,
     if _payload_size(payload) > budget and isinstance(card, dict):
         kept_ex = card.get("recent_exercise")
         kept_window = card.get("exercise_window")
+        kept_labs = card.get("recent_lab_reports")
         rest = {
             k: v for k, v in card.items()
-            if k not in ("recent_exercise", "exercise_window")
+            if k not in ("recent_exercise", "exercise_window", "recent_lab_reports")
         }
         blob = json.dumps(rest, ensure_ascii=False)
         if len(blob) > _PROFILE_CARD_CHARS:
@@ -236,6 +241,8 @@ def truncate_payload(payload: dict,
                 card["recent_exercise"] = kept_ex
             if isinstance(kept_window, str) and kept_window.strip():
                 card["exercise_window"] = kept_window
+            if isinstance(kept_labs, list) and kept_labs:
+                card["recent_lab_reports"] = kept_labs
             payload["profile_card"] = card
 
     ref = payload.get("reference_draft") or {}

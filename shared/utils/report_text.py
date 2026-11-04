@@ -162,16 +162,62 @@ def is_bare_lab_overall_ask(text: str) -> bool:
     return all(_BARE_LAB_OVERALL.match(ln) for ln in user)
 
 
+_LAB_COMPARE_VERB = re.compile(r"(对比|比较(?!好)|对照)")
+_LAB_REPORT_WORD = re.compile(r"(体检|检验|化验)\s*报告")
+_BODY_COMP_TOPIC = re.compile(r"(体重|体脂|体成分|体测|BMI|bmi|内脏脂肪|骨骼肌)")
+
+
+def _compare_user_blob(text: str) -> str:
+    """对比意图只看客户原文。报告前缀里的摘要不拿来凑「对比」。"""
+    lines = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(("[体检报告", "[图片]", "[报告]")):
+            continue
+        lines.append(stripped)
+    return "\n".join(lines)
+
+
+def is_lab_report_compare_ask(text: str, *, report_context: bool = False) -> bool:
+    """体检/检验/化验语境里的对比、比较、对照。
+
+    体成分读数或体重/体脂话题仍走数字对比，除非同时点明了体检/检验/化验报告。
+    裸「帮我做下对比」只在已有体检报告上下文时成立，避免空口对比被截走。
+    """
+    blob = _compare_user_blob(text)
+    if not blob or not _LAB_COMPARE_VERB.search(blob):
+        return False
+    mentions_lab = bool(_LAB_REPORT_WORD.search(blob))
+    bodyish = bool(
+        _has_body_comp_snapshot(text or "")
+        or any(word in (text or "") for word in _BODY_COMP_STRONG)
+        or _BODY_COMP_TOPIC.search(blob)
+    )
+    if bodyish and not mentions_lab:
+        return False
+    if mentions_lab:
+        return True
+    if report_context and len(blob) <= 80:
+        return True
+    return False
+
+
 def is_lab_report_overall_ask(text: str, *, report_context: bool = False) -> bool:
-    """用户要整体解读化验/体检报告（不是体成分读数对比）。
+    """用户要整体解读或对照化验/体检报告（不是体成分读数对比）。
 
     report_context：当前合批或刚保存的体检里已经有报告。
-    这时裸「分析下 / 分析一下 / 整体分析 / 帮我看看」也算整体分析，且不发明姓名。
-    没有报告上下文时，裸问句保持原样，不当成整体分析。
+    这时裸「分析下 / 分析一下 / 整体分析 / 帮我看看」，
+    以及裸「帮我做下对比 / 比较 / 对照」也走这里，且不发明姓名。
+    没有报告上下文时，点明了体检/检验/化验报告的对比仍然算；
+    裸问句保持原样，不当成整体分析。
     """
     t = (text or "").strip()
     if not t:
         return False
+    if is_lab_report_compare_ask(t, report_context=report_context):
+        return True
     if report_context and is_bare_lab_overall_ask(t):
         return True
     if not _LAB_OVERALL_ASK.search(t):
@@ -716,3 +762,175 @@ def format_lab_report_brief(payload: dict | None, *,
     lines.append("")
     lines.append("以上仅按已识别读数整理，不做疾病诊断；正式结论须顾问复核。")
     return "\n".join(lines).strip()
+
+
+def _fmt_num(value) -> str:
+    """读数按报告上的样子写。不补一位、也不另造。"""
+    if value is None or value == "" or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        try:
+            number = float(text)
+        except ValueError:
+            return text
+    if number.is_integer():
+        return str(int(number))
+    return f"{number:.6f}".rstrip("0").rstrip(".")
+
+
+def _compare_metric_name(metric: dict) -> str:
+    return str(
+        metric.get("name") or metric.get("raw_name") or metric.get("type") or ""
+    ).strip()
+
+
+def _compare_flag(metric: dict) -> str:
+    return str(metric.get("flag") or metric.get("abnormal_flag") or "").upper()
+
+
+def _compare_value_bit(metric: dict) -> str:
+    value = _fmt_num(metric.get("value"))
+    unit = str(metric.get("unit") or "").strip()
+    flag = _compare_flag(metric)
+    mark = " ↑" if flag == "H" else (" ↓" if flag == "L" else "")
+    ref = str(metric.get("ref_range") or "").strip()
+    bit = value
+    if unit:
+        bit = f"{bit} {unit}".strip()
+    bit = f"{bit}{mark}".strip()
+    if ref:
+        bit += f"（参考 {ref}）"
+    return bit
+
+
+def collapse_lab_periods(periods: list[dict] | None) -> list[dict]:
+    """同一体检日并成一期。先出现的同名指标留下，调用方应按新到旧传入。
+
+    不编造日期。空日期合成一期「日期未识别」，不因此多算一个体检日。
+    """
+    buckets: dict[str, dict] = {}
+    order: list[str] = []
+    for period in periods or []:
+        if not isinstance(period, dict):
+            continue
+        key = str(period.get("exam_date") or "").strip()
+        if key not in buckets:
+            buckets[key] = {
+                "exam_date": key,
+                "patient_name": str(period.get("patient_name") or "").strip(),
+                "metrics": [],
+            }
+            order.append(key)
+        bucket = buckets[key]
+        if not bucket["patient_name"] and period.get("patient_name"):
+            bucket["patient_name"] = str(period.get("patient_name") or "").strip()
+        seen = {_compare_metric_name(item) for item in bucket["metrics"]}
+        for metric in period.get("metrics") or []:
+            if not isinstance(metric, dict):
+                continue
+            name = _compare_metric_name(metric)
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            bucket["metrics"].append(metric)
+    dated = sorted(key for key in order if key)
+    undated = [key for key in order if not key]
+    return [buckets[key] for key in dated + undated]
+
+
+def format_lab_period_compare(periods: list[dict] | None) -> str:
+    """同名指标跨体检日并列数值和参考标记。
+
+    只有一个体检日时说明目前只识别到一份，并请再传另一时期。
+    不写好转、恶化、确诊，也不给用药建议，不编第二份日期。
+    """
+    folded = [
+        period for period in collapse_lab_periods(periods)
+        if period.get("metrics") or period.get("exam_date")
+    ]
+    if not folded:
+        return ""
+    lines: list[str] = []
+    if len(folded) == 1:
+        period = folded[0]
+        who = str(period.get("patient_name") or "").strip()
+        date = str(period.get("exam_date") or "").strip()
+        if who and date:
+            label = f"{who}，{date}"
+        else:
+            label = who or date
+        if label:
+            lines.append(
+                f"目前只识别到一份（{label}），请再传另一时期的体检报告。")
+        else:
+            lines.append("目前只识别到一份，请再传另一时期的体检报告。")
+        named = [
+            metric for metric in period.get("metrics") or []
+            if _compare_metric_name(metric)
+        ]
+        if named:
+            lines.append("")
+            lines.append("这份已识别项目如下（只列数值和参考标记，不下结论）：")
+            for metric in named[:40]:
+                lines.append(f"· {_compare_metric_name(metric)} {_compare_value_bit(metric)}".strip())
+    else:
+        whos = {
+            str(period.get("patient_name") or "").strip()
+            for period in folded if period.get("patient_name")
+        }
+        who = next(iter(whos)) if len(whos) == 1 else ""
+        head = "按同名项目对照如下（只列数值和参考标记，不下结论）："
+        lines.append(f"{who}：" + head if who else head)
+        names: list[str] = []
+        indexed: list[tuple[dict, dict]] = []
+        for period in folded:
+            found: dict[str, dict] = {}
+            for metric in period.get("metrics") or []:
+                name = _compare_metric_name(metric)
+                if not name:
+                    continue
+                if name not in names:
+                    names.append(name)
+                found.setdefault(name, metric)
+            indexed.append((period, found))
+        for name in names[:40]:
+            lines.append("")
+            lines.append(f"· {name}")
+            for period, found in indexed:
+                metric = found.get(name)
+                if not metric:
+                    continue
+                label = str(period.get("exam_date") or "").strip() or "日期未识别"
+                lines.append(f"  {label}：{_compare_value_bit(metric)}")
+    lines.append("")
+    lines.append("以上只对照已识别项目，不下结论。")
+    return "\n".join(lines).strip()
+
+
+def summarize_lab_reports_for_card(reports, *, limit: int = 4) -> list[str]:
+    """给终审的短卡片：谁、哪一天、已识别的若干读数。不写结论。"""
+    lines: list[str] = []
+    for report in reports or []:
+        if (getattr(report, "doc_kind", "") or "") == "body_comp":
+            continue
+        who = "本人" if (getattr(report, "subject_type", "") or "") != "relative" else "亲属/朋友"
+        date = str(getattr(report, "exam_date", "") or "").strip() or "日期未识别"
+        bits = []
+        for indicator in list(getattr(report, "indicators", None) or [])[:6]:
+            name = (
+                getattr(indicator, "raw_name", None)
+                or getattr(indicator, "name", None) or ""
+            ).strip()
+            if not name:
+                continue
+            flag = {"H": "↑", "L": "↓"}.get(
+                (getattr(indicator, "abnormal_flag", "") or "").upper(), "")
+            value = _fmt_num(getattr(indicator, "value", None))
+            bits.append(f"{name} {value}{flag}".strip())
+        lines.append(f"{who} {date}：" + "；".join(bits))
+        if len(lines) >= limit:
+            break
+    return lines

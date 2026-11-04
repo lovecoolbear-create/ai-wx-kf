@@ -233,6 +233,23 @@ def test_payload_budget_keeps_earlier_rides():
     kept = cut["profile_card"].get("recent_exercise")
     assert kept == rides
     assert cut["profile_card"].get("exercise_window") == "截至2026-10-31的近90天"
+    labs = ["亲属/朋友 2026-10-12：葡萄糖 9.09↑"]
+    with_lab = build_composer_payload(
+        user_text="帮我做下对比",
+        history=[_msg("in", "x" * 1500) for _ in range(6)],
+        profile_card={
+            "portrait": "p" * 2000,
+            "recent_diet": ["d" * 400] * 6,
+            "recent_exercise": rides,
+            "exercise_window": "截至2026-10-31的近90天",
+            "recent_lab_reports": labs,
+        },
+        reference_draft="r" * 4000,
+        gate_verdict={"action": "allow"},
+    )
+    cut_lab = truncate_payload(with_lab, budget=6000)
+    assert cut_lab["profile_card"].get("recent_lab_reports") == labs
+    assert cut_lab["profile_card"].get("recent_exercise") == rides
 
 
 def test_build_profile_card_compact():
@@ -269,6 +286,11 @@ def test_build_profile_card_compact():
     assert "目标 鱼油" not in internal["summary_line"]
     assert "E2E" not in blob and "测试" not in blob
     assert card["recent_diet"] == ["午餐：白米饭、清汤"]
+    with_lab = build_profile_card(client, {
+        **health,
+        "recent_lab_reports": ["亲属/朋友 2026-10-12：葡萄糖 9.09↑"],
+    })
+    assert with_lab["recent_lab_reports"] == ["亲属/朋友 2026-10-12：葡萄糖 9.09↑"]
     assert "diet_by_day" not in card
     days = [f"2026-10-{day:02d}：1餐；午餐：菜{day}" for day in range(1, 7)]
     days.append("x" * 240)
@@ -370,6 +392,11 @@ def test_composer_system_has_hard_constraint_sections():
     assert "内部代号" in COMPOSER_SYSTEM
     assert "不是已经完成的目标" in COMPOSER_SYSTEM
     assert "today_adherence 只表示今天吃没吃" in COMPOSER_SYSTEM
+    assert "无权查看或对比" in COMPOSER_SYSTEM
+    assert "仅为您本人建档" in COMPOSER_SYSTEM
+    assert "recent_lab_reports" in COMPOSER_SYSTEM
+    assert "好转" in COMPOSER_SYSTEM and "恶化" in COMPOSER_SYSTEM
+    assert "确诊" in COMPOSER_SYSTEM
 
 
 def test_daily_life_reply_drops_plan_pivot_but_keeps_checkin():

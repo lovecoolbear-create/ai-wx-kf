@@ -13,6 +13,9 @@ _RELATIVE = re.compile(
     r"(亲属|家人|记到亲属|亲属档|记亲属|放亲属|给亲属|"
     r"是(我)?(爸|妈|父亲|母亲|老公|老婆|丈夫|妻子|孩子|儿子|女儿))"
 )
+# 「朋友」与亲属共用名额。只认明确的归人口令，不把「朋友推荐」当成选档。
+_FRIEND_SLOT = re.compile(r"(记到朋友|朋友档|给朋友|是我朋友|记朋友)")
+_FRIEND_EXACT = {"朋友", "是朋友", "我朋友", "朋友的"}
 _ANALYZE_ONLY = re.compile(
     r"(只解读|不建档|不用建|不要建|只看|看看就好|解读就好|"
     r"只分析|分析一下|不用档案|别建档|不写入)"
@@ -128,6 +131,9 @@ def report_identity_choice(text: str) -> Optional[str]:
         return "analyze_only"
     if _NEW_CLIENT.search(t):
         return "new_client"
+    friend_bare = re.sub(r"[。！!？?~～\s]+$", "", t)
+    if friend_bare in _FRIEND_EXACT or _FRIEND_SLOT.search(t):
+        return "relative"
     if _RELATIVE.search(t):
         return "relative"
     # 简单数字选项
