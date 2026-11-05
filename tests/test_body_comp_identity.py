@@ -1,7 +1,8 @@
 """体成分 / 体检图：无姓名先问是谁；近文有明确称呼先确认。
 
 确认或回答是谁之后才写入对应档案，只写一次。否认、没确认、没说清都不写。
-数字是代码从这张图抽出的读数，不写诊断，不编姓名。化验报告空身份仍默认本人。
+数字是代码从这张图抽出的读数，不写诊断，不编姓名。
+化验单姓名、年龄、性别都空时先问是谁，不再默认本人。
 """
 from __future__ import annotations
 
@@ -205,14 +206,22 @@ def _assert_no_diagnosis(text: str):
         assert word not in (text or ""), word
 
 
-def test_lab_empty_identity_still_defaults_self():
-    """化验空身份仍默认本人。体成分无姓名不走这条。"""
+def test_lab_empty_identity_asks_not_self():
+    """化验空身份先问。占位姓名「本人」同样不算有姓名。体成分无姓名不走这条。"""
     decision = resolve_report_subject(
         SimpleNamespace(nickname="李四", age=40, gender="女"),
         [],
         {"patient_name": None, "age": None, "gender": None},
     )
-    assert decision.action == "self"
+    assert decision.action == "ask"
+    assert decision.ask_kind == "empty_identity"
+    placeholder = resolve_report_subject(
+        SimpleNamespace(nickname="李四", age=40, gender="女"),
+        [],
+        {"patient_name": "本人", "age": None, "gender": ""},
+    )
+    assert placeholder.action == "ask"
+    assert placeholder.ask_kind == "empty_identity"
 
 
 def test_relative_address_is_only_a_single_clear_term():

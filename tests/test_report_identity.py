@@ -671,7 +671,7 @@ def test_resolve_ambiguous_or_incomplete_does_not_guess():
     assert ambiguous.action == "ask" and ambiguous.ask_kind == "ambiguous"
     no_signal = resolve_report_subject(
         profile, [], {"age": None, "gender": None, "patient_name": None})
-    assert no_signal.action == "self"
+    assert no_signal.action == "ask" and no_signal.ask_kind == "empty_identity"
     full = [
         SimpleNamespace(id=1, slot=1, name="父", age=70, gender="男"),
         SimpleNamespace(id=2, slot=2, name="母", age=66, gender="女"),

@@ -85,7 +85,8 @@ def identity_mismatch(profile, extraction) -> Optional[IdentityMismatch]:
     规则（双方字段都有才比）：
     - 性别不同 → 不符
     - |年龄差| >= AGE_MISMATCH_DELTA → 不符
-    档案缺年龄/性别，或报告两边身份字段都空 → 不拦（走本人预填）。
+    档案缺年龄/性别，或报告两边身份字段都空 → 不拦。
+    化验姓名、年龄、性别全空不在这里决定，由 resolve_report_subject 先问。
     """
     p_age = _as_age(getattr(profile, "age", None))
     p_gender = _norm_gender(getattr(profile, "gender", None))
@@ -175,7 +176,7 @@ class SubjectDecision:
     name: Optional[str] = None
     age: Optional[int] = None
     gender: Optional[str] = None
-    ask_kind: str = ""  # name_mismatch | ambiguous | slots_full
+    ask_kind: str = ""  # name_mismatch | ambiguous | slots_full | empty_identity
     mismatch: Optional[IdentityMismatch] = None
 
 
@@ -439,17 +440,22 @@ def body_comp_owner_answer(
 def resolve_report_subject(profile, relatives, extraction) -> SubjectDecision:
     """报告是谁的：对照本人（昵称/年龄/性别）和亲属档。
 
-    唯一对上本人或某一亲属 → 归到该人。
+    唯一对上本人或某一亲属 → 归到该人。姓名唯一对上本人仍直接本人，不问。
     姓名、年龄、性别都说明是另一个人，且亲属档未满 → new_relative（调用方建档）。
     对上多人、姓名对不上但年龄性别又像本人、或信息不够 → ask，不猜。
-    报告上没有姓名/年龄/性别 → 本人（与旧逻辑一致，不拦）。
+    报告上没有姓名、年龄、性别 → ask（empty_identity）。确认前不记本人。
+    「无 / 本人 / 未知」这类占位不算姓名。
     """
     display_name, report_age, report_gender = _report_bits(extraction)
+    if not report_has_patient_name(extraction):
+        display_name = None
     report_name = _norm_name(display_name)
     self_person = _person_from(profile, kind="self")
     rel_people = [_person_from(r, kind="relative") for r in (relatives or [])]
     if not report_name and report_age is None and not report_gender:
-        return SubjectDecision(action="self")
+        return SubjectDecision(
+            action="ask", ask_kind="empty_identity",
+            name=None, age=None, gender=None)
 
     judged = []
     for person in [self_person, *rel_people]:
