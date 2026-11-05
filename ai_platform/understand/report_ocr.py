@@ -488,6 +488,15 @@ def normalize_exam_date(value) -> Optional[str]:
     return f"{year:04d}-{month:02d}-{day:02d}"
 
 
+_ISO_EXAM_DATE = re.compile(r"^20\d{2}-\d{2}-\d{2}$")
+
+
+def is_normal_exam_date(value) -> bool:
+    """能收成 YYYY-MM-DD 才算体检日。认不出的原文不算第二期。"""
+    text = normalize_exam_date(value)
+    return bool(text and _ISO_EXAM_DATE.fullmatch(text))
+
+
 def _metric_dicts(metrics) -> list[dict]:
     """只要能变成数值的项目。没有数值的不编成指标。"""
     rows: list[dict] = []
@@ -546,20 +555,62 @@ def _sort_period_payloads(periods: list[dict]) -> list[dict]:
     return dated + undated
 
 
+def _empty_period_bucket(exam_date: Optional[str]) -> dict:
+    return {
+        "exam_date": exam_date,
+        "metrics": [],
+        "findings": [],
+        "summary": [],
+    }
+
+
+def _absorb_period_text(bucket: dict, findings, summary: str) -> None:
+    for line in findings or []:
+        if line not in bucket["findings"]:
+            bucket["findings"].append(line)
+    text = (summary or "").strip()
+    if text and text not in bucket["summary"]:
+        bucket["summary"].append(text)
+
+
+def _slices_from_buckets(
+        parent: ReportExtraction, buckets: dict, order: list[str],
+) -> list[ReportExtraction]:
+    slices: list[ReportExtraction] = []
+    base = parent.model_dump()
+    for key in sorted(order, key=lambda item: item or ""):
+        bucket = buckets[key]
+        data = dict(base)
+        data["exam_date"] = bucket["exam_date"]
+        data["metrics"] = list(bucket["metrics"])
+        data["findings"] = list(bucket["findings"])[:40]
+        data["summary"] = "；".join(bucket["summary"])[:160]
+        data["periods"] = []
+        data["comments"] = ""
+        slices.append(ReportExtraction.model_validate(data))
+    return slices
+
+
+def _parent_slice(parent: ReportExtraction) -> list[ReportExtraction]:
+    one = parent.model_dump()
+    one["periods"] = []
+    one["exam_date"] = normalize_exam_date(one.get("exam_date"))
+    return [ReportExtraction.model_validate(one)]
+
+
 def flatten_report_periods(extraction: ReportExtraction) -> list[ReportExtraction]:
     """同图多个体检日拆成多份提取；同一天并成一份。
 
     没有 periods，或拆完只剩一天，就还是一份（和原来一图一行一样）。
-    没有指标的期次丢掉，不编第二套数。同日只有文字结论的，并进当天那一期。
+    有指标的期次按日期并集。同一天没有指标、只有文字结论的，并进当天。
+    至少两个能收成日期、但没有指标的期次，按日期各留一份空切片（metrics=[]），
+    不编数值，也不再塌成父级单切片。没有日期的无指标期次不另开一期。
     返回值的 periods 恒为空，调用方按 exam_date 各写一行。
     """
     parent = extraction
     raw_periods = list(parent.periods or [])
     if not raw_periods:
-        one = parent.model_dump()
-        one["periods"] = []
-        one["exam_date"] = normalize_exam_date(one.get("exam_date"))
-        return [ReportExtraction.model_validate(one)]
+        return _parent_slice(parent)
 
     metric_buckets: dict[str, dict] = {}
     order: list[str] = []
@@ -578,26 +629,27 @@ def flatten_report_periods(extraction: ReportExtraction) -> list[ReportExtractio
             continue
         key = exam_date or ""
         if key not in metric_buckets:
-            metric_buckets[key] = {
-                "exam_date": exam_date,
-                "metrics": [],
-                "findings": [],
-                "summary": [],
-            }
+            metric_buckets[key] = _empty_period_bucket(exam_date)
             order.append(key)
         bucket = metric_buckets[key]
         bucket["metrics"] = merge_report_metrics(bucket["metrics"], metrics)
-        for line in findings:
-            if line not in bucket["findings"]:
-                bucket["findings"].append(line)
-        if summary and summary not in bucket["summary"]:
-            bucket["summary"].append(summary)
+        _absorb_period_text(bucket, findings, summary)
 
     if not metric_buckets:
-        one = parent.model_dump()
-        one["periods"] = []
-        one["exam_date"] = normalize_exam_date(one.get("exam_date"))
-        return [ReportExtraction.model_validate(one)]
+        dated: dict[str, dict] = {}
+        dated_order: list[str] = []
+        for extra in extras:
+            key = extra.get("exam_date") or ""
+            if not is_normal_exam_date(key):
+                continue
+            if key not in dated:
+                dated[key] = _empty_period_bucket(key)
+                dated_order.append(key)
+            _absorb_period_text(
+                dated[key], extra.get("findings") or [], extra.get("summary") or "")
+        if len(dated_order) >= 2:
+            return _slices_from_buckets(parent, dated, dated_order)
+        return _parent_slice(parent)
 
     dated_keys = [key for key in order if key]
     # 已经有明确体检日时，没写日期的指标不另开一期，避免编出一个「日期未识别」。
@@ -607,46 +659,28 @@ def flatten_report_periods(extraction: ReportExtraction) -> list[ReportExtractio
         if len(dated_keys) == 1:
             target = metric_buckets[dated_keys[0]]
             target["metrics"] = merge_report_metrics(target["metrics"], blank["metrics"])
-            for line in blank["findings"]:
-                if line not in target["findings"]:
-                    target["findings"].append(line)
+            _absorb_period_text(target, blank["findings"], "")
             for summary in blank["summary"]:
                 if summary not in target["summary"]:
                     target["summary"].append(summary)
     for extra in extras:
         key = extra.get("exam_date") or ""
         if key and key in metric_buckets:
-            target = key
+            target = metric_buckets[key]
+        elif key and is_normal_exam_date(key):
+            metric_buckets[key] = _empty_period_bucket(key)
+            order.append(key)
+            target = metric_buckets[key]
         elif not key and len(dated_keys) == 1:
-            target = dated_keys[0]
+            target = metric_buckets[dated_keys[0]]
         elif not key and len(order) == 1:
-            target = order[0]
+            target = metric_buckets[order[0]]
         else:
             continue
-        bucket = metric_buckets[target]
-        for line in extra.get("findings") or []:
-            if line not in bucket["findings"]:
-                bucket["findings"].append(line)
-        summary = (extra.get("summary") or "").strip()
-        if summary and summary not in bucket["summary"]:
-            bucket["summary"].append(summary)
+        _absorb_period_text(
+            target, extra.get("findings") or [], extra.get("summary") or "")
 
-    slices: list[ReportExtraction] = []
-    base = parent.model_dump()
-    for key in sorted(order, key=lambda item: item or ""):
-        bucket = metric_buckets[key]
-        data = dict(base)
-        data["exam_date"] = bucket["exam_date"]
-        data["metrics"] = bucket["metrics"]
-        data["findings"] = bucket["findings"][:40]
-        data["summary"] = "；".join(bucket["summary"])[:160]
-        data["periods"] = []
-        data["comments"] = ""
-        slices.append(ReportExtraction.model_validate(data))
-    return slices or [ReportExtraction.model_validate({
-        **parent.model_dump(), "periods": [],
-        "exam_date": normalize_exam_date(parent.exam_date),
-    })]
+    return _slices_from_buckets(parent, metric_buckets, order) or _parent_slice(parent)
 
 
 def merge_period_payloads(existing: list[dict] | None,

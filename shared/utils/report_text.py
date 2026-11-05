@@ -281,6 +281,26 @@ def lab_compare_intent_in_lines(lines) -> bool:
     return False
 
 
+_TWO_LAB_DATES = re.compile(
+    r"(两期|两个日期|2个日期|２个日期|两个体检日|"
+    r"有\s*2\s*个日期|有\s*两\s*个日期)"
+)
+
+
+def mentions_two_lab_dates(text: str) -> bool:
+    """客户在说刚才那张图有两个体检日 / 两期，还没点「对比」也算。
+
+    饮食、运动里的「两期」不算。认不出日期的句子不在这里编日期。
+    """
+    blob = _compare_user_blob(text)
+    if not blob or len(blob) > 80 or not _TWO_LAB_DATES.search(blob):
+        return False
+    if _LAB_COMPARE_LIFESTYLE.search(blob) and not (
+            _explicit_lab_report(blob) or "日期" in blob or "体检" in blob):
+        return False
+    return True
+
+
 def is_lab_report_compare_ask(text: str, *, report_context: bool = False) -> bool:
     """体检/检验/化验语境里的对比、比较、对照。
 
@@ -1068,11 +1088,26 @@ def lab_compare_who_label(periods: list[dict] | None) -> str:
     return "本人"
 
 
+def _period_has_link_metrics(period: dict) -> bool:
+    """空日期期可以留在挂起包里，但不能签进对照链接。"""
+    for metric in period.get("metrics") or []:
+        if not isinstance(metric, dict):
+            continue
+        if not _compare_metric_name(metric):
+            continue
+        value = metric.get("value")
+        if value is None or value == "":
+            continue
+        return True
+    return False
+
+
 def lab_compare_link_periods(periods: list[dict] | None) -> list[dict]:
-    """能签进链接的两期：都有报告 id、同一就诊人、日期不同。取最近两期。"""
+    """能签进链接的两期：都有报告 id、同一就诊人、日期不同，且各有指标。取最近两期。"""
     dated = [
         period for period in _folded_lab_periods(periods)
         if period.get("report_id") and str(period.get("exam_date") or "").strip()
+        and _period_has_link_metrics(period)
     ]
     if len(dated) < 2:
         return []
