@@ -118,6 +118,8 @@ def build_app():
     app.include_router(h5_router)
     from h5.personal import router as h5_personal_router
     app.include_router(h5_personal_router)
+    from h5.lab_compare import router as h5_lab_compare_router
+    app.include_router(h5_lab_compare_router)
     from h5.about import router as about_router
     app.include_router(about_router)
     logger.info("对外说明: /about")

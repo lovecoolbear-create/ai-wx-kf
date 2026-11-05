@@ -11,6 +11,8 @@ import re
 # 单独的「体重」是日常打卡，不是报告。这些词出现才认作报告。
 _STRONG = (
     "体脂率", "内脏脂肪", "体成分", "体检报告", "检验报告", "化验单", "化验报告",
+    # 锚在「…报告」整词上。不收单独的「影像」，避免普通片子被当成化验单。
+    "检验及放射报告", "检验及影像报告",
     "体测", "骨骼肌", "inbody", "InBody", "体格检查",
 )
 # 仅体成分语境（不含「体检报告」等化验单词）
@@ -134,6 +136,9 @@ def looks_like_health_report(text: str) -> bool:
             return True
         if _COMPARE_ASK.search(blob) and ("体重" in blob or "BMI" in blob or "bmi" in blob):
             return True
+    # 「检验及放射/影像报告」中间有字，连续子串「检验报告」对不上，靠整词规则补上。
+    if _LAB_REPORT_WORD.search(blob) or "化验单" in blob:
+        return True
     strong = [word for word in _STRONG if word in blob]
     if strong:
         return True
@@ -163,7 +168,17 @@ def is_bare_lab_overall_ask(text: str) -> bool:
 
 
 _LAB_COMPARE_VERB = re.compile(r"(对比|比较(?!好)|对照)")
-_LAB_REPORT_WORD = re.compile(r"(体检|检验|化验)\s*报告")
+# 「检验及放射报告 / 检验及影像报告」必须整词落到「报告」。
+# 不匹配单独的「影像」或「影像报告」。
+_LAB_REPORT_WORD = re.compile(
+    r"(?:体检|化验)\s*报告|检验(?:及(?:放射|影像))?\s*报告"
+)
+# 「这2份/两份/几份报告」没有「体检/检验/化验」前缀，也算点名了报告。
+# 「2月份报告」不是份数，排除「份」后面紧跟「月」。
+_COUNTED_LAB_REPORT = re.compile(
+    r"(?:这\s*)?(?:[0-9]{1,2}|[一两二三四五六七八九十几])\s*份"
+    r"(?!\s*月)[^\n]{0,8}报告"
+)
 _BODY_COMP_TOPIC = re.compile(r"(体重|体脂|体成分|体测|BMI|bmi|内脏脂肪|骨骼肌)")
 # 饮食/餐/运动：不能因为「有报告上下文」或挂起就把生活方式对比收进化验对照。
 _LAB_COMPARE_LIFESTYLE = re.compile(
@@ -203,6 +218,33 @@ def is_lab_compare_cancel(text: str) -> bool:
     return bool(_LAB_COMPARE_CANCEL.fullmatch(raw))
 
 
+def looks_like_lab_sheet(text: str) -> bool:
+    """化验/体检单用语，含「检验及放射/影像报告」。单独的「影像」不算。"""
+    blob = text or ""
+    if "化验单" in blob:
+        return True
+    return bool(_LAB_REPORT_WORD.search(blob))
+
+
+def text_has_lab_report_context(text: str) -> bool:
+    """[体检报告] 或像化验单的 [报告]。单独的 [图片] 不算报告上下文。"""
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[体检报告"):
+            return True
+        if stripped.startswith("[报告]") and looks_like_lab_sheet(stripped):
+            return True
+    return False
+
+
+def _explicit_lab_report(blob: str) -> bool:
+    return bool(_LAB_REPORT_WORD.search(blob or ""))
+
+
+def _counted_lab_reports(blob: str) -> bool:
+    return bool(_COUNTED_LAB_REPORT.search(blob or ""))
+
+
 def is_sticky_lab_compare_ask(text: str) -> bool:
     """无报告上下文时，这句话可以挂起等体检图。
 
@@ -213,7 +255,7 @@ def is_sticky_lab_compare_ask(text: str) -> bool:
     blob = _compare_user_blob(text)
     if not blob or len(blob) > 80 or not _LAB_COMPARE_VERB.search(blob):
         return False
-    mentions_lab = bool(_LAB_REPORT_WORD.search(blob))
+    mentions_lab = _explicit_lab_report(blob)
     if _LAB_COMPARE_LIFESTYLE.search(blob) and not mentions_lab:
         return False
     if not mentions_lab and (
@@ -250,17 +292,20 @@ def is_lab_report_compare_ask(text: str, *, report_context: bool = False) -> boo
     blob = _compare_user_blob(text)
     if not blob or not _LAB_COMPARE_VERB.search(blob):
         return False
-    mentions_lab = bool(_LAB_REPORT_WORD.search(blob))
-    if _LAB_COMPARE_LIFESTYLE.search(blob) and not mentions_lab:
+    # 点名了体检/检验/化验（含检验及放射/影像报告）才压过体成分、饮食。
+    # 「这2份报告」没有这些前缀，但份数+报告也算化验对照；体成分话题仍不收。
+    explicit = _explicit_lab_report(blob)
+    counted = _counted_lab_reports(blob)
+    if _LAB_COMPARE_LIFESTYLE.search(blob) and not explicit:
         return False
     bodyish = bool(
         _has_body_comp_snapshot(text or "")
         or any(word in (text or "") for word in _BODY_COMP_STRONG)
         or _BODY_COMP_TOPIC.search(blob)
     )
-    if bodyish and not mentions_lab:
+    if bodyish and not explicit:
         return False
-    if mentions_lab:
+    if explicit or counted:
         return True
     if report_context and len(blob) <= 80:
         return True
@@ -286,7 +331,7 @@ def is_lab_report_overall_ask(text: str, *, report_context: bool = False) -> boo
     if not _LAB_OVERALL_ASK.search(t):
         return False
     # 「分析…报告」若实际是体成分读数/对比，且没点明体检/检验/化验报告，不拦截。
-    if not re.search(r"(体检|检验|化验)报告", t):
+    if not _explicit_lab_report(t):
         if _has_body_comp_snapshot(t) or any(w in t for w in _BODY_COMP_STRONG):
             return False
     return True
@@ -885,6 +930,9 @@ def collapse_lab_periods(periods: list[dict] | None) -> list[dict]:
                 "exam_date": key,
                 "patient_name": str(period.get("patient_name") or "").strip(),
                 "metrics": [],
+                "report_id": period.get("report_id"),
+                "subject_type": period.get("subject_type") or "",
+                "relative_id": period.get("relative_id"),
             }
             order.append(key)
         bucket = buckets[key]
@@ -971,6 +1019,230 @@ def format_lab_period_compare(periods: list[dict] | None) -> str:
     lines.append("")
     lines.append("以上只对照已识别项目，不下结论。")
     return "\n".join(lines).strip()
+
+
+def _folded_lab_periods(periods: list[dict] | None) -> list[dict]:
+    return [
+        period for period in collapse_lab_periods(periods)
+        if period.get("metrics") or str(period.get("exam_date") or "").strip()
+    ]
+
+
+def lab_compare_subject_token(periods: list[dict] | None) -> str:
+    """签名里的就诊人槽：self 或 r<id>。不放姓名。"""
+    rows = list(periods or [])
+    kinds = {(row.get("subject_type") or "") for row in rows}
+    if kinds == {"self"}:
+        return "self"
+    if kinds != {"relative"}:
+        return ""
+    ids = {row.get("relative_id") for row in rows}
+    if len(ids) != 1:
+        return ""
+    raw = next(iter(ids))
+    if isinstance(raw, bool) or raw is None:
+        return ""
+    try:
+        number = int(raw)
+    except (TypeError, ValueError):
+        return ""
+    if number <= 0:
+        return ""
+    return f"r{number}"
+
+
+def lab_compare_who_label(periods: list[dict] | None) -> str:
+    """聊天导语里的称呼：本人，或亲属档上的称呼。"""
+    rows = list(periods or [])
+    relatives = [row for row in rows if (row.get("subject_type") or "") == "relative"]
+    selves = [row for row in rows if (row.get("subject_type") or "") == "self"]
+    if relatives and not selves:
+        names = {
+            str(row.get("patient_name") or "").strip()
+            for row in relatives
+            if str(row.get("patient_name") or "").strip()
+        }
+        if len(names) == 1:
+            return next(iter(names))
+        return "亲属"
+    return "本人"
+
+
+def lab_compare_link_periods(periods: list[dict] | None) -> list[dict]:
+    """能签进链接的两期：都有报告 id、同一就诊人、日期不同。取最近两期。"""
+    dated = [
+        period for period in _folded_lab_periods(periods)
+        if period.get("report_id") and str(period.get("exam_date") or "").strip()
+    ]
+    if len(dated) < 2:
+        return []
+    chosen = dated[-2:]
+    try:
+        if int(chosen[0]["report_id"]) == int(chosen[1]["report_id"]):
+            return []
+    except (TypeError, ValueError):
+        return []
+    if not lab_compare_subject_token(chosen):
+        return []
+    return chosen
+
+
+def _indexed_lab_metrics(folded: list[dict]) -> tuple[list[str], list[tuple[dict, dict]]]:
+    names: list[str] = []
+    indexed: list[tuple[dict, dict]] = []
+    for period in folded:
+        found: dict[str, dict] = {}
+        for metric in period.get("metrics") or []:
+            name = _compare_metric_name(metric)
+            if not name:
+                continue
+            if name not in names:
+                names.append(name)
+            found.setdefault(name, metric)
+        indexed.append((period, found))
+    return names, indexed
+
+
+def format_lab_period_compare_chat(
+        periods: list[dict] | None, *, link: str, who_label: str = "",
+        limit: int = 3,
+) -> str:
+    """两期及以上：聊天里最多列几项同名增减，完整表走链接。
+
+    没有链接时退回完整文字对照，避免把表裁掉又无处可看。
+    """
+    folded = _folded_lab_periods(periods)
+    url = (link or "").strip()
+    if len(folded) < 2 or not url:
+        return format_lab_period_compare(periods)
+    names, indexed = _indexed_lab_metrics(folded)
+    shared = [
+        name for name in names
+        if sum(1 for _period, found in indexed if name in found) >= 2
+    ]
+    picked: list[str] = []
+    for name in shared + [name for name in names if name not in shared]:
+        if name not in picked:
+            picked.append(name)
+        if len(picked) >= max(1, limit):
+            break
+    label = (who_label or "").strip() or lab_compare_who_label(folded)
+    lines = [
+        f"已按{label}档整理两期对照，打开可看表：",
+        url,
+        "",
+        "按同名项目对照如下（只列数值和参考标记，不下结论）：",
+    ]
+    for name in picked:
+        lines.append("")
+        lines.append(f"· {name}")
+        for period, found in indexed:
+            metric = found.get(name)
+            if not metric:
+                continue
+            date = str(period.get("exam_date") or "").strip() or "日期未识别"
+            lines.append(f"  {date}：{_compare_value_bit(metric)}")
+    lines.append("")
+    lines.append("以上只对照已识别项目，不下结论。")
+    return "\n".join(lines).strip()
+
+
+def _exam_date_parts(exam: str) -> tuple[int, int, int] | None:
+    match = re.search(
+        r"(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})",
+        exam or "",
+    )
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _column_labels(dates: list[str]) -> list[str]:
+    parts = [_exam_date_parts(item) for item in dates]
+    show_year = bool(parts) and all(parts) and len({item[0] for item in parts if item}) > 1
+    labels: list[str] = []
+    for raw, part in zip(dates, parts):
+        if part is None:
+            labels.append((raw or "").strip() or "日期未识别")
+            continue
+        year, month, day = part
+        if show_year:
+            labels.append(f"{year}-{month:02d}-{day:02d}")
+        else:
+            labels.append(f"{month:02d}-{day:02d}")
+    return labels
+
+
+def _metric_float(metric: dict | None) -> float | None:
+    if not metric:
+        return None
+    value = metric.get("value")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _delta_bits(older: dict | None, newer: dict | None) -> tuple[str, str]:
+    """后一期减前一期。箭头只表示数值增减，不表示好转或恶化。"""
+    left = _metric_float(older)
+    right = _metric_float(newer)
+    if left is None or right is None:
+        return "", ""
+    diff = right - left
+    if abs(diff) < 1e-9:
+        return "0", ""
+    text = _fmt_num(abs(diff))
+    if diff > 0:
+        return f"+{text}", "↑"
+    return f"-{text}", "↓"
+
+
+def _range_mark(metric: dict | None) -> str:
+    """只照抄报告上的高低标记。空标记不推断。"""
+    if not metric:
+        return ""
+    flag = _compare_flag(metric)
+    if flag == "H":
+        return "↑"
+    if flag == "L":
+        return "↓"
+    if flag == "N":
+        return "范围内"
+    return ""
+
+
+def build_lab_compare_grid(periods: list[dict] | None) -> dict | None:
+    """两期同名指标表。没有两期返回 None。不下结论。"""
+    folded = _folded_lab_periods(periods)
+    if len(folded) < 2:
+        return None
+    pair = folded[-2:]
+    dates = [str(period.get("exam_date") or "").strip() for period in pair]
+    names, indexed = _indexed_lab_metrics(pair)
+    rows = []
+    for name in names:
+        cells = []
+        metrics = []
+        for _period, found in indexed:
+            metric = found.get(name)
+            metrics.append(metric)
+            cells.append({
+                "value": _fmt_num(metric.get("value")) if metric else "",
+                "unit": str((metric or {}).get("unit") or "").strip(),
+                "ref": str((metric or {}).get("ref_range") or "").strip(),
+                "mark": _range_mark(metric),
+            })
+        delta, delta_mark = _delta_bits(metrics[0], metrics[-1])
+        rows.append({
+            "name": name,
+            "cells": cells,
+            "delta": delta,
+            "delta_mark": delta_mark,
+        })
+    return {"columns": _column_labels(dates), "rows": rows}
 
 
 def summarize_lab_reports_for_card(reports, *, limit: int = 4) -> list[str]:

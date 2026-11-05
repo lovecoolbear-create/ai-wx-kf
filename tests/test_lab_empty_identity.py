@@ -378,14 +378,16 @@ def test_l5_ocr_fail_lab_describe_does_not_check_in(monkeypatch):
     pipe._pending_lab_compare = store
     store[(KF, USER)] = {"text": "帮我做个对比"}
     _image(pipe, "ocr-fail")
-    assert kf.sent == [sm.LAB_OCR_RESEND]
+    # 对照已经挂起时，识别失败先回重试，不进入图片描述，也不清掉挂起。
+    assert kf.sent == [sm.LAB_COMPARE_OCR_RETRY]
     _no_self_words(kf.sent)
     assert "血糖" not in kf.sent[0]
+    assert "覆盖" not in kf.sent[0]
     assert desc.understand_calls == 0
     snap = _snap()
     assert snap["reports"] == []
     assert snap["records"] == []
-    assert store.get((KF, USER)) == {"text": "帮我做个对比"}
+    assert store.get((KF, USER)) is not None
 
 
 def test_l5_save_gate_drops_metrics_and_self_attribution(monkeypatch):
