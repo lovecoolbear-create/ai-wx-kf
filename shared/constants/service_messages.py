@@ -280,11 +280,22 @@ REPORT_NEW_CLIENT_PREFILL = (
 REPORT_IDENTITY_HINT = (
     "还请直接回复「亲属」「只解读」或「新建」，以便我按您的选择处理这份报告。"
 )
-# 唯一亲属槽、性别对得上、但 OCR 姓名不是精确名：先问半句，确认前不落档。
+# 唯一亲属槽、性别对得上、但 OCR 姓名不是精确名：只问挂到哪一位。
+# 不把 VL 读出的姓名（尤其是「张雯爸爸」这类称呼）写进这句话。
 REPORT_IDENTITY_SOFT_ASK = (
-    "这份报告上的信息（{report_who}）和您当前档案（{profile_who}）对不上。\n"
-    "是{candidate}吗？回复「是」就记到这位，不会新建亲属，也不会改您本人档案。\n"
+    "是挂到{candidate}吗？回复「是」就记到这位，不会新建亲属，也不会改您本人档案。\n"
     "不是请回复「不是」。也可以回复「亲属」「只解读」或「新建」。"
+)
+# 有软候选时与 REPORT_IDENTITY_SOFT_ASK 同一句：只问「是挂到谁」，不领衔 OCR 名。
+REPORT_IDENTITY_SOFT_ASK_UNCLEAR = REPORT_IDENTITY_SOFT_ASK
+# 没有软候选，OCR 名又像称呼：只说姓名和档案对不上，不复读那个字符串。
+REPORT_IDENTITY_ASK_UNCLEAR = (
+    "这份报告上的信息和您当前档案（{profile_who}）对不上。\n"
+    "请回复怎么处理：\n"
+    "1）记到亲属档（朋友也记在这里，每位客户最多 2 位）\n"
+    "2）只解读，不建档\n"
+    "3）新建客户档案\n"
+    "回复「亲属」「朋友」「只解读」或「新建」即可。"
 )
 # 身份还挂着，图里已经认出至少两个体检日：不出对照表，也不拿库里的旧行凑。
 LAB_IDENTITY_TWO_DATES_SOFT = (

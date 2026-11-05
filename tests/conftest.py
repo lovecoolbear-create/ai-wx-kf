@@ -14,6 +14,12 @@ def _disable_advisor_isolation(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_compare_media_grace(monkeypatch):
+    """生产里「对比」会短等随后的图。测试默认不等，单独用例再打开。"""
+    monkeypatch.setattr("gateway.pipeline.LAB_COMPARE_MEDIA_GRACE_S", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _test_signing_secret(monkeypatch):
     # P0-2 后 H5 签名缺密钥直接抛错；测试统一用固定测试密钥
     # （test_personal_h5 等自带 setenv 的不受影响）
