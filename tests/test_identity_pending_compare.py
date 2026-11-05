@@ -17,7 +17,9 @@ from ai_platform.understand.report_ocr import (
     DEFAULT_REPORT_OCR_TIMEOUT_S, ReportExtraction, ReportMetric, ReportPeriod,
 )
 from shared.utils.report_identity import (
-    resolve_report_subject, soft_relative_candidate, soft_relative_confirm_answer,
+    IdentityMismatch, format_report_identity_prompt, looks_like_kinship_nickname,
+    open_pending_soft_relative, resolve_report_subject, soft_relative_candidate,
+    soft_relative_confirm_answer,
 )
 from shared.utils.report_text import lab_compare_link_periods, mentions_two_lab_dates
 
@@ -37,6 +39,40 @@ def test_two_date_utterance_and_soft_answer_parsing():
     assert soft_relative_confirm_answer("是吗") is None
     assert soft_relative_confirm_answer("只解读") is None
     assert soft_relative_confirm_answer("新建") is None
+
+
+def test_kinship_nickname_is_not_asserted_as_report_name():
+    assert looks_like_kinship_nickname("张雯爸爸")
+    assert looks_like_kinship_nickname("李妈妈")
+    assert looks_like_kinship_nickname("父母")
+    assert not looks_like_kinship_nickname("张华斌")
+    assert not looks_like_kinship_nickname("王五")
+    mm = IdentityMismatch(
+        profile_age=45, profile_gender="男", report_age=None,
+        report_gender="男", report_name="张雯爸爸", profile_name="大熊",
+        reasons=["姓名 大熊≠张雯爸爸"],
+    )
+    soft = format_report_identity_prompt(mm, candidate="张华斌（爸爸）")
+    assert "张雯爸爸" not in soft
+    assert "是张华斌（爸爸）吗" in soft
+    assert "亲属" in soft
+    plain = format_report_identity_prompt(mm)
+    assert "张雯爸爸" not in plain
+    assert "姓名看不清" in plain
+    assert "记到亲属档" in plain
+    assert "是张华斌" not in plain
+    real = IdentityMismatch(
+        profile_age=45, profile_gender="男", report_age=70,
+        report_gender="男", report_name="张华斌", profile_name="大熊",
+        reasons=["年龄"],
+    )
+    asked = format_report_identity_prompt(real)
+    assert "张华斌" in asked and "70" in asked
+    dad = SimpleNamespace(
+        id=3, slot=1, name="张华斌", age=68, gender="男", relation="爸爸")
+    exact = open_pending_soft_relative([dad], "张华斌", "男", allow_exact=True)
+    assert exact["name"] == "张华斌" and exact["relative_id"] == 3
+    assert open_pending_soft_relative([dad], "张华斌", "男") is None
 
 
 def test_soft_candidate_only_for_one_gender_match():
@@ -454,6 +490,210 @@ def test_empty_identity_compare_still_asks_who(monkeypatch):
     assert "按同名项目对照" not in reply
     assert pipe._pending_report_identity[(kf_id, user)]["reason"] == "empty_identity"
     assert len(_snap(user, kf_id)["reports"]) == 1
+
+
+def _stale_pending(pipe, kf_id, user, *, name="张雯爸爸", dates=("2026-10-29",)):
+    """部署前留下的身份挂起：有 VL 昵称，没有 soft_relative。"""
+    pipe._pending_report_identity[(kf_id, user)] = {
+        "payload": {
+            "doc_kind": "lab_report",
+            "patient_name": name,
+            "gender": "男",
+            "exam_date": dates[-1],
+            "metrics": [],
+            "summary": "旧挂起",
+        },
+        "period_payloads": [
+            {
+                "doc_kind": "lab_report",
+                "patient_name": name,
+                "gender": "男",
+                "exam_date": day,
+                "metrics": [],
+                "summary": day,
+            }
+            for day in dates
+        ],
+        "mismatch": {
+            "profile_age": 45,
+            "profile_gender": "男",
+            "profile_name": "大熊",
+            "report_age": None,
+            "report_gender": "男",
+            "report_name": name,
+            "reasons": [f"姓名 大熊≠{name}"],
+        },
+        "ask_kind": "name_mismatch",
+        "open_kfid": kf_id,
+        "asked_at": 1.0,
+    }
+
+
+def test_stale_pending_without_soft_compare_asks_relative(monkeypatch):
+    """陈旧挂起没有 soft_relative。「对比」重算唯一亲属，不把 VL 昵称当报告姓名。"""
+    workdir = _setup(monkeypatch, "t_id_stale_")
+    user, kf_id = "u_id_stale", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, _kf = _pipe(monkeypatch, workdir, [])
+    _stale_pending(pipe, kf_id, user)
+    before = _snap(user, kf_id)
+    reply = _say(pipe, kf_id, user, "对比", "cmp")
+    assert "张华斌" in reply
+    assert "吗" in reply
+    assert "张雯爸爸" not in reply
+    assert "这份报告上的信息（张雯爸爸" not in reply
+    assert "目前只识别到一份" not in reply
+    pending = pipe._pending_report_identity[(kf_id, user)]
+    assert pending["soft_relative"]["relative_id"] == rel_id
+    assert pending["soft_relative"]["name"] == "张华斌"
+    mid = _snap(user, kf_id)
+    assert mid == before
+
+    filed = _say(pipe, kf_id, user, "是", "yes")
+    assert "收到体检报告" in filed
+    after = _snap(user, kf_id)
+    assert after["profile"] == ("大熊", 45, "男")
+    assert after["relatives"] == [(rel_id, "张华斌", "男", "爸爸")]
+    assert after["reports"]
+    assert {row[1] for row in after["reports"]} == {"relative"}
+    assert {row[2] for row in after["reports"]} == {rel_id}
+    assert all(name != "张雯爸爸" for _i, name, _g, _r in after["relatives"])
+    assert all(nick != "张雯爸爸" for _uid, nick, _a, _g in after["people"])
+    assert (kf_id, user) not in pipe._pending_report_identity
+
+
+def test_stale_pending_two_date_utterance_uses_soft_copy(monkeypatch):
+    """客户先说图里有两个日期：即使挂起里只塌了一期，也不复读 VL 昵称。"""
+    workdir = _setup(monkeypatch, "t_id_stale_two_")
+    user, kf_id = "u_id_stale_two", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, _kf = _pipe(monkeypatch, workdir, [])
+    _stale_pending(pipe, kf_id, user)
+    reply = _say(
+        pipe, kf_id, user,
+        "这张图里有我朋友2个日期的体检报告，帮我做个对比", "cmp")
+    assert "是挂到张华斌（爸爸）吗" in reply
+    assert "张雯爸爸" not in reply
+    assert "目前只识别到一份" not in reply
+    pending = pipe._pending_report_identity[(kf_id, user)]
+    assert pending["soft_relative"]["relative_id"] == rel_id
+    snap = _snap(user, kf_id)
+    assert snap["reports"] == []
+    assert snap["relatives"] == [(rel_id, "张华斌", "男", "爸爸")]
+    assert snap["profile"] == ("大熊", 45, "男")
+
+
+def test_merge_open_pending_recomputes_soft(monkeypatch):
+    """连发并入时 soft 缺失：重算，并在问法变化时补一句，不落档、不复读昵称。"""
+    workdir = _setup(monkeypatch, "t_id_merge_")
+    user, kf_id = "u_id_merge", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, kf = _pipe(monkeypatch, workdir, [_page(periods=_metric_periods())])
+    _stale_pending(pipe, kf_id, user)
+    _run_image(pipe, kf_id, user)
+    pending = pipe._pending_report_identity[(kf_id, user)]
+    assert pending["soft_relative"]["name"] == "张华斌"
+    assert pending["soft_relative"]["relative_id"] == rel_id
+    assert pending["mismatch"]["report_name"] == "张雯爸爸"
+    assert len(pipe._pending_normal_dates(pending)) == 2
+    blob = "\n".join(kf.sent)
+    assert "张雯爸爸" not in blob
+    assert "是挂到张华斌（爸爸）吗" in blob
+    snap = _snap(user, kf_id)
+    assert snap["profile"] == ("大熊", 45, "男")
+    assert snap["relatives"] == [(rel_id, "张华斌", "男", "爸爸")]
+    assert snap["reports"] == []
+    assert all(nick != "张雯爸爸" for _uid, nick, _a, _g in snap["people"])
+
+
+def test_merge_open_pending_updates_changed_ocr_name(monkeypatch):
+    """后到的 OCR 姓名变了：挂起改用新名字，精确对上唯一亲属也只问、不静默落档。"""
+    workdir = _setup(monkeypatch, "t_id_merge_name_")
+    user, kf_id = "u_id_merge_name", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, kf = _pipe(
+        monkeypatch, workdir, [_page(name="张华斌", periods=_metric_periods())])
+    _stale_pending(pipe, kf_id, user)
+    _run_image(pipe, kf_id, user)
+    pending = pipe._pending_report_identity[(kf_id, user)]
+    assert pending["mismatch"]["report_name"] == "张华斌"
+    assert pending["soft_relative"]["relative_id"] == rel_id
+    blob = "\n".join(kf.sent)
+    assert "张雯爸爸" not in blob
+    assert "张华斌" in blob and "吗" in blob
+    snap = _snap(user, kf_id)
+    assert snap["relatives"] == [(rel_id, "张华斌", "男", "爸爸")]
+    assert snap["profile"] == ("大熊", 45, "男")
+    assert snap["reports"] == []
+
+
+def test_compare_waits_for_inflight_ocr_before_identity_hold(monkeypatch):
+    """对照句和还在识的图同一轮：短等 OCR 写回挂起，再问一次，不复读旧昵称。"""
+    import threading
+    import time
+
+    from gateway.debounce.debouncer import BufferedMessage, MessageBatch
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class _Slow:
+        def extract(self, image_bytes):
+            started.set()
+            assert release.wait(5)
+            return _page(name="张华斌", periods=_metric_periods())
+
+    workdir = _setup(monkeypatch, "t_id_wait_")
+    user, kf_id = "u_id_wait", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, kf = _pipe(monkeypatch, workdir, [])
+    pipe.report_extractor = _Slow()
+    _stale_pending(pipe, kf_id, user)
+    entered = asyncio.Event()
+    original = pipe._wait_lab_ocr_before_identity_hold
+
+    async def _wrapped(*args, **kwargs):
+        entered.set()
+        return await original(*args, **kwargs)
+
+    pipe._wait_lab_ocr_before_identity_hold = _wrapped
+
+    async def _go():
+        img = asyncio.create_task(pipe._process_msg(kf_id, _image(user, kf_id, "img-wait")))
+        assert await asyncio.to_thread(started.wait, 5)
+        batch = MessageBatch(
+            open_kfid=kf_id, external_userid=user,
+            messages=[BufferedMessage(
+                type="text", content="对比", timestamp=time.time(), msg_id="cmp")])
+        flush = asyncio.create_task(pipe._on_flush(batch))
+        await asyncio.wait_for(entered.wait(), 5)
+        release.set()
+        await img
+        await flush
+
+    asyncio.run(_go())
+    blob = "\n".join(kf.sent)
+    assert "张雯爸爸" not in blob
+    assert "是挂到张华斌（爸爸）吗" in blob
+    asks = [text for text in kf.sent if "吗" in text]
+    assert len(asks) == 1
+    pending = pipe._pending_report_identity[(kf_id, user)]
+    assert pending["mismatch"]["report_name"] == "张华斌"
+    assert pending["soft_relative"]["relative_id"] == rel_id
+    snap = _snap(user, kf_id)
+    assert snap["reports"] == []
+    assert snap["relatives"] == [(rel_id, "张华斌", "男", "爸爸")]
+    assert snap["profile"] == ("大熊", 45, "男")
 
 
 def test_compare_without_pending_still_uses_two_db_periods(monkeypatch):

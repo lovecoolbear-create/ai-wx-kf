@@ -284,12 +284,15 @@ def soft_relative_candidate(relatives, report_name, report_gender) -> Optional[d
     gender = _norm_gender(report_gender)
     if not person["gender"] or not gender or person["gender"] != gender:
         return None
-    display = person["display_name"]
-    if not display:
+    if not person["display_name"]:
         return None
     wanted = _norm_name(report_name)
     if person["name"] and wanted and person["name"] == wanted:
         return None
+    return _soft_relative_dict(rels, person)
+
+
+def _soft_relative_dict(rels, person) -> dict:
     rid = person["relative_id"]
     try:
         rid = int(rid) if rid not in (None, "") else None
@@ -297,10 +300,36 @@ def soft_relative_candidate(relatives, report_name, report_gender) -> Optional[d
         rid = None
     return {
         "relative_id": rid,
-        "name": display,
+        "name": person["display_name"],
         "relation": _relation_label(rels[0]),
         "slot": person["slot"],
     }
+
+
+def open_pending_soft_relative(
+    relatives, report_name, report_gender, *, allow_exact: bool = False,
+) -> Optional[dict]:
+    """挂起包重算软候选。不落档。
+
+    与 soft_relative_candidate 相同。allow_exact 时，OCR 名已经精确等于
+    唯一同性别亲属，也留下确认对象：已经挂起的包不能改成静默归档。
+    """
+    found = soft_relative_candidate(relatives, report_name, report_gender)
+    if found is not None or not allow_exact:
+        return found
+    rels = list(relatives or [])
+    if len(rels) != 1:
+        return None
+    person = _person_from(rels[0], kind="relative")
+    gender = _norm_gender(report_gender)
+    if not person["gender"] or not gender or person["gender"] != gender:
+        return None
+    if not person["display_name"]:
+        return None
+    wanted = _norm_name(report_name)
+    if not (person["name"] and wanted and person["name"] == wanted):
+        return None
+    return _soft_relative_dict(rels, person)
 
 
 _SOFT_YES = re.compile(
@@ -395,6 +424,73 @@ def report_has_patient_name(extraction) -> bool:
     if not name or name.casefold() in _NOT_A_PATIENT_NAME:
         return False
     return True
+
+
+# OCR 把亲属称呼粘在姓名后面（张雯爸爸）。不当成报告上的正式姓名念出来。
+_KINSHIP_NICK_SUFFIX = re.compile(r"(?:父母|[爸妈亲])$")
+
+
+def looks_like_kinship_nickname(name: Optional[str]) -> bool:
+    """姓名本身是称呼，或尾巴是爸/妈/父母/亲。真名（张华斌）不是。"""
+    text = re.sub(r"\s+", "", str(name or "").strip())
+    if not text:
+        return False
+    if text in _CLEAR_RELATIVE_TERMS or text in {"父母", "亲人", "亲戚", "家人"}:
+        return True
+    return bool(_KINSHIP_NICK_SUFFIX.search(text))
+
+
+def mismatch_from_pending(pending: dict | None) -> IdentityMismatch:
+    """从挂起包还原核对对象。mismatch 缺姓名时用 payload 里的 OCR 名。"""
+    pending = pending if isinstance(pending, dict) else {}
+    mm = pending.get("mismatch") if isinstance(pending.get("mismatch"), dict) else {}
+    payload = pending.get("payload") if isinstance(pending.get("payload"), dict) else {}
+    report_name = mm.get("report_name")
+    if report_name in (None, ""):
+        report_name = payload.get("patient_name")
+    report_gender = mm.get("report_gender") or payload.get("gender")
+    report_age = mm.get("report_age")
+    if report_age is None:
+        report_age = payload.get("age")
+    return IdentityMismatch(
+        profile_age=mm.get("profile_age"),
+        profile_gender=mm.get("profile_gender"),
+        report_age=report_age,
+        report_gender=report_gender,
+        report_name=report_name,
+        profile_name=mm.get("profile_name"),
+        reasons=list(mm.get("reasons") or []),
+    )
+
+
+def format_report_identity_prompt(
+    mismatch: IdentityMismatch, *, candidate: str = "", two_dates: bool = False,
+) -> str:
+    """身份询问。有软候选时不把 VL 亲属昵称当报告姓名；没有时也不复读这种昵称。"""
+    from shared.constants import service_messages as sm
+
+    label = (candidate or "").strip()
+    if two_dates and label:
+        return sm.LAB_IDENTITY_TWO_DATES_SOFT.format(candidate=label)
+    if two_dates:
+        return sm.LAB_IDENTITY_TWO_DATES_ASK
+    profile_who = mismatch.profile_who()
+    nick = looks_like_kinship_nickname(mismatch.report_name)
+    if label and nick:
+        return sm.REPORT_IDENTITY_SOFT_ASK_UNCLEAR.format(
+            profile_who=profile_who, candidate=label)
+    if label:
+        return sm.REPORT_IDENTITY_SOFT_ASK.format(
+            report_who=mismatch.report_who(),
+            profile_who=profile_who,
+            candidate=label,
+        )
+    if nick:
+        return sm.REPORT_IDENTITY_ASK_UNCLEAR.format(profile_who=profile_who)
+    return sm.REPORT_IDENTITY_ASK.format(
+        report_who=mismatch.report_who(),
+        profile_who=profile_who,
+    )
 
 
 def clear_relative_address(texts) -> str | None:

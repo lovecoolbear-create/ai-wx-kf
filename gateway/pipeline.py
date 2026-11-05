@@ -114,6 +114,8 @@ LAB_REPORT_UPLOAD_SESSION_SEC = 20 * 60
 LAB_REPORT_ASSESS_FAIL_COOLDOWN_SEC = 90
 # sync_msg 45009 后本进程停手，避免回调重试把频率限制打得更死。
 SYNC_MSG_BACKOFF_SEC = 60
+# 对照句碰上还在识的体检图：短等这一轮 OCR 落进挂起包。不改识图超时本身。
+LAB_IDENTITY_OCR_WAIT_S = 8.0
 _SEEN_MSGID_CAP = 4096
 # systemd 默认 TimeoutStopSec / TimeoutStartSec。启动补拉和关停冲刷
 # 必须在这之前结束，否则 SIGKILL 会砍掉还在飞的模型调用。
@@ -388,6 +390,10 @@ class KfPipeline:
         self._lab_report_settle_gen: dict[tuple[str, str], int] = {}
         # 图片去重缓存：key -> (expire_ts, extraction.model_dump())
         self._lab_image_cache: dict[str, tuple[float, dict]] = {}
+        # 本轮体检图 OCR 还在飞。身份对照短等它，避免先用陈旧挂起包开口。
+        self._lab_ocr_inflight: dict[tuple[str, str], asyncio.Event] = {}
+        # 防抖冲刷正在组织身份回复。并入挂起时只改包，不另发一句。
+        self._hold_reply_inflight: set[tuple[str, str]] = set()
         # 评估单飞 / 失败冷却 / 已尝试空结果：key=(external_userid, metrics_fp)
         self._assess_inflight: dict[tuple[str, str], asyncio.Task] = {}
         self._assess_failed_at: dict[tuple[str, str], float] = {}
@@ -710,12 +716,17 @@ class KfPipeline:
             # 这里必须继续传入原始 image_bytes，不能改成送去 VL 的缩图。
             extraction = self._lab_image_cache_get(external_userid, media_id, image_bytes)
             if extraction is None:
+                # 事件在提取返回时就置位。后面的归并是同步的，要等本函数
+                # 回到事件循环，冲刷里的短等才会继续，所以能看见刚写好的挂起包。
+                self._arm_lab_ocr(open_kfid, external_userid)
                 try:
                     extraction = await asyncio.to_thread(
                         self.report_extractor.extract, image_bytes)
                 except Exception as e:
                     logger.warning("体检报告提取异常: %s", e)
                     extraction = None
+                finally:
+                    self._release_lab_ocr(open_kfid, external_userid)
                 if extraction is not None and getattr(
                         extraction, "doc_kind", "") == "lab_report":
                     self._lab_image_cache_put(
@@ -751,8 +762,8 @@ class KfPipeline:
                 )
                 from persistence.report_repository import ReportRepository
                 from shared.utils.report_identity import (
-                    format_soft_relative_label, merge_relative_people,
-                    resolve_report_subject,
+                    format_report_identity_prompt, format_soft_relative_label,
+                    merge_relative_people, resolve_report_subject,
                 )
                 key = (open_kfid, external_userid)
                 prefill_who = None
@@ -797,25 +808,29 @@ class KfPipeline:
                             merged_periods[0] if len(merged_periods) == 1
                             else dict(merged_periods[-1])
                         )
+                        before_ask = None
+                        if pending.get("reason") != "empty_identity":
+                            before_ask = self._identity_pending_compare_reply(pending)
                         pending["period_payloads"] = merged_periods
-                        mm = dict(pending.get("mismatch") or {})
-                        if payload.get("patient_name") and not mm.get("report_name"):
-                            mm["report_name"] = payload.get("patient_name")
-                        if payload.get("age") is not None and mm.get("report_age") is None:
-                            mm["report_age"] = payload.get("age")
-                        if payload.get("gender") and not mm.get("report_gender"):
-                            mm["report_gender"] = payload.get("gender")
                         pending["payload"] = payload
-                        pending["mismatch"] = mm
+                        refreshed = self._refresh_merged_identity_ask(
+                            session, profile, open_kfid, external_userid,
+                            pending, payload, before_ask=before_ask)
                         self._pending_report_identity[key] = pending
                         self._log_incoming(
                             open_kfid, external_userid,
                             f"[体检报告-身份不符合并] {extraction.summary}", "image")
-                        logger.info(
-                            "连发报告已并入身份挂起包（不重复询问） -> %s metrics=%d periods=%d",
-                            external_userid[:8],
-                            sum(len(item.get("metrics") or []) for item in merged_periods),
-                            len(merged_periods))
+                        metrics_n = sum(
+                            len(item.get("metrics") or []) for item in merged_periods)
+                        if refreshed:
+                            self._send(open_kfid, external_userid, refreshed)
+                            logger.info(
+                                "身份挂起按新识别刷新询问 -> %s metrics=%d periods=%d",
+                                external_userid[:8], metrics_n, len(merged_periods))
+                        else:
+                            logger.info(
+                                "连发报告已并入身份挂起包（不重复询问） -> %s metrics=%d periods=%d",
+                                external_userid[:8], metrics_n, len(merged_periods))
                         return
 
                     # 先归人：本人 / 已有亲属 / 新建亲属 / 问一句。不静默猜。
@@ -867,18 +882,12 @@ class KfPipeline:
                         self._recent_lab_report_ack.pop(key, None)
                         self._recent_lab_report_wait.pop(key, None)
                         self._lab_report_link_sent.pop(key, None)
+                        label = ""
                         if soft:
-                            reply = sm.REPORT_IDENTITY_SOFT_ASK.format(
-                                report_who=mismatch.report_who(),
-                                profile_who=mismatch.profile_who(),
-                                candidate=format_soft_relative_label(
-                                    soft["name"], soft.get("relation")),
-                            )
-                        else:
-                            reply = sm.REPORT_IDENTITY_ASK.format(
-                                report_who=mismatch.report_who(),
-                                profile_who=mismatch.profile_who(),
-                            )
+                            label = format_soft_relative_label(
+                                soft["name"], soft.get("relation"))
+                        reply = format_report_identity_prompt(
+                            mismatch, candidate=label, two_dates=False)
                         self._log_incoming(
                             open_kfid, external_userid,
                             f"[体检报告-身份不符] {extraction.summary}", "image")
@@ -935,10 +944,7 @@ class KfPipeline:
                                     "open_kfid": open_kfid,
                                     "asked_at": time.time(),
                                 }
-                                reply = sm.REPORT_IDENTITY_ASK.format(
-                                    report_who=mismatch.report_who(),
-                                    profile_who=mismatch.profile_who(),
-                                )
+                                reply = format_report_identity_prompt(mismatch)
                                 self._send(open_kfid, external_userid, reply)
                                 return
                             relative_id = rrepo.sync_relative(client_id, entry).id
@@ -1948,10 +1954,8 @@ class KfPipeline:
                 profile_name=getattr(profile, "nickname", None),
                 reasons=["亲属档已满 2 位"],
             )
-            return sm.REPORT_IDENTITY_ASK.format(
-                report_who=mismatch.report_who(),
-                profile_who=mismatch.profile_who(),
-            ), "lab_empty_slots_full"
+            from shared.utils.report_identity import format_report_identity_prompt
+            return format_report_identity_prompt(mismatch), "lab_empty_slots_full"
         from persistence.report_repository import ReportRepository
         rel = ReportRepository(session).sync_relative(profile.id, entry)
         label = relation or name or ""
@@ -2551,12 +2555,16 @@ class KfPipeline:
         msgids = [m.msg_id for m in batch.messages if m.msg_id]
         prev = self._effect_msgids
         self._effect_msgids = msgids
+        hold_key = (batch.open_kfid, batch.external_userid)
+        self._hold_reply_inflight.add(hold_key)
         try:
             texts = [m.content for m in batch.messages]
             first_msgid = next((m.msg_id for m in batch.messages if m.msg_id), "")
             if len(texts) > 1:
                 logger.info("防抖合批: %d 条 -> %s", len(texts), batch.external_userid[:8])
             try:
+                await self._wait_lab_ocr_before_identity_hold(
+                    batch.open_kfid, batch.external_userid, texts)
                 reply = self._reply(texts, batch.open_kfid, batch.external_userid,
                                     first_msgid)
             except Exception:
@@ -2579,6 +2587,7 @@ class KfPipeline:
             if reply:
                 self._send(batch.open_kfid, batch.external_userid, reply)
         finally:
+            self._hold_reply_inflight.discard(hold_key)
             self._effect_msgids = prev
             left = self._unflushed.get(batch.open_kfid, 0) - len(batch.messages)
             self._unflushed[batch.open_kfid] = max(0, left)
@@ -2847,6 +2856,8 @@ class KfPipeline:
                     return reply
                 if soft_answer == "no":
                     pending_ri.pop("soft_relative", None)
+                    # 客户明确否认后不再把同一亲属问回去。
+                    pending_ri["soft_declined"] = True
                     self._pending_report_identity[key] = pending_ri
                     reply = self._restate_report_identity_ask(pending_ri)
                     msglog.log(
@@ -2864,8 +2875,12 @@ class KfPipeline:
                     pending_payload = pending_ri.get("payload")
                     if not isinstance(pending_payload, dict):
                         pending_payload = {}
+                    # 只有一份、而且真有指标：整理这一份。没指标或认不出日期，重申身份。
+                    has_body = bool(
+                        pending_payload.get("metrics") or pending_payload.get("findings"))
                     single_unfiled = (
                         wants_compare and not wants_dates and len(dates) < 2
+                        and has_body
                         and self._payload_is_unfiled_lab(pending_payload)
                     )
                     if single_unfiled:
@@ -2875,7 +2890,8 @@ class KfPipeline:
                         if overall:
                             return overall
                     reply = self._hold_identity_instead_of_compare(
-                        session, open_kfid, external_userid, pending_ri)
+                        session, open_kfid, external_userid, pending_ri,
+                        user_text=user_line or text)
                     return reply
                 # 「整体分析这份体检报告」在挂起态视作只解读
                 if choice is None and is_lab_report_overall_ask(
@@ -2885,8 +2901,13 @@ class KfPipeline:
                     # 未选：保留挂起，轻提示；当前句若像普通闲聊则继续链路
                     # 短句回写 = 续期（PendingStore.__setitem__ 重置 expires_at）
                     if len((text or "").strip()) <= 20:
+                        refreshed = self._refresh_pending_soft(
+                            session, profile, external_userid, pending_ri)
                         self._pending_report_identity[key] = pending_ri
-                        reply = sm.REPORT_IDENTITY_HINT
+                        if refreshed and self._soft_candidate_label(pending_ri):
+                            reply = self._restate_report_identity_ask(pending_ri)
+                        else:
+                            reply = sm.REPORT_IDENTITY_HINT
                         msglog.log(open_kfid, external_userid, "out", reply,
                                    gate_action="report_identity_hint")
                         return reply
@@ -5099,45 +5120,171 @@ class KfPipeline:
             return ""
         return format_soft_relative_label(soft.get("name"), soft.get("relation"))
 
+    def _arm_lab_ocr(self, open_kfid: str, external_userid: str) -> None:
+        key = (open_kfid, external_userid)
+        ev = self._lab_ocr_inflight.get(key)
+        if ev is None:
+            ev = asyncio.Event()
+            self._lab_ocr_inflight[key] = ev
+        ev.clear()
+
+    def _release_lab_ocr(self, open_kfid: str, external_userid: str) -> None:
+        ev = self._lab_ocr_inflight.get((open_kfid, external_userid))
+        if ev is not None:
+            ev.set()
+
+    async def _wait_lab_ocr_before_identity_hold(
+            self, open_kfid: str, external_userid: str, texts: list[str],
+    ) -> None:
+        """同一轮识图还没写完挂起包时，对照句先短等。超时仍按当前挂起回复。"""
+        user_line = user_text_only(texts) or "\n".join(
+            t for t in (texts or []) if t)
+        if not (is_lab_report_compare_ask(user_line, report_context=True)
+                or mentions_two_lab_dates(user_line)):
+            return
+        key = (open_kfid, external_userid)
+        pending = self._pending_report_identity.get(key)
+        if not isinstance(pending, dict) or pending.get("reason") == "empty_identity":
+            return
+        ev = self._lab_ocr_inflight.get(key)
+        if ev is None or ev.is_set():
+            return
+        logger.info("身份对照短等本轮识图 -> %s", external_userid[:8])
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=LAB_IDENTITY_OCR_WAIT_S)
+        except asyncio.TimeoutError:
+            logger.info(
+                "身份对照短等识图未完成，先按挂起回复 -> %s", external_userid[:8])
+
+    def _apply_pending_ocr_name(self, pending: dict, payload: dict) -> bool:
+        """新 OCR 姓名写回 mismatch。变了才返回 True。空姓名不冲掉已有的。"""
+        mm = dict(pending.get("mismatch") or {})
+        new_name = str(payload.get("patient_name") or "").strip()
+        old_name = str(mm.get("report_name") or "").strip()
+        changed = bool(new_name and new_name != old_name)
+        if new_name and (changed or not old_name):
+            mm["report_name"] = new_name
+        if payload.get("age") is not None and (
+                changed or mm.get("report_age") is None):
+            mm["report_age"] = payload.get("age")
+        if payload.get("gender") and (changed or not mm.get("report_gender")):
+            mm["report_gender"] = payload.get("gender")
+        pending["mismatch"] = mm
+        return changed
+
+    def _refresh_pending_soft(
+            self, session, profile, external_userid: str, pending: dict,
+            *, name_changed: bool = False,
+    ) -> bool:
+        """soft 缺失，或 OCR 姓名变了：按当前亲属槽重算。不新建、不覆盖亲属。"""
+        if not isinstance(pending, dict):
+            return False
+        if (pending.get("reason") == "empty_identity"
+                or pending.get("ask_kind") == "empty_identity"
+                or pending.get("soft_declined")):
+            return False
+        from persistence.report_repository import ReportRepository
+        from shared.utils.report_identity import (
+            merge_relative_people, open_pending_soft_relative,
+        )
+
+        existing = pending.get("soft_relative")
+        has_soft = (
+            isinstance(existing, dict) and (existing.get("name") or "").strip()
+        )
+        if has_soft and not name_changed:
+            return False
+        relatives = merge_relative_people(
+            ReportRepository(session).list_relatives(profile.id),
+            ClientRepository(session).list_relatives(external_userid),
+        )
+        mm = pending.get("mismatch") if isinstance(pending.get("mismatch"), dict) else {}
+        payload = pending.get("payload") if isinstance(pending.get("payload"), dict) else {}
+        report_name = mm.get("report_name") or payload.get("patient_name")
+        report_gender = mm.get("report_gender") or payload.get("gender")
+        candidate = open_pending_soft_relative(
+            relatives, report_name, report_gender, allow_exact=name_changed)
+        if not candidate:
+            if has_soft and name_changed:
+                pending.pop("soft_relative", None)
+                return True
+            return False
+        new_soft = {
+            "relative_id": candidate.get("relative_id"),
+            "name": candidate.get("name"),
+            "relation": candidate.get("relation") or "",
+        }
+        if existing == new_soft:
+            return False
+        pending["soft_relative"] = new_soft
+        return True
+
+    def _refresh_merged_identity_ask(
+            self, session, profile, open_kfid: str, external_userid: str,
+            pending: dict, payload: dict, *, before_ask: str | None,
+    ) -> str | None:
+        """并入挂起后，姓名变了或还没有 soft 就重算。问法变了才返回要补发的一句。"""
+        if pending.get("reason") == "empty_identity":
+            self._apply_pending_ocr_name(pending, payload)
+            return None
+        name_changed = self._apply_pending_ocr_name(pending, payload)
+        soft_missing = not (
+            isinstance(pending.get("soft_relative"), dict)
+            and (pending["soft_relative"].get("name") or "").strip()
+        )
+        if name_changed or soft_missing:
+            self._refresh_pending_soft(
+                session, profile, external_userid, pending,
+                name_changed=name_changed)
+        after = self._identity_pending_compare_reply(pending)
+        if before_ask is None or after == before_ask:
+            return None
+        if (open_kfid, external_userid) in self._hold_reply_inflight:
+            return None
+        return after
+
     def _restate_report_identity_ask(self, pending: dict) -> str:
-        from shared.utils.report_identity import IdentityMismatch
-
-        label = self._soft_candidate_label(pending)
-        mm = pending.get("mismatch") or {}
-        mismatch = IdentityMismatch(
-            profile_age=mm.get("profile_age"),
-            profile_gender=mm.get("profile_gender"),
-            report_age=mm.get("report_age"),
-            report_gender=mm.get("report_gender"),
-            report_name=mm.get("report_name"),
-            profile_name=mm.get("profile_name"),
-            reasons=mm.get("reasons") or [],
-        )
-        if label:
-            return sm.REPORT_IDENTITY_SOFT_ASK.format(
-                report_who=mismatch.report_who(),
-                profile_who=mismatch.profile_who(),
-                candidate=label,
-            )
-        return sm.REPORT_IDENTITY_ASK.format(
-            report_who=mismatch.report_who(),
-            profile_who=mismatch.profile_who(),
+        from shared.utils.report_identity import (
+            format_report_identity_prompt, mismatch_from_pending,
         )
 
-    def _identity_pending_compare_reply(self, pending: dict) -> str:
+        return format_report_identity_prompt(
+            mismatch_from_pending(pending),
+            candidate=self._soft_candidate_label(pending),
+            two_dates=False,
+        )
+
+    def _identity_pending_compare_reply(
+            self, pending: dict, *, user_text: str = "",
+    ) -> str:
         """身份未确认时的对照句。两期只说实话，不拿库里旧行冒充这一张图。"""
-        dates = self._pending_normal_dates(pending)
-        label = self._soft_candidate_label(pending)
-        if len(dates) >= 2:
-            if label:
-                return sm.LAB_IDENTITY_TWO_DATES_SOFT.format(candidate=label)
-            return sm.LAB_IDENTITY_TWO_DATES_ASK
-        return self._restate_report_identity_ask(pending)
+        two = (
+            len(self._pending_normal_dates(pending)) >= 2
+            or mentions_two_lab_dates(user_text or "")
+        )
+        if not two:
+            return self._restate_report_identity_ask(pending)
+        from shared.utils.report_identity import (
+            format_report_identity_prompt, mismatch_from_pending,
+        )
+
+        return format_report_identity_prompt(
+            mismatch_from_pending(pending),
+            candidate=self._soft_candidate_label(pending),
+            two_dates=True,
+        )
 
     def _hold_identity_instead_of_compare(
             self, session, open_kfid: str, external_userid: str, pending: dict,
+            *, user_text: str = "",
     ) -> str:
-        reply = self._identity_pending_compare_reply(pending)
+        if pending.get("reason") != "empty_identity":
+            profile = ClientRepository(session).get_or_create(
+                external_userid, open_kfid)
+            self._refresh_pending_soft(
+                session, profile, external_userid, pending)
+        reply = self._identity_pending_compare_reply(
+            pending, user_text=user_text)
         self._pending_report_identity[(open_kfid, external_userid)] = pending
         MessageLogRepository(session).log(
             open_kfid, external_userid, "out", reply,
@@ -5652,7 +5799,8 @@ class KfPipeline:
             if (len(self._pending_normal_dates(pending_ri)) >= 2
                     or not self._payload_is_unfiled_lab(pending_payload)):
                 return self._hold_identity_instead_of_compare(
-                    session, open_kfid, external_userid, pending_ri)
+                    session, open_kfid, external_userid, pending_ri,
+                    user_text=text)
         payload = None
         if pending_ri and isinstance(pending_ri.get("payload"), dict):
             payload = pending_ri["payload"]
