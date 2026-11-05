@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -20,7 +21,7 @@ from ai_platform.understand.vl_models import vl_model_chain, with_vl_http_params
 logger = logging.getLogger("report_ocr")
 
 DASHSCOPE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-PROMPT_PATH = Path(__file__).resolve().parent / "prompt_report_v1.2.md"
+PROMPT_PATH = Path(__file__).resolve().parent / "prompt_report_v1.3.md"
 
 
 class ReportMetric(BaseModel):
@@ -31,6 +32,14 @@ class ReportMetric(BaseModel):
     category: str = "other"       # general/blood_rt/urine/biochem/immune/other
     ref_range: str = ""           # 报告印出的参考区间原文
     flag: str = ""                # H=偏高 L=偏低 N=正常 ""=报告未标注
+
+
+class ReportPeriod(BaseModel):
+    """同图里的一个体检日。只在提取结果里暂存，入库前摊成多行，不嵌进单行 JSON。"""
+    exam_date: Optional[str] = None
+    metrics: list[ReportMetric] = Field(default_factory=list)
+    findings: list[str] = Field(default_factory=list)
+    summary: str = ""
 
 
 class ReportExtraction(BaseModel):
@@ -45,6 +54,7 @@ class ReportExtraction(BaseModel):
     metrics: list[ReportMetric] = Field(default_factory=list)
     findings: list[str] = Field(default_factory=list)  # 影像/文字结论
     summary: str = ""
+    periods: list[ReportPeriod] = Field(default_factory=list)  # 同图多日；空=只有一期
     comments: str = ""              # AI 初步健康评估（参考性，H5 只读展示）
 
 
@@ -104,7 +114,10 @@ class ReportExtractor:
             if text.lower().startswith("json"):
                 text = text[4:]
         try:
-            result = ReportExtraction.model_validate(json.loads(text))
+            data = json.loads(text)
+            if isinstance(data, dict):
+                data["periods"] = _sanitize_periods(data.get("periods"))
+            result = ReportExtraction.model_validate(data)
         except (json.JSONDecodeError, ValueError) as e:
             logger.warning("体检报告提取解析失败: %s raw=%s", e, raw[:200])
             return None
@@ -118,12 +131,20 @@ class ReportExtractor:
             result.doc_kind = "physical_exam"
         else:
             result.doc_kind = "other"
-        # 容错：非法分组归类 other；指标数硬上限 40
+        # 容错：非法分组归类 other；指标数硬上限 40。日期写成 YYYY-MM-DD。
         valid_cats = {"general", "blood_rt", "urine", "biochem", "immune", "other"}
         for m in result.metrics:
             if m.category not in valid_cats:
                 m.category = "other"
         result.metrics = result.metrics[:40]
+        result.exam_date = normalize_exam_date(result.exam_date)
+        for period in result.periods:
+            period.exam_date = normalize_exam_date(period.exam_date)
+            for m in period.metrics:
+                if m.category not in valid_cats:
+                    m.category = "other"
+            period.metrics = period.metrics[:40]
+        result.periods = result.periods[:8]
         return result
 
 
@@ -235,4 +256,227 @@ def merge_report_payload(old_payload: dict | None, new_payload: dict) -> dict:
             merged["comments"] = old.get("comments") or ""
         if old.get("comments_assessed") and not merged.get("comments_assessed"):
             merged["comments_assessed"] = True
+    merged.pop("periods", None)
     return merged
+
+
+_COMPACT_EXAM_DATE = re.compile(r"^(20\d{2})(\d{2})(\d{2})$")
+_TEXT_EXAM_DATE = re.compile(
+    r"(20\d{2})\s*[年./\-]\s*(\d{1,2})\s*[月./\-]\s*(\d{1,2})"
+)
+
+
+def normalize_exam_date(value) -> Optional[str]:
+    """把水印/标签上的日期收成 YYYY-MM-DD。认不出的原文留下，不编一个日期。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"null", "none", "无", "未知", "未识别"}:
+        return None
+    compact = re.sub(r"\s+", "", text)
+    matched = _COMPACT_EXAM_DATE.fullmatch(compact)
+    if matched is None:
+        matched = _TEXT_EXAM_DATE.search(text)
+    if matched is None:
+        return text
+    year, month, day = (int(matched.group(i)) for i in (1, 2, 3))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return text
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def _metric_dicts(metrics) -> list[dict]:
+    """只要能变成数值的项目。没有数值的不编成指标。"""
+    rows: list[dict] = []
+    for metric in metrics or []:
+        if isinstance(metric, dict):
+            item = dict(metric)
+        elif hasattr(metric, "model_dump"):
+            item = metric.model_dump()
+        else:
+            continue
+        try:
+            if item.get("value") is None or item.get("value") == "":
+                continue
+            item["value"] = float(item["value"])
+        except (TypeError, ValueError):
+            continue
+        name = str(item.get("name") or "").strip()
+        kind = str(item.get("type") or "").strip()
+        if not name and not kind:
+            continue
+        item["name"] = name
+        rows.append(item)
+    return rows
+
+
+def _finding_lines(findings) -> list[str]:
+    lines: list[str] = []
+    for finding in findings or []:
+        text = str(finding or "").strip()
+        if text and text not in lines:
+            lines.append(text)
+    return lines[:40]
+
+
+def _sanitize_periods(raw) -> list[dict]:
+    """解析前丢掉坏掉的期次指标，避免一整张图因为某一期失败。"""
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict] = []
+    for period in raw[:8]:
+        if not isinstance(period, dict):
+            continue
+        item = dict(period)
+        item["metrics"] = _metric_dicts(item.get("metrics"))
+        findings = item.get("findings")
+        item["findings"] = findings if isinstance(findings, list) else []
+        item["summary"] = str(item.get("summary") or "")
+        cleaned.append(item)
+    return cleaned
+
+
+def _sort_period_payloads(periods: list[dict]) -> list[dict]:
+    dated = [p for p in periods if str(p.get("exam_date") or "").strip()]
+    undated = [p for p in periods if not str(p.get("exam_date") or "").strip()]
+    dated.sort(key=lambda p: str(p.get("exam_date") or ""))
+    return dated + undated
+
+
+def flatten_report_periods(extraction: ReportExtraction) -> list[ReportExtraction]:
+    """同图多个体检日拆成多份提取；同一天并成一份。
+
+    没有 periods，或拆完只剩一天，就还是一份（和原来一图一行一样）。
+    没有指标的期次丢掉，不编第二套数。同日只有文字结论的，并进当天那一期。
+    返回值的 periods 恒为空，调用方按 exam_date 各写一行。
+    """
+    parent = extraction
+    raw_periods = list(parent.periods or [])
+    if not raw_periods:
+        one = parent.model_dump()
+        one["periods"] = []
+        one["exam_date"] = normalize_exam_date(one.get("exam_date"))
+        return [ReportExtraction.model_validate(one)]
+
+    metric_buckets: dict[str, dict] = {}
+    order: list[str] = []
+    extras: list[dict] = []
+    for period in raw_periods:
+        exam_date = normalize_exam_date(period.exam_date)
+        metrics = _metric_dicts(period.metrics)
+        findings = _finding_lines(period.findings)
+        summary = (period.summary or "").strip()
+        if not metrics:
+            extras.append({
+                "exam_date": exam_date,
+                "findings": findings,
+                "summary": summary,
+            })
+            continue
+        key = exam_date or ""
+        if key not in metric_buckets:
+            metric_buckets[key] = {
+                "exam_date": exam_date,
+                "metrics": [],
+                "findings": [],
+                "summary": [],
+            }
+            order.append(key)
+        bucket = metric_buckets[key]
+        bucket["metrics"] = merge_report_metrics(bucket["metrics"], metrics)
+        for line in findings:
+            if line not in bucket["findings"]:
+                bucket["findings"].append(line)
+        if summary and summary not in bucket["summary"]:
+            bucket["summary"].append(summary)
+
+    if not metric_buckets:
+        one = parent.model_dump()
+        one["periods"] = []
+        one["exam_date"] = normalize_exam_date(one.get("exam_date"))
+        return [ReportExtraction.model_validate(one)]
+
+    dated_keys = [key for key in order if key]
+    # 已经有明确体检日时，没写日期的指标不另开一期，避免编出一个「日期未识别」。
+    if "" in metric_buckets and dated_keys:
+        blank = metric_buckets.pop("")
+        order.remove("")
+        if len(dated_keys) == 1:
+            target = metric_buckets[dated_keys[0]]
+            target["metrics"] = merge_report_metrics(target["metrics"], blank["metrics"])
+            for line in blank["findings"]:
+                if line not in target["findings"]:
+                    target["findings"].append(line)
+            for summary in blank["summary"]:
+                if summary not in target["summary"]:
+                    target["summary"].append(summary)
+    for extra in extras:
+        key = extra.get("exam_date") or ""
+        if key and key in metric_buckets:
+            target = key
+        elif not key and len(dated_keys) == 1:
+            target = dated_keys[0]
+        elif not key and len(order) == 1:
+            target = order[0]
+        else:
+            continue
+        bucket = metric_buckets[target]
+        for line in extra.get("findings") or []:
+            if line not in bucket["findings"]:
+                bucket["findings"].append(line)
+        summary = (extra.get("summary") or "").strip()
+        if summary and summary not in bucket["summary"]:
+            bucket["summary"].append(summary)
+
+    slices: list[ReportExtraction] = []
+    base = parent.model_dump()
+    for key in sorted(order, key=lambda item: item or ""):
+        bucket = metric_buckets[key]
+        data = dict(base)
+        data["exam_date"] = bucket["exam_date"]
+        data["metrics"] = bucket["metrics"]
+        data["findings"] = bucket["findings"][:40]
+        data["summary"] = "；".join(bucket["summary"])[:160]
+        data["periods"] = []
+        data["comments"] = ""
+        slices.append(ReportExtraction.model_validate(data))
+    return slices or [ReportExtraction.model_validate({
+        **parent.model_dump(), "periods": [],
+        "exam_date": normalize_exam_date(parent.exam_date),
+    })]
+
+
+def merge_period_payloads(existing: list[dict] | None,
+                          incoming: list[dict] | None) -> list[dict]:
+    """按体检日合并多份草稿。同日、或其中一份还没日期，并进同一期；日期不同就追加。
+
+    每份结果都不带 periods，避免不同体检日揉进一行。
+    """
+    periods: list[dict] = []
+    for src in list(existing or []) + list(incoming or []):
+        if not isinstance(src, dict):
+            continue
+        item = dict(src)
+        item.pop("periods", None)
+        item["exam_date"] = normalize_exam_date(item.get("exam_date"))
+        exam_date = str(item.get("exam_date") or "").strip()
+        if not periods:
+            periods.append(item)
+            continue
+        if not exam_date:
+            periods[-1] = merge_report_payload(periods[-1], item)
+            continue
+        exact = next((
+            i for i, period in enumerate(periods)
+            if str(period.get("exam_date") or "").strip() == exam_date
+        ), None)
+        if exact is not None:
+            periods[exact] = merge_report_payload(periods[exact], item)
+            continue
+        if len(periods) == 1 and not str(periods[0].get("exam_date") or "").strip():
+            periods[0] = merge_report_payload(periods[0], item)
+            continue
+        periods.append(item)
+    for period in periods:
+        period.pop("periods", None)
+    return _sort_period_payloads(periods)

@@ -709,7 +709,8 @@ class KfPipeline:
                     return
             if extraction is not None and extraction.doc_kind == "lab_report":
                 from ai_platform.understand.report_ocr import (
-                    ReportExtraction, merge_report_payload, metrics_fingerprint,
+                    ReportExtraction, flatten_report_periods, merge_period_payloads,
+                    merge_report_payload, metrics_fingerprint,
                 )
                 from persistence.report_repository import ReportRepository
                 from shared.utils.report_identity import (
@@ -717,25 +718,48 @@ class KfPipeline:
                 )
                 key = (open_kfid, external_userid)
                 prefill_who = None
+                compare_now = None
                 session = get_session()
                 try:
                     profile = ClientRepository(session).get_or_create(
                         external_userid, open_kfid)
                     repo = DraftRepository(session)
                     existing = repo.get_draft(external_userid)
-                    payload = extraction.model_dump()
+                    # 同图多个体检日拆成多份；同日多单仍是一份。periods 不进草稿、不进库。
+                    slice_payloads = [
+                        self._lab_slice_payload(item)
+                        for item in flatten_report_periods(extraction)
+                    ]
+                    if len(slice_payloads) >= 2:
+                        logger.info(
+                            "同图体检按日期拆成 %d 期 -> %s dates=%s",
+                            len(slice_payloads), external_userid[:8],
+                            [item.get("exam_date") for item in slice_payloads])
 
-                    # 已有身份询问挂起：后续连发图一律并入挂起包，不落本人草稿、
+                    # 已有身份询问挂起：后续连发图按体检日并入挂起包，不落本人草稿、
                     # 不重复发询问（含无年龄性别的影像页）
                     pending = self._pending_report_identity.get(key)
                     if pending is not None:
-                        prev = pending.get("payload")
-                        if prev and (prev.get("metrics") or prev.get("findings")):
-                            payload = merge_report_payload(prev, payload)
+                        prev_list = pending.get("period_payloads")
+                        if not prev_list and isinstance(pending.get("payload"), dict):
+                            prev_list = [pending.get("payload")]
+                        prev_list = [
+                            item for item in (prev_list or [])
+                            if isinstance(item, dict)
+                        ]
+                        if prev_list and any(
+                                item.get("metrics") or item.get("findings")
+                                for item in prev_list):
+                            merged_periods = merge_period_payloads(
+                                prev_list, slice_payloads)
                         else:
-                            payload["comments"] = ""
-                            payload["metrics_fp"] = metrics_fingerprint(
-                                payload.get("metrics") or [])
+                            merged_periods = self._unassessed_lab_slices(
+                                slice_payloads)
+                        payload = (
+                            merged_periods[0] if len(merged_periods) == 1
+                            else dict(merged_periods[-1])
+                        )
+                        pending["period_payloads"] = merged_periods
                         mm = dict(pending.get("mismatch") or {})
                         if payload.get("patient_name") and not mm.get("report_name"):
                             mm["report_name"] = payload.get("patient_name")
@@ -750,9 +774,10 @@ class KfPipeline:
                             open_kfid, external_userid,
                             f"[体检报告-身份不符合并] {extraction.summary}", "image")
                         logger.info(
-                            "连发报告已并入身份挂起包（不重复询问） -> %s metrics=%d",
+                            "连发报告已并入身份挂起包（不重复询问） -> %s metrics=%d periods=%d",
                             external_userid[:8],
-                            len(payload.get("metrics") or []))
+                            sum(len(item.get("metrics") or []) for item in merged_periods),
+                            len(merged_periods))
                         return
 
                     # 先归人：本人 / 已有亲属 / 新建亲属 / 问一句。不静默猜。
@@ -764,11 +789,11 @@ class KfPipeline:
                     decision = resolve_report_subject(profile, rel_people, extraction)
                     if decision.action == "ask":
                         mismatch = decision.mismatch
-                        payload["comments"] = ""
-                        payload["metrics_fp"] = metrics_fingerprint(
-                            payload.get("metrics") or [])
+                        prepared = self._unassessed_lab_slices(slice_payloads)
+                        payload = prepared[-1]
                         self._pending_report_identity[key] = {
                             "payload": payload,
+                            "period_payloads": prepared,
                             "mismatch": {
                                 "profile_age": mismatch.profile_age,
                                 "profile_gender": mismatch.profile_gender,
@@ -800,23 +825,26 @@ class KfPipeline:
                     client_id = profile.id
                     subject_type = "self"
                     relative_id = None
+                    card = slice_payloads[-1]
                     if decision.action in ("relative", "new_relative"):
                         subject_type = "relative"
                         relative_id = decision.relative_id
                         if relative_id is None:
                             entry = ClientRepository(session).upsert_relative_archive(
                                 external_userid,
-                                age=payload.get("age"),
-                                gender=payload.get("gender"),
-                                name=payload.get("patient_name"),
-                                exam_date=payload.get("exam_date"),
-                                summary=payload.get("summary") or "",
-                                findings=payload.get("findings") or [],
-                                metrics=payload.get("metrics") or [],
+                                age=card.get("age"),
+                                gender=card.get("gender"),
+                                name=card.get("patient_name"),
+                                exam_date=card.get("exam_date"),
+                                summary=card.get("summary") or "",
+                                findings=card.get("findings") or [],
+                                metrics=card.get("metrics") or [],
                             )
                             if entry is None:
                                 # 名额在归人之后被占满：改走询问，不猜到本人
                                 from shared.utils.report_identity import IdentityMismatch
+                                prepared = self._unassessed_lab_slices(slice_payloads)
+                                payload = prepared[-1]
                                 mismatch = IdentityMismatch(
                                     profile_age=getattr(profile, "age", None),
                                     profile_gender=getattr(profile, "gender", None),
@@ -826,11 +854,9 @@ class KfPipeline:
                                     profile_name=getattr(profile, "nickname", None),
                                     reasons=["亲属档已满 2 位"],
                                 )
-                                payload["comments"] = ""
-                                payload["metrics_fp"] = metrics_fingerprint(
-                                    payload.get("metrics") or [])
                                 self._pending_report_identity[key] = {
                                     "payload": payload,
+                                    "period_payloads": prepared,
                                     "mismatch": {
                                         "profile_age": mismatch.profile_age,
                                         "profile_gender": mismatch.profile_gender,
@@ -851,61 +877,82 @@ class KfPipeline:
                                 return
                             relative_id = rrepo.sync_relative(client_id, entry).id
                         who_bits = [x for x in [
-                            str(payload.get("patient_name") or "").strip(),
-                            (f'{payload.get("age")}岁'
-                             if payload.get("age") is not None else ""),
-                            str(payload.get("gender") or "").strip(),
+                            str(card.get("patient_name") or "").strip(),
+                            (f'{card.get("age")}岁'
+                             if card.get("age") is not None else ""),
+                            str(card.get("gender") or "").strip(),
                         ] if x]
                         prefill_who = "、".join(who_bits) or "报告就诊人"
 
                     prior = dict(existing.payload or {}) if existing is not None else {}
-                    old_date = str(prior.get("exam_date") or "").strip()
-                    new_date = str(payload.get("exam_date") or "").strip()
-                    same_subject = (
-                        (prior.get("subject_type") or "self") == subject_type
-                        and (prior.get("subject_relative_id") or None) == relative_id
-                    )
-                    separate_exam = bool(
-                        prior.get("metrics") and same_subject
-                        and old_date and new_date and old_date != new_date
-                    )
-                    if prior.get("metrics") and same_subject and not separate_exam:
-                        # 同一人、同一天（或还没有日期）：续页合并，不新开一行
-                        payload = merge_report_payload(prior, payload)
-                    else:
-                        payload["comments"] = ""
-                        payload["metrics_fp"] = metrics_fingerprint(
-                            payload.get("metrics") or [])
-                    payload["subject_type"] = subject_type
-                    payload["subject_relative_id"] = relative_id
-                    if subject_type == "relative":
-                        payload["archive_target"] = "relative"
-                        payload["archive_owner"] = external_userid
-                    filed = rrepo.append_for_subject(
-                        client_id,
-                        subject_type=subject_type,
-                        relative_id=relative_id,
-                        doc_kind=payload.get("doc_kind") or "lab_report",
-                        exam_date=payload.get("exam_date"),
-                        summary=payload.get("summary") or "",
-                        conclusions=payload.get("findings") or [],
-                        metrics=payload.get("metrics") or [],
-                        ai_comment=(payload.get("comments") or None),
-                        history_report_id=prior.get("history_report_id"),
-                        same_exam=bool(prior.get("metrics") and same_subject and not separate_exam),
-                    )
-                    payload["history_report_id"] = filed.id
+                    filed_payloads = []
+                    for raw in slice_payloads:
+                        payload = dict(raw)
+                        payload.pop("periods", None)
+                        old_date = str(prior.get("exam_date") or "").strip()
+                        new_date = str(payload.get("exam_date") or "").strip()
+                        same_subject = (
+                            (prior.get("subject_type") or "self") == subject_type
+                            and (prior.get("subject_relative_id") or None) == relative_id
+                        )
+                        separate_exam = bool(
+                            prior.get("metrics") and same_subject
+                            and old_date and new_date and old_date != new_date
+                        )
+                        if prior.get("metrics") and same_subject and not separate_exam:
+                            # 同一人、同一天（或还没有日期）：续页合并，不新开一行
+                            payload = merge_report_payload(prior, payload)
+                        else:
+                            payload["comments"] = ""
+                            payload["metrics_fp"] = metrics_fingerprint(
+                                payload.get("metrics") or [])
+                        payload.pop("periods", None)
+                        payload["subject_type"] = subject_type
+                        payload["subject_relative_id"] = relative_id
+                        if subject_type == "relative":
+                            payload["archive_target"] = "relative"
+                            payload["archive_owner"] = external_userid
+                        same_exam = bool(
+                            prior.get("metrics") and same_subject and not separate_exam)
+                        filed = rrepo.append_for_subject(
+                            client_id,
+                            subject_type=subject_type,
+                            relative_id=relative_id,
+                            doc_kind=payload.get("doc_kind") or "lab_report",
+                            exam_date=payload.get("exam_date"),
+                            summary=payload.get("summary") or "",
+                            conclusions=payload.get("findings") or [],
+                            metrics=payload.get("metrics") or [],
+                            ai_comment=(payload.get("comments") or None),
+                            history_report_id=prior.get("history_report_id"),
+                            same_exam=same_exam,
+                        )
+                        payload["history_report_id"] = filed.id
+                        prior = payload
+                        filed_payloads.append(payload)
+                    payload = filed_payloads[-1]
                     self._pending_report_identity.pop(key, None)
                     repo.save_draft(external_userid, open_kfid, payload)
                     expected_fp = payload.get("metrics_fp") or ""
-                    # 评估基于合并后的指标，而非单张图
+                    # 评估基于最近一期（或同日合并后）的指标，不把两个日期揉成一份
                     comment_ext = ReportExtraction.model_validate(
                         {k: v for k, v in payload.items()
                          if k in ReportExtraction.model_fields})
+                    dates = {
+                        str(item.get("exam_date") or "").strip()
+                        for item in filed_payloads
+                        if str(item.get("exam_date") or "").strip()
+                        and (item.get("metrics") or [])
+                    }
+                    if len(dates) >= 2:
+                        compare_now = self._same_turn_lab_compare(
+                            session, profile, open_kfid, external_userid, payload)
                 finally:
                     session.close()
                 self._log_incoming(open_kfid, external_userid,
                                    f"[体检报告] {extraction.summary}", "image")
+                if compare_now:
+                    self._send(open_kfid, external_userid, compare_now)
                 now = time.time()
                 last_page = self._lab_report_last_page.get(key)
                 continuing_upload = (
@@ -4224,6 +4271,90 @@ class KfPipeline:
         return False
 
     @staticmethod
+    def _lab_slice_payload(extraction) -> dict:
+        """一份体检日的草稿。去掉 periods，避免嵌进 health_report / 草稿。"""
+        dumped = extraction.model_dump()
+        dumped.pop("periods", None)
+        return dumped
+
+    @staticmethod
+    def _unassessed_lab_slices(slice_payloads: list[dict]) -> list[dict]:
+        from ai_platform.understand.report_ocr import metrics_fingerprint
+
+        prepared = []
+        for dumped in slice_payloads:
+            item = dict(dumped)
+            item.pop("periods", None)
+            item["comments"] = ""
+            item["metrics_fp"] = metrics_fingerprint(item.get("metrics") or [])
+            prepared.append(item)
+        return prepared
+
+    def _pending_period_payloads(self, pending: dict, payload: dict) -> list[dict]:
+        """身份确认后要落库的各期。没有拆过的旧挂起包仍是一份。"""
+        from ai_platform.understand.report_ocr import merge_period_payloads
+
+        raw = [
+            item for item in (pending.get("period_payloads") or [])
+            if isinstance(item, dict) and (item.get("metrics") or item.get("findings"))
+        ]
+        if not raw:
+            return [dict(payload)]
+        merged = merge_period_payloads([], raw)
+        return merged or [dict(payload)]
+
+    def _lab_compare_intent_state(
+            self, open_kfid: str, external_userid: str,
+    ) -> tuple[bool, bool, str]:
+        """本轮是否已经在说对比。
+
+        返回 (有对比意图, 这句话还在防抖缓冲里, 客户原文)。
+        缓冲里的对比留给冲刷，避免同一轮打出两张表。
+        """
+        key = Debouncer.make_key(open_kfid, external_userid)
+        buf_lines: list[str] = []
+        backend = getattr(self.debouncer, "backend", None)
+        bufs = getattr(backend, "_buffers", None)
+        if isinstance(bufs, dict):
+            for msg in bufs.get(key) or []:
+                content = (getattr(msg, "content", "") or "").strip()
+                if content:
+                    buf_lines.append(content)
+        session = get_session()
+        try:
+            rows = MessageLogRepository(session).recent_dialog(
+                external_userid, minutes=20, limit=30)
+        except Exception:
+            rows = []
+        finally:
+            session.close()
+        log_lines: list[str] = []
+        for row in rows:
+            if getattr(row, "direction", "") != "in":
+                continue
+            content = (getattr(row, "content", "") or "").strip()
+            if content:
+                log_lines.append(content)
+        extra = [line for line in buf_lines if line not in log_lines]
+        blob = "\n".join(log_lines + extra)
+        buf_blob = "\n".join(buf_lines)
+        intent = is_lab_report_compare_ask(blob, report_context=True)
+        buffered = is_lab_report_compare_ask(buf_blob, report_context=True)
+        return intent, buffered, blob
+
+    def _same_turn_lab_compare(
+            self, session, profile, open_kfid: str, external_userid: str,
+            payload: dict,
+    ) -> str | None:
+        """同图已经拆出至少两期，且这轮说过对比：直接出表，不必再等一句「对比」。"""
+        intent, buffered, blob = self._lab_compare_intent_state(
+            open_kfid, external_userid)
+        if not intent or buffered:
+            return None
+        return self._lab_compare_reply(
+            session, profile, open_kfid, external_userid, blob, payload)
+
+    @staticmethod
     def _exam_date_changed(sent_id: tuple, payload: dict | None) -> bool:
         sent_exam = (sent_id[1] if len(sent_id) > 1 else "") or ""
         sent_exam = str(sent_exam).strip()
@@ -4645,15 +4776,22 @@ class KfPipeline:
                     return sm.REPORT_RELATIVE_FULL
                 rrepo = ReportRepository(session)
                 rel = rrepo.sync_relative(profile.id, entry)
-                filed = rrepo.add_report(
-                    profile.id, subject_type="relative", relative_id=rel.id,
-                    doc_kind=payload.get("doc_kind") or "lab_report",
-                    exam_date=payload.get("exam_date"),
-                    summary=payload.get("summary") or "",
-                    conclusions=payload.get("findings") or [],
-                    metrics=payload.get("metrics") or [],
-                    ai_comment=(payload.get("comments") or None),
-                )
+                periods = self._pending_period_payloads(pending, payload)
+                filed = None
+                for item in periods:
+                    item = dict(item)
+                    item.pop("periods", None)
+                    filed = rrepo.add_report(
+                        profile.id, subject_type="relative", relative_id=rel.id,
+                        doc_kind=item.get("doc_kind") or "lab_report",
+                        exam_date=item.get("exam_date"),
+                        summary=item.get("summary") or "",
+                        conclusions=item.get("findings") or [],
+                        metrics=item.get("metrics") or [],
+                        ai_comment=(item.get("comments") or None),
+                    )
+                payload = dict(periods[-1])
+                payload.pop("periods", None)
                 payload["archive_target"] = "relative"
                 payload["archive_owner"] = external_userid
                 payload["subject_type"] = "relative"
@@ -4662,15 +4800,27 @@ class KfPipeline:
                 payload["comments"] = payload.get("comments") or ""
                 payload["metrics_fp"] = payload.get("metrics_fp") or metrics_fingerprint(
                     payload.get("metrics") or [])
-                # 草稿挂在本人 uid，标记 archive_target=relative，H5 保存不改本人年龄性别
+                # 草稿挂最近一期。多期已各写一行，不把 periods 嵌进这一行。
                 DraftRepository(session).save_draft(
                     external_userid, open_kfid, payload)
                 expected_fp = payload.get("metrics_fp") or ""
                 comment_ext = ReportExtraction.model_validate(
                     {k: v for k, v in payload.items()
                      if k in ReportExtraction.model_fields})
+                compare_now = None
+                dates = {
+                    str(item.get("exam_date") or "").strip()
+                    for item in periods
+                    if str(item.get("exam_date") or "").strip()
+                    and (item.get("metrics") or [])
+                }
+                if len(dates) >= 2:
+                    compare_now = self._same_turn_lab_compare(
+                        session, profile, open_kfid, external_userid, payload)
             finally:
                 session.close()
+            if compare_now:
+                self._send(open_kfid, external_userid, compare_now)
             key = (open_kfid, external_userid)
             self._lab_report_last_page[key] = time.time()
             self._lab_report_link_sent.pop(key, None)
@@ -4693,15 +4843,23 @@ class KfPipeline:
                     age=payload.get("age"), gender=payload.get("gender"),
                     nickname=nick)
                 from persistence.report_repository import ReportRepository
-                filed = ReportRepository(session).add_report(
-                    dep.id, subject_type="self",
-                    doc_kind=payload.get("doc_kind") or "lab_report",
-                    exam_date=payload.get("exam_date"),
-                    summary=payload.get("summary") or "",
-                    conclusions=payload.get("findings") or [],
-                    metrics=payload.get("metrics") or [],
-                    ai_comment=(payload.get("comments") or None),
-                )
+                periods = self._pending_period_payloads(pending, payload)
+                repo = ReportRepository(session)
+                filed = None
+                for item in periods:
+                    item = dict(item)
+                    item.pop("periods", None)
+                    filed = repo.add_report(
+                        dep.id, subject_type="self",
+                        doc_kind=item.get("doc_kind") or "lab_report",
+                        exam_date=item.get("exam_date"),
+                        summary=item.get("summary") or "",
+                        conclusions=item.get("findings") or [],
+                        metrics=item.get("metrics") or [],
+                        ai_comment=(item.get("comments") or None),
+                    )
+                payload = dict(periods[-1])
+                payload.pop("periods", None)
                 payload["archive_target"] = "new_client"
                 payload["archive_owner"] = external_userid
                 payload["subject_type"] = "self"
