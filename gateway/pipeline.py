@@ -72,7 +72,7 @@ from shared.utils.report_text import (
     format_lab_report_brief, has_body_comp_reading,
     is_bare_lab_overall_ask, is_lab_compare_cancel, is_lab_report_compare_ask,
     is_lab_report_overall_ask, is_sticky_lab_compare_ask,
-    lab_compare_intent_in_lines, lab_compare_link_periods,
+    lab_compare_intent_in_lines, lab_compare_link_periods, mentions_two_lab_dates,
     lab_compare_subject_token, lab_compare_who_label,
     lab_report_overall_subject, looks_like_body_comp_compare,
     looks_like_body_comp_organize, looks_like_health_report,
@@ -746,12 +746,13 @@ class KfPipeline:
                     return
             if extraction is not None and extraction.doc_kind == "lab_report":
                 from ai_platform.understand.report_ocr import (
-                    ReportExtraction, flatten_report_periods, merge_period_payloads,
-                    merge_report_payload, metrics_fingerprint,
+                    ReportExtraction, flatten_report_periods, is_normal_exam_date,
+                    merge_period_payloads, merge_report_payload, metrics_fingerprint,
                 )
                 from persistence.report_repository import ReportRepository
                 from shared.utils.report_identity import (
-                    merge_relative_people, resolve_report_subject,
+                    format_soft_relative_label, merge_relative_people,
+                    resolve_report_subject,
                 )
                 key = (open_kfid, external_userid)
                 prefill_who = None
@@ -837,7 +838,14 @@ class KfPipeline:
                         mismatch = decision.mismatch
                         prepared = self._unassessed_lab_slices(slice_payloads)
                         payload = prepared[-1]
-                        self._pending_report_identity[key] = {
+                        soft = None
+                        if (decision.soft_relative_name or "").strip():
+                            soft = {
+                                "relative_id": decision.soft_relative_id,
+                                "name": decision.soft_relative_name,
+                                "relation": decision.soft_relative_relation or "",
+                            }
+                        held = {
                             "payload": payload,
                             "period_payloads": prepared,
                             "mismatch": {
@@ -849,16 +857,28 @@ class KfPipeline:
                                 "report_name": mismatch.report_name,
                                 "reasons": mismatch.reasons or [],
                             },
+                            "ask_kind": decision.ask_kind,
                             "open_kfid": open_kfid,
                             "asked_at": time.time(),
                         }
+                        if soft:
+                            held["soft_relative"] = soft
+                        self._pending_report_identity[key] = held
                         self._recent_lab_report_ack.pop(key, None)
                         self._recent_lab_report_wait.pop(key, None)
                         self._lab_report_link_sent.pop(key, None)
-                        reply = sm.REPORT_IDENTITY_ASK.format(
-                            report_who=mismatch.report_who(),
-                            profile_who=mismatch.profile_who(),
-                        )
+                        if soft:
+                            reply = sm.REPORT_IDENTITY_SOFT_ASK.format(
+                                report_who=mismatch.report_who(),
+                                profile_who=mismatch.profile_who(),
+                                candidate=format_soft_relative_label(
+                                    soft["name"], soft.get("relation")),
+                            )
+                        else:
+                            reply = sm.REPORT_IDENTITY_ASK.format(
+                                report_who=mismatch.report_who(),
+                                profile_who=mismatch.profile_who(),
+                            )
                         self._log_incoming(
                             open_kfid, external_userid,
                             f"[体检报告-身份不符] {extraction.summary}", "image")
@@ -932,7 +952,17 @@ class KfPipeline:
 
                     prior = dict(existing.payload or {}) if existing is not None else {}
                     filed_payloads = []
-                    for raw in slice_payloads:
+                    # 旁边已有带指标/结论的期次时，空日期期只留在拆分结果里供文案，
+                    # 不另写一行。全部都没有指标时，仍按日期各留一行，不编数值。
+                    substantive = [
+                        item for item in slice_payloads
+                        if item.get("metrics") or item.get("findings")
+                    ]
+                    to_file = substantive or [
+                        item for item in slice_payloads
+                        if is_normal_exam_date(item.get("exam_date"))
+                    ] or slice_payloads
+                    for raw in to_file:
                         payload = dict(raw)
                         payload.pop("periods", None)
                         old_date = str(prior.get("exam_date") or "").strip()
@@ -1830,6 +1860,18 @@ class KfPipeline:
         from shared.utils.report_identity import body_comp_owner_answer
 
         key = (open_kfid, external_userid)
+        stripped = (text or "").strip()
+        # 「对比」只有两个字，不能先被当成一个姓名。对照要等确认是谁。
+        if (is_lab_report_compare_ask(stripped, report_context=True)
+                or mentions_two_lab_dates(stripped)):
+            self._pending_report_identity[key] = pending
+            who = (pending.get("who") or "").strip()
+            if len(self._pending_normal_dates(pending)) >= 2:
+                return sm.LAB_IDENTITY_TWO_DATES_ASK, "lab_empty_ask"
+            if pending.get("mode") == "confirm" and who:
+                return (sm.LAB_EMPTY_CONFIRM_RETRY.format(who=who),
+                        "lab_empty_ask")
+            return sm.LAB_EMPTY_WHO_RETRY, "lab_empty_ask"
         answer = body_comp_owner_answer(text, pending.get("who") or "")
         if answer is None:
             stripped = (text or "").strip()
@@ -2779,17 +2821,62 @@ class KfPipeline:
                     return reply
                 logger.info("化验空身份挂起保留(接话茬) -> %s", external_userid[:8])
             elif pending_ri is not None and not redline_now:
-                from shared.utils.report_identity import report_identity_choice
+                from shared.utils.report_identity import (
+                    report_identity_choice, soft_relative_confirm_answer,
+                )
                 choice = report_identity_choice(text)
-                # 对比/比较/对照在报告挂起时直接整理这一份，不改成建档选择，
-                # 也不丢掉挂起包。身份口令（亲属/朋友/只解读/新建）仍优先。
-                if choice is None and is_lab_report_compare_ask(
-                        text, report_context=lab_ctx):
-                    overall = self._lab_report_overall_reply(
-                        session, profile, open_kfid, external_userid, text,
-                        pending_ri=pending_ri)
-                    if overall:
-                        return overall
+                soft_answer = None
+                if choice is None and isinstance(pending_ri.get("soft_relative"), dict):
+                    soft_answer = soft_relative_confirm_answer(user_line or text)
+                # 「是」只在已经问过唯一亲属时归到该档。不新建，也不改本人。
+                if soft_answer == "yes":
+                    reply = self._file_soft_relative_confirm(
+                        open_kfid, external_userid, profile, pending_ri)
+                    if reply:
+                        self._pending_report_identity.pop(key, None)
+                        msglog.log(
+                            open_kfid, external_userid, "out", reply,
+                            gate_action="report_identity_soft_yes")
+                        return reply
+                    pending_ri.pop("soft_relative", None)
+                    self._pending_report_identity[key] = pending_ri
+                    reply = self._restate_report_identity_ask(pending_ri)
+                    msglog.log(
+                        open_kfid, external_userid, "out", reply,
+                        gate_action="report_identity_soft_miss")
+                    return reply
+                if soft_answer == "no":
+                    pending_ri.pop("soft_relative", None)
+                    self._pending_report_identity[key] = pending_ri
+                    reply = self._restate_report_identity_ask(pending_ri)
+                    msglog.log(
+                        open_kfid, external_userid, "out", reply,
+                        gate_action="report_identity_soft_no")
+                    return reply
+                # 身份还没确认：不得拿库里别人的旧行冒充这一张图。
+                # 挂起包自己有指标、且只认出一个体检日时，仍只整理这一份。
+                # 认出两个日期，或这份还没有指标：重申身份 / 软确认，挂起留着。
+                wants_compare = is_lab_report_compare_ask(
+                    text, report_context=lab_ctx)
+                wants_dates = mentions_two_lab_dates(user_line or text)
+                if choice is None and (wants_compare or wants_dates):
+                    dates = self._pending_normal_dates(pending_ri)
+                    pending_payload = pending_ri.get("payload")
+                    if not isinstance(pending_payload, dict):
+                        pending_payload = {}
+                    single_unfiled = (
+                        wants_compare and not wants_dates and len(dates) < 2
+                        and self._payload_is_unfiled_lab(pending_payload)
+                    )
+                    if single_unfiled:
+                        overall = self._lab_report_overall_reply(
+                            session, profile, open_kfid, external_userid, text,
+                            pending_ri=pending_ri)
+                        if overall:
+                            return overall
+                    reply = self._hold_identity_instead_of_compare(
+                        session, open_kfid, external_userid, pending_ri)
+                    return reply
                 # 「整体分析这份体检报告」在挂起态视作只解读
                 if choice is None and is_lab_report_overall_ask(
                         text, report_context=lab_ctx):
@@ -4983,17 +5070,220 @@ class KfPipeline:
             prepared.append(item)
         return prepared
 
+    @staticmethod
+    def _pending_normal_dates(pending: dict) -> list[str]:
+        """挂起包里能收成日期的体检日。不从摘要里编日期。"""
+        from ai_platform.understand.report_ocr import (
+            is_normal_exam_date, normalize_exam_date,
+        )
+
+        payloads = [
+            item for item in (pending.get("period_payloads") or [])
+            if isinstance(item, dict)
+        ]
+        if not payloads and isinstance(pending.get("payload"), dict):
+            payloads = [pending["payload"]]
+        dates: list[str] = []
+        for item in payloads:
+            text = normalize_exam_date(item.get("exam_date"))
+            if not text or not is_normal_exam_date(text) or text in dates:
+                continue
+            dates.append(text)
+        return dates
+
+    def _soft_candidate_label(self, pending: dict) -> str:
+        from shared.utils.report_identity import format_soft_relative_label
+
+        soft = pending.get("soft_relative")
+        if not isinstance(soft, dict):
+            return ""
+        return format_soft_relative_label(soft.get("name"), soft.get("relation"))
+
+    def _restate_report_identity_ask(self, pending: dict) -> str:
+        from shared.utils.report_identity import IdentityMismatch
+
+        label = self._soft_candidate_label(pending)
+        mm = pending.get("mismatch") or {}
+        mismatch = IdentityMismatch(
+            profile_age=mm.get("profile_age"),
+            profile_gender=mm.get("profile_gender"),
+            report_age=mm.get("report_age"),
+            report_gender=mm.get("report_gender"),
+            report_name=mm.get("report_name"),
+            profile_name=mm.get("profile_name"),
+            reasons=mm.get("reasons") or [],
+        )
+        if label:
+            return sm.REPORT_IDENTITY_SOFT_ASK.format(
+                report_who=mismatch.report_who(),
+                profile_who=mismatch.profile_who(),
+                candidate=label,
+            )
+        return sm.REPORT_IDENTITY_ASK.format(
+            report_who=mismatch.report_who(),
+            profile_who=mismatch.profile_who(),
+        )
+
+    def _identity_pending_compare_reply(self, pending: dict) -> str:
+        """身份未确认时的对照句。两期只说实话，不拿库里旧行冒充这一张图。"""
+        dates = self._pending_normal_dates(pending)
+        label = self._soft_candidate_label(pending)
+        if len(dates) >= 2:
+            if label:
+                return sm.LAB_IDENTITY_TWO_DATES_SOFT.format(candidate=label)
+            return sm.LAB_IDENTITY_TWO_DATES_ASK
+        return self._restate_report_identity_ask(pending)
+
+    def _hold_identity_instead_of_compare(
+            self, session, open_kfid: str, external_userid: str, pending: dict,
+    ) -> str:
+        reply = self._identity_pending_compare_reply(pending)
+        self._pending_report_identity[(open_kfid, external_userid)] = pending
+        MessageLogRepository(session).log(
+            open_kfid, external_userid, "out", reply,
+            gate_action="report_identity_hold")
+        logger.info(
+            "身份未确认，先不对照 -> %s dates=%s soft=%s",
+            external_userid[:8],
+            self._pending_normal_dates(pending),
+            bool(self._soft_candidate_label(pending)))
+        return reply
+
+    def _file_soft_relative_confirm(
+            self, open_kfid: str, external_userid: str, profile, pending: dict,
+    ) -> str | None:
+        """客户回「是」：报告归到已问过的那一档。不新建亲属，不改本人，不改该档姓名。"""
+        from ai_platform.understand.report_ocr import (
+            ReportExtraction, metrics_fingerprint,
+        )
+        from persistence.models import RelativeProfile
+        from persistence.report_repository import ReportRepository
+
+        soft = pending.get("soft_relative")
+        if not isinstance(soft, dict) or not (soft.get("name") or "").strip():
+            return None
+        payload = dict(pending.get("payload") or {})
+        session = get_session()
+        try:
+            repo = ReportRepository(session)
+            rel = None
+            rid = soft.get("relative_id")
+            if rid not in (None, ""):
+                try:
+                    row = session.get(RelativeProfile, int(rid))
+                except (TypeError, ValueError):
+                    row = None
+                if row is not None and row.client_id == profile.id:
+                    rel = row
+            wanted = str(soft.get("name") or "").strip()
+            if rel is None and wanted:
+                for row in repo.list_relatives(profile.id):
+                    if (row.name or "").strip() == wanted:
+                        rel = row
+                        break
+            if rel is None and wanted:
+                for entry in ClientRepository(session).list_relatives(external_userid):
+                    if (isinstance(entry, dict)
+                            and (entry.get("name") or "").strip() == wanted):
+                        rel = repo.sync_relative(profile.id, entry)
+                        break
+            if rel is None:
+                return None
+            kept_name = rel.name
+            periods = self._pending_period_payloads(pending, payload)
+            filed = None
+            for item in periods:
+                item = dict(item)
+                item.pop("periods", None)
+                filed = repo.add_report(
+                    profile.id, subject_type="relative", relative_id=rel.id,
+                    doc_kind=item.get("doc_kind") or "lab_report",
+                    exam_date=item.get("exam_date"),
+                    summary=item.get("summary") or "",
+                    conclusions=item.get("findings") or [],
+                    metrics=item.get("metrics") or [],
+                    ai_comment=(item.get("comments") or None),
+                )
+            if kept_name and rel.name != kept_name:
+                rel.name = kept_name
+                session.commit()
+            if filed is None:
+                return None
+            payload = dict(periods[-1])
+            payload.pop("periods", None)
+            payload["archive_target"] = "relative"
+            payload["archive_owner"] = external_userid
+            payload["subject_type"] = "relative"
+            payload["subject_relative_id"] = rel.id
+            payload["history_report_id"] = filed.id
+            payload["comments"] = payload.get("comments") or ""
+            payload["metrics_fp"] = payload.get("metrics_fp") or metrics_fingerprint(
+                payload.get("metrics") or [])
+            DraftRepository(session).save_draft(external_userid, open_kfid, payload)
+            dates = {
+                str(item.get("exam_date") or "").strip()
+                for item in periods
+                if str(item.get("exam_date") or "").strip()
+                and (item.get("metrics") or [])
+            }
+            compare_now = None
+            if len(dates) >= 2:
+                compare_now = self._same_turn_lab_compare(
+                    session, profile, open_kfid, external_userid, payload)
+            expected_fp = payload.get("metrics_fp") or ""
+            try:
+                comment_ext = ReportExtraction.model_validate(
+                    {k: v for k, v in payload.items()
+                     if k in ReportExtraction.model_fields})
+            except Exception:
+                comment_ext = None
+        finally:
+            session.close()
+        if compare_now:
+            self._send(open_kfid, external_userid, compare_now)
+        key = (open_kfid, external_userid)
+        self._lab_report_last_page[key] = time.time()
+        self._lab_report_link_sent.pop(key, None)
+        if comment_ext is not None:
+            try:
+                self._track_background(asyncio.create_task(
+                    self._assess_and_settle_report_link(
+                        open_kfid, external_userid, comment_ext,
+                        expected_fp=expected_fp,
+                        prefill_who=wanted,
+                        summary=payload.get("summary") or "已识别主要指标",
+                        coalesce_sec=0)))
+            except RuntimeError:
+                logger.info(
+                    "当前没有事件循环，软确认后的评估稍后再跑 -> %s",
+                    external_userid[:8])
+        return sm.REPORT_WAIT_ACK
+
     def _pending_period_payloads(self, pending: dict, payload: dict) -> list[dict]:
-        """身份确认后要落库的各期。没有拆过的旧挂起包仍是一份。"""
-        from ai_platform.understand.report_ocr import merge_period_payloads
+        """身份确认后要落库的各期。没有拆过的旧挂起包仍是一份。
+
+        有指标或结论的期次优先落库。全部没有指标时，仍保留可规范化的体检日，
+        不编造数值。没有日期的空期不另开一行。
+        """
+        from ai_platform.understand.report_ocr import (
+            is_normal_exam_date, merge_period_payloads,
+        )
 
         raw = [
             item for item in (pending.get("period_payloads") or [])
-            if isinstance(item, dict) and (item.get("metrics") or item.get("findings"))
+            if isinstance(item, dict)
         ]
-        if not raw:
+        substantive = [
+            item for item in raw
+            if item.get("metrics") or item.get("findings")
+        ]
+        chosen = substantive or [
+            item for item in raw
+            if is_normal_exam_date(item.get("exam_date"))
+        ]
+        if not chosen:
             return [dict(payload)]
-        merged = merge_period_payloads([], raw)
+        merged = merge_period_payloads([], chosen)
         return merged or [dict(payload)]
 
     def _lab_compare_intent_state(
@@ -5260,8 +5550,23 @@ class KfPipeline:
 
     @staticmethod
     def _payload_is_unfiled_lab(payload: dict) -> bool:
-        """身份还没落档的挂起包：只整理这一份，不拿其他亲属的历史来凑第二期。"""
-        if not payload.get("metrics"):
+        """身份还没落档的挂起包：只整理这一份，不拿其他亲属的历史来凑第二期。
+
+        指标是空的但已经认出化验日期或姓名，同样算未落档。不能因为没指标就改读库。
+        """
+        kind = payload.get("doc_kind") or ""
+        has_body = bool(
+            payload.get("metrics") or payload.get("findings")
+            or (
+                kind in ("lab_report", "physical_exam")
+                and (
+                    str(payload.get("summary") or "").strip()
+                    or str(payload.get("exam_date") or "").strip()
+                    or str(payload.get("patient_name") or "").strip()
+                )
+            )
+        )
+        if not has_body:
             return False
         if payload.get("subject_relative_id"):
             return False
@@ -5323,7 +5628,31 @@ class KfPipeline:
         绝不调用 compare_report_numbers（那是体成分读数模板）。
         亲属档只拼解读，不写本人年龄/性别/打卡。
         模板分段（企微可读）为底；COMPOSER_ENABLED 时用终审按用户问句改写。
+        身份挂起时的对比句在这里直接拦住，不读库。
         """
+        if (isinstance(pending_ri, dict)
+                and is_lab_report_compare_ask(text or "", report_context=True)):
+            if pending_ri.get("reason") == "empty_identity":
+                who = (pending_ri.get("who") or "").strip()
+                if len(self._pending_normal_dates(pending_ri)) >= 2:
+                    reply = sm.LAB_IDENTITY_TWO_DATES_ASK
+                elif pending_ri.get("mode") == "confirm" and who:
+                    reply = sm.LAB_EMPTY_CONFIRM_RETRY.format(who=who)
+                else:
+                    reply = sm.LAB_EMPTY_WHO_RETRY
+                self._pending_report_identity[(open_kfid, external_userid)] = pending_ri
+                MessageLogRepository(session).log(
+                    open_kfid, external_userid, "out", reply,
+                    gate_action="lab_empty_ask")
+                return reply
+            pending_payload = pending_ri.get("payload")
+            if not isinstance(pending_payload, dict):
+                pending_payload = {}
+            # 两个体检日，或这份还没有可对照的指标：不要改去读库。
+            if (len(self._pending_normal_dates(pending_ri)) >= 2
+                    or not self._payload_is_unfiled_lab(pending_payload)):
+                return self._hold_identity_instead_of_compare(
+                    session, open_kfid, external_userid, pending_ri)
         payload = None
         if pending_ri and isinstance(pending_ri.get("payload"), dict):
             payload = pending_ri["payload"]

@@ -178,6 +178,10 @@ class SubjectDecision:
     gender: Optional[str] = None
     ask_kind: str = ""  # name_mismatch | ambiguous | slots_full | empty_identity
     mismatch: Optional[IdentityMismatch] = None
+    # 唯一亲属槽的半句确认。action 仍是 ask，确认前不落档。
+    soft_relative_id: Optional[int] = None
+    soft_relative_name: Optional[str] = None
+    soft_relative_relation: Optional[str] = None
 
 
 def _norm_name(value: Any) -> Optional[str]:
@@ -247,6 +251,82 @@ def _judge(person: dict, report_name, report_age, report_gender) -> tuple[list[s
 
 def _person_unknown(person: dict) -> bool:
     return not person["name"] and person["age"] is None and not person["gender"]
+
+
+def _relation_label(obj) -> Optional[str]:
+    if isinstance(obj, dict):
+        raw = obj.get("relation") or ""
+    else:
+        raw = getattr(obj, "relation", None) or ""
+    text = str(raw).strip()
+    return text or None
+
+
+def format_soft_relative_label(name: Optional[str], relation: Optional[str] = None) -> str:
+    """「张华斌（爸爸）」。没有称呼就只留姓名。"""
+    who = (name or "").strip()
+    rel = (relation or "").strip()
+    if who and rel:
+        return f"{who}（{rel}）"
+    return who or rel
+
+
+def soft_relative_candidate(relatives, report_name, report_gender) -> Optional[dict]:
+    """OCR 姓名对不上时，唯一亲属槽能不能先问一句「是这位吗」。
+
+    只在恰好 1 位亲属、双方都有性别且一致、OCR 名不是该亲属精确名时返回展示信息。
+    不返回就保持原来的三选一。调用方不得据此直接 action=relative。
+    """
+    rels = list(relatives or [])
+    if len(rels) != 1:
+        return None
+    person = _person_from(rels[0], kind="relative")
+    gender = _norm_gender(report_gender)
+    if not person["gender"] or not gender or person["gender"] != gender:
+        return None
+    display = person["display_name"]
+    if not display:
+        return None
+    wanted = _norm_name(report_name)
+    if person["name"] and wanted and person["name"] == wanted:
+        return None
+    rid = person["relative_id"]
+    try:
+        rid = int(rid) if rid not in (None, "") else None
+    except (TypeError, ValueError):
+        rid = None
+    return {
+        "relative_id": rid,
+        "name": display,
+        "relation": _relation_label(rels[0]),
+        "slot": person["slot"],
+    }
+
+
+_SOFT_YES = re.compile(
+    r"^\s*(?:是的|是啊|就是这位|就是|确认|没错|对的|可以|"
+    r"是|对|嗯|行|好的|好)[。!！~～吧呀啊]*\s*$"
+)
+_SOFT_NO = re.compile(
+    r"^\s*(?:不是的|不是这位|不是他|不是她|不是|不对)[。!！~～吧呀啊]*\s*$"
+)
+
+
+def soft_relative_confirm_answer(text: str) -> Optional[str]:
+    """已经问过「是张华斌吗」时：yes 归到该档，no 回到三选一。
+
+    疑问句不算确认。亲属 / 只解读 / 新建仍由 report_identity_choice 先判。
+    """
+    from shared.utils.confirm_intent import looks_like_question
+
+    raw = (text or "").strip()
+    if not raw or looks_like_question(raw) or "是不是" in raw:
+        return None
+    if _SOFT_NO.match(raw):
+        return "no"
+    if _SOFT_YES.match(raw):
+        return "yes"
+    return None
 
 
 def merge_relative_people(table_rows, shadow_rows) -> list:
@@ -514,9 +594,15 @@ def resolve_report_subject(profile, relatives, extraction) -> SubjectDecision:
             and "gender" not in self_conflicts):
         left = self_person["display_name"] or "当前档案"
         right = display_name or "报告"
-        return _ask(
+        decision = _ask(
             self_person, display_name, report_age, report_gender,
             [f"姓名 {left}≠{right}"], "name_mismatch")
+        candidate = soft_relative_candidate(relatives, display_name, report_gender)
+        if candidate:
+            decision.soft_relative_id = candidate.get("relative_id")
+            decision.soft_relative_name = candidate.get("name")
+            decision.soft_relative_relation = candidate.get("relation")
+        return decision
 
     clear_new = bool(
         self_person["name"] and report_name and self_person["name"] != report_name

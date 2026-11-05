@@ -31,7 +31,7 @@ def test_normalize_collage_labels():
     assert normalize_exam_date("看不清") == "看不清"
 
 
-def test_flatten_two_dates_and_drop_empty_period():
+def test_flatten_two_dates_keep_other_empty_date():
     extraction = ReportExtraction(
         doc_kind="lab_report",
         patient_name="张爸爸",
@@ -55,13 +55,17 @@ def test_flatten_two_dates_and_drop_empty_period():
         ],
     )
     slices = flatten_report_periods(extraction)
-    assert [item.exam_date for item in slices] == ["2026-10-12", "2026-10-29"]
+    by_date = {item.exam_date: item for item in slices}
+    assert list(by_date) == ["2026-09-01", "2026-10-12", "2026-10-29"]
     assert all(item.periods == [] for item in slices)
-    assert slices[0].metrics[0].value == 6.1
-    assert slices[1].metrics[0].value == 7.2
-    assert slices[1].findings == ["肝囊肿"]
+    assert by_date["2026-10-12"].metrics[0].value == 6.1
+    assert by_date["2026-10-29"].metrics[0].value == 7.2
+    assert by_date["2026-10-29"].findings == ["肝囊肿"]
+    assert by_date["2026-09-01"].metrics == []
+    assert by_date["2026-09-01"].summary == "血糖 8.80"
     assert slices[0].patient_name == "张爸爸"
     assert all(m.name != "不该用的顶层" for item in slices for m in item.metrics)
+    assert all(m.value != 8.8 and m.value != 8.80 for item in slices for m in item.metrics)
 
 
 def test_flatten_same_day_panels_union_including_findings_only():
@@ -97,6 +101,41 @@ def test_flatten_same_day_panels_union_including_findings_only():
     names = [m.name for m in slices[0].metrics]
     assert names == ["空腹血糖", "尿蛋白", "白细胞"]
     assert "肝胆胰脾未见明显异常" in slices[0].findings
+
+
+def test_flatten_dual_empty_dates_stay_two_slices():
+    """两个体检日都没有指标：各留一份空切片，不编数值，也不塌成一天。"""
+    extraction = ReportExtraction(
+        doc_kind="lab_report",
+        patient_name="张雯爸爸",
+        gender="男",
+        exam_date="2026-10-29",
+        summary="具体数值因图片模糊无法准确提取",
+        metrics=[_metric("不该用的顶层", 9.9)],
+        periods=[
+            ReportPeriod(exam_date="2026-10-12", metrics=[], summary="2026-10-12"),
+            ReportPeriod(exam_date="2026-10-29", metrics=[], summary="2026-10-29"),
+        ],
+    )
+    slices = flatten_report_periods(extraction)
+    assert [item.exam_date for item in slices] == ["2026-10-12", "2026-10-29"]
+    assert all(item.metrics == [] for item in slices)
+    assert all(item.periods == [] for item in slices)
+    assert all(m.name != "不该用的顶层" for item in slices for m in item.metrics)
+
+
+def test_flatten_undated_empty_does_not_invent_a_second_period():
+    extraction = ReportExtraction(
+        doc_kind="lab_report",
+        patient_name="张三",
+        exam_date="2026-10-12",
+        periods=[
+            ReportPeriod(exam_date="2026-10-12", metrics=[], summary="只看到一天"),
+            ReportPeriod(exam_date="看不清", metrics=[], summary="日期未识别"),
+        ],
+    )
+    slices = flatten_report_periods(extraction)
+    assert len(slices) == 1
 
 
 def test_flatten_without_periods_stays_one_slice():
@@ -142,7 +181,10 @@ def test_parse_periods_normalizes_dates_and_drops_bad_metric():
     assert parsed.periods[0].metrics[0].value == 6.1
     assert parsed.periods[1].metrics == []
     slices = flatten_report_periods(parsed)
-    assert [item.exam_date for item in slices] == ["2026-10-12"]
+    assert [item.exam_date for item in slices] == ["2026-10-12", "2026-10-29"]
+    assert slices[0].metrics[0].value == 6.1
+    assert slices[1].metrics == []
+    assert all(m.name != "坏值" for item in slices for m in item.metrics)
 
 
 def test_merge_period_payloads_unions_same_day_and_keeps_other_day():
