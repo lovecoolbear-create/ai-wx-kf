@@ -440,6 +440,58 @@ def looks_like_kinship_nickname(name: Optional[str]) -> bool:
     return bool(_KINSHIP_NICK_SUFFIX.search(text))
 
 
+def pending_identity_evidence(pending: dict | None) -> dict:
+    """挂起包上的姓名/性别。用来判断「不是」之后有没有新的身份依据。"""
+    pending = pending if isinstance(pending, dict) else {}
+    mm = pending.get("mismatch") if isinstance(pending.get("mismatch"), dict) else {}
+    payload = pending.get("payload") if isinstance(pending.get("payload"), dict) else {}
+    report_name = mm.get("report_name")
+    if report_name in (None, ""):
+        report_name = payload.get("patient_name")
+    report_gender = mm.get("report_gender") or payload.get("gender")
+    return {
+        "report_name": _norm_name(report_name) or "",
+        "report_gender": _norm_gender(report_gender) or "",
+    }
+
+
+def same_identity_evidence(left: dict | None, right: dict | None) -> bool:
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    return (
+        (left.get("report_name") or "") == (right.get("report_name") or "")
+        and (left.get("report_gender") or "") == (right.get("report_gender") or "")
+    )
+
+
+def same_soft_target(left: dict | None, right: dict | None) -> bool:
+    """两位软候选是不是同一个人。有 id 就按 id，否则按姓名。"""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    lid, rid = left.get("relative_id"), right.get("relative_id")
+    if lid not in (None, "") and rid not in (None, ""):
+        try:
+            return int(lid) == int(rid)
+        except (TypeError, ValueError):
+            return False
+    lname = (left.get("name") or "").strip()
+    rname = (right.get("name") or "").strip()
+    return bool(lname) and lname == rname
+
+
+def rejected_soft_blocks(pending: dict | None, candidate: dict | None) -> bool:
+    """同一挂起、同一姓名/性别下，不再把用户否认过的亲属问回去。"""
+    if not isinstance(pending, dict) or not isinstance(candidate, dict):
+        return False
+    rejected = pending.get("soft_rejected")
+    if not isinstance(rejected, dict):
+        return False
+    if not same_soft_target(rejected, candidate):
+        return False
+    return same_identity_evidence(
+        rejected.get("evidence"), pending_identity_evidence(pending))
+
+
 def mismatch_from_pending(pending: dict | None) -> IdentityMismatch:
     """从挂起包还原核对对象。mismatch 缺姓名时用 payload 里的 OCR 名。"""
     pending = pending if isinstance(pending, dict) else {}
@@ -463,6 +515,14 @@ def mismatch_from_pending(pending: dict | None) -> IdentityMismatch:
     )
 
 
+def _without_kinship_ocr_name(text: str, report_name: Optional[str]) -> str:
+    """有软候选的问句里不出现称呼型 OCR 名。"""
+    nick = str(report_name or "").strip()
+    if nick and looks_like_kinship_nickname(nick) and nick in text:
+        text = text.replace(nick, "")
+    return text
+
+
 def format_report_identity_prompt(
     mismatch: IdentityMismatch, *, candidate: str = "", two_dates: bool = False,
 ) -> str:
@@ -471,21 +531,15 @@ def format_report_identity_prompt(
 
     label = (candidate or "").strip()
     if two_dates and label:
-        return sm.LAB_IDENTITY_TWO_DATES_SOFT.format(candidate=label)
+        text = sm.LAB_IDENTITY_TWO_DATES_SOFT.format(candidate=label)
+        return _without_kinship_ocr_name(text, mismatch.report_name)
     if two_dates:
         return sm.LAB_IDENTITY_TWO_DATES_ASK
     profile_who = mismatch.profile_who()
-    nick = looks_like_kinship_nickname(mismatch.report_name)
-    if label and nick:
-        return sm.REPORT_IDENTITY_SOFT_ASK_UNCLEAR.format(
-            profile_who=profile_who, candidate=label)
     if label:
-        return sm.REPORT_IDENTITY_SOFT_ASK.format(
-            report_who=mismatch.report_who(),
-            profile_who=profile_who,
-            candidate=label,
-        )
-    if nick:
+        text = sm.REPORT_IDENTITY_SOFT_ASK.format(candidate=label)
+        return _without_kinship_ocr_name(text, mismatch.report_name)
+    if looks_like_kinship_nickname(mismatch.report_name):
         return sm.REPORT_IDENTITY_ASK_UNCLEAR.format(profile_who=profile_who)
     return sm.REPORT_IDENTITY_ASK.format(
         report_who=mismatch.report_who(),
