@@ -123,6 +123,32 @@ CURSOR_FILE = _PROJECT_ROOT / ".kf_cursor.json"
 
 ORIGIN_EXTERNAL = 3  # 微信客户发的消息
 
+# 未确认归属的化验描述里，不把指标说成客户自己的。
+_SELF_LAB_ATTR = re.compile(
+    r"(你的|您的)[^\n。]{0,12}(血糖|血压|血脂|胆固醇|尿酸|糖化|空腹|餐后)"
+)
+
+
+def _unconfirmed_lab_describe(texts) -> bool:
+    """整批只有图片/报告描述，且现有启发式认作化验或体检。
+
+    客户另打的字（例如自己的血糖）不在这里拦。不新造视觉规则。
+    """
+    image_lines: list[str] = []
+    other: list[str] = []
+    for raw in texts or []:
+        for line in (raw or "").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(("[报告]", "[图片]", "[体检")):
+                image_lines.append(stripped)
+            else:
+                other.append(stripped)
+    if other or not image_lines:
+        return False
+    return looks_like_health_report("\n".join(image_lines))
+
 # 指标中文名（与 selfquery 对齐）
 _METRIC_LABEL_CN = {
     "blood_glucose": "血糖", "blood_pressure": "血压",
@@ -693,9 +719,10 @@ class KfPipeline:
                     "lab_report", "body_comp", "physical_exam"):
                 if extraction.doc_kind != "lab_report":
                     content = body_comp_report_line(extraction)
-                    # 无姓名不走化验归人。化验上空身份会默认本人并落档；
-                    # 体成分/体检图缺姓名先问是谁。近文只有一个明确称呼时先确认，
-                    # 确认前不写本人或亲属档案，也不编一个姓名。
+                    # 无姓名的体成分/体检图不走化验归人，先问是谁。
+                    # 化验单姓名、年龄、性别都空时由 resolve_report_subject
+                    # 走 empty_identity，确认前不落本人档。
+                    # 近文只有一个明确称呼时先确认，确认前不写档案，也不编姓名。
                     from shared.utils.report_identity import report_has_patient_name
                     if not report_has_patient_name(extraction):
                         reply = self._unnamed_body_comp_reply(
@@ -792,6 +819,15 @@ class KfPipeline:
                         ClientRepository(session).list_relatives(external_userid),
                     )
                     decision = resolve_report_subject(profile, rel_people, extraction)
+                    if decision.action == "ask" and decision.ask_kind == "empty_identity":
+                        reply = self._ask_empty_lab_identity(
+                            session, open_kfid, external_userid, slice_payloads)
+                        self._log_incoming(
+                            open_kfid, external_userid,
+                            f"[体检报告-空身份] {extraction.summary}", "image")
+                        self._send(open_kfid, external_userid, reply)
+                        logger.info("化验空身份先问是谁 -> %s", external_userid[:8])
+                        return
                     if decision.action == "ask":
                         mismatch = decision.mismatch
                         prepared = self._unassessed_lab_slices(slice_payloads)
@@ -1055,6 +1091,15 @@ class KfPipeline:
                 logger.warning("图片识别失败: %s", e)
             if desc:
                 logger.info("图片描述 len=%d: %s", len(desc), desc[:120])
+                # 识图失败后的描述若像化验单：不当普通打卡。lab_compare 挂起保留。
+                if looks_like_health_report(desc):
+                    content = f"[报告] {desc}"
+                    self._log_incoming(
+                        open_kfid, external_userid, content, "image")
+                    self._send(open_kfid, external_userid, sm.LAB_OCR_RESEND)
+                    logger.info(
+                        "化验图未识别完整，不记本人打卡 -> %s", external_userid[:8])
+                    return
                 prefix = "[报告]" if looks_like_health_report(desc) else "[图片]"
                 content = f"{prefix} {desc}"
                 self._log_incoming(open_kfid, external_userid, content, "image")
@@ -1716,6 +1761,271 @@ class KfPipeline:
         )
         label = relation or name or ""
         return sm.BODY_COMP_FILED_RELATIVE.format(who=label)
+
+    def _ask_empty_lab_identity(
+        self, session, open_kfid: str, external_userid: str,
+        slice_payloads: list[dict],
+    ) -> str:
+        """化验单没有姓名、年龄、性别：问是谁，或按近文称呼请确认。这一步不落档。
+
+        挂在 report_identity，reason=empty_identity。不占用 body_comp，也不清 lab_compare。
+        """
+        from shared.utils.report_identity import clear_relative_address
+
+        lines = self._recent_inbound_texts(session, external_userid)
+        chat = [
+            line for line in lines
+            if not line.startswith(("[报告]", "[图片]", "[体检"))
+        ]
+        term = clear_relative_address(chat) or ""
+        prepared = self._unassessed_lab_slices(slice_payloads)
+        payload = prepared[-1] if prepared else {}
+        key = (open_kfid, external_userid)
+        self._pending_report_identity[key] = {
+            "reason": "empty_identity",
+            "mode": "confirm" if term else "ask",
+            "who": term,
+            "payload": payload,
+            "period_payloads": prepared,
+            "mismatch": {
+                "profile_age": None,
+                "profile_gender": None,
+                "profile_name": None,
+                "report_age": None,
+                "report_gender": None,
+                "report_name": None,
+                "reasons": ["化验单没有姓名、年龄和性别"],
+            },
+            "open_kfid": open_kfid,
+            "asked_at": time.time(),
+        }
+        self._recent_lab_report_ack.pop(key, None)
+        self._recent_lab_report_wait.pop(key, None)
+        self._lab_report_link_sent.pop(key, None)
+        if term:
+            return sm.LAB_EMPTY_RELATIVE_CONFIRM.format(who=term)
+        return sm.LAB_EMPTY_WHO_ASK
+
+    def _apply_empty_lab_identity(
+        self, session, profile, open_kfid: str, external_userid: str,
+        text: str, pending: dict,
+    ) -> tuple[str, str] | None:
+        """空身份的下一句。说清是谁才 append_for_subject。对比表等落档之后。"""
+        from shared.utils.report_identity import body_comp_owner_answer
+
+        key = (open_kfid, external_userid)
+        answer = body_comp_owner_answer(text, pending.get("who") or "")
+        if answer is None:
+            stripped = (text or "").strip()
+            hold = (
+                len(stripped) <= 20
+                or is_lab_report_compare_ask(stripped, report_context=True)
+                or is_lab_report_overall_ask(stripped, report_context=True)
+            )
+            if not hold:
+                return None
+            self._pending_report_identity[key] = pending
+            who = (pending.get("who") or "").strip()
+            if pending.get("mode") == "confirm" and who:
+                return (sm.LAB_EMPTY_CONFIRM_RETRY.format(who=who),
+                        "lab_empty_ask")
+            return sm.LAB_EMPTY_WHO_RETRY, "lab_empty_ask"
+        kind, who = answer
+        if kind == "reject":
+            self._pending_report_identity.pop(key, None)
+            return sm.LAB_EMPTY_NOT_FILED, "lab_empty_reject"
+        if kind == "named":
+            nick = re.sub(
+                r"\s+", "", (getattr(profile, "nickname", None) or ""))
+            if nick and who == nick and nick.casefold() not in {"本人", "自己", "客户"}:
+                kind, who = "self", None
+        if kind == "self":
+            reply = self._file_confirmed_lab(
+                session, profile, open_kfid, external_userid, pending,
+                subject_type="self", relative_id=None, prefill_who=None)
+            return reply, "lab_empty_self"
+        relation = who if kind == "relative" else None
+        name = who if kind == "named" else None
+        if not relation and not name:
+            self._pending_report_identity[key] = pending
+            return sm.LAB_EMPTY_WHO_RETRY, "lab_empty_ask"
+        payload = dict(pending.get("payload") or {})
+        age = payload.get("age")
+        gender = payload.get("gender") or None
+        # 化验上没有年龄性别时，对齐到已有槽不能把原档年龄性别抹掉。
+        for row in ClientRepository(session).list_relatives(external_userid):
+            if not isinstance(row, dict):
+                continue
+            same = (
+                (relation and (row.get("relation") or "").strip() == relation)
+                or (not relation and name and (row.get("name") or "").strip() == name)
+            )
+            if not same:
+                continue
+            if age is None:
+                age = row.get("age")
+            if not gender:
+                gender = row.get("gender") or None
+            break
+        entry = ClientRepository(session).upsert_relative_archive(
+            external_userid,
+            relation=relation, name=name,
+            age=age,
+            gender=gender,
+            exam_date=payload.get("exam_date"),
+            summary=payload.get("summary") or "",
+            findings=payload.get("findings") or [],
+            metrics=payload.get("metrics") or [],
+        )
+        if entry is None:
+            self._pending_report_identity[key] = self._slots_full_lab_pending(
+                profile, pending)
+            from shared.utils.report_identity import IdentityMismatch
+            mismatch = IdentityMismatch(
+                profile_age=getattr(profile, "age", None),
+                profile_gender=getattr(profile, "gender", None),
+                report_age=payload.get("age"),
+                report_gender=payload.get("gender"),
+                report_name=payload.get("patient_name"),
+                profile_name=getattr(profile, "nickname", None),
+                reasons=["亲属档已满 2 位"],
+            )
+            return sm.REPORT_IDENTITY_ASK.format(
+                report_who=mismatch.report_who(),
+                profile_who=mismatch.profile_who(),
+            ), "lab_empty_slots_full"
+        from persistence.report_repository import ReportRepository
+        rel = ReportRepository(session).sync_relative(profile.id, entry)
+        label = relation or name or ""
+        reply = self._file_confirmed_lab(
+            session, profile, open_kfid, external_userid, pending,
+            subject_type="relative", relative_id=rel.id, prefill_who=label)
+        return reply, "lab_empty_relative"
+
+    @staticmethod
+    def _slots_full_lab_pending(profile, pending: dict) -> dict:
+        """名额满：改回原来的三选一挂起，不落到本人。化验包留下。"""
+        payload = dict(pending.get("payload") or {})
+        switched = dict(pending)
+        switched.pop("reason", None)
+        switched["mode"] = ""
+        switched["who"] = ""
+        switched["mismatch"] = {
+            "profile_age": getattr(profile, "age", None),
+            "profile_gender": getattr(profile, "gender", None),
+            "profile_name": getattr(profile, "nickname", None),
+            "report_age": payload.get("age"),
+            "report_gender": payload.get("gender"),
+            "report_name": payload.get("patient_name"),
+            "reasons": ["亲属档已满 2 位"],
+        }
+        return switched
+
+    def _file_confirmed_lab(
+        self, session, profile, open_kfid: str, external_userid: str,
+        pending: dict, *, subject_type: str, relative_id, prefill_who,
+    ) -> str:
+        """确认之后才 append_for_subject。有 lab_compare 挂起时，落档后再出对照。"""
+        from ai_platform.understand.report_ocr import (
+            ReportExtraction, metrics_fingerprint,
+        )
+        from persistence.report_repository import ReportRepository
+
+        payload = dict(pending.get("payload") or {})
+        periods = self._pending_period_payloads(pending, payload)
+        repo = ReportRepository(session)
+        filed_payloads = []
+        for item in periods:
+            item = dict(item)
+            item.pop("periods", None)
+            filed = repo.append_for_subject(
+                profile.id,
+                subject_type=subject_type,
+                relative_id=relative_id,
+                doc_kind=item.get("doc_kind") or "lab_report",
+                exam_date=item.get("exam_date"),
+                summary=item.get("summary") or "",
+                conclusions=item.get("findings") or [],
+                metrics=item.get("metrics") or [],
+                ai_comment=(item.get("comments") or None),
+            )
+            item["subject_type"] = subject_type
+            item["subject_relative_id"] = relative_id
+            item["history_report_id"] = filed.id
+            item["comments"] = item.get("comments") or ""
+            item["metrics_fp"] = item.get("metrics_fp") or metrics_fingerprint(
+                item.get("metrics") or [])
+            if subject_type == "relative":
+                item["archive_target"] = "relative"
+                item["archive_owner"] = external_userid
+            filed_payloads.append(item)
+        payload = filed_payloads[-1] if filed_payloads else payload
+        DraftRepository(session).save_draft(external_userid, open_kfid, payload)
+        key = (open_kfid, external_userid)
+        self._pending_report_identity.pop(key, None)
+        compare_now = self._consume_lab_compare(
+            session, profile, open_kfid, external_userid, payload)
+        if compare_now is None:
+            dates = {
+                str(item.get("exam_date") or "").strip()
+                for item in filed_payloads
+                if str(item.get("exam_date") or "").strip()
+                and (item.get("metrics") or [])
+            }
+            if len(dates) >= 2:
+                compare_now = self._same_turn_lab_compare(
+                    session, profile, open_kfid, external_userid, payload)
+        if compare_now:
+            self._send(open_kfid, external_userid, compare_now)
+        try:
+            comment_ext = ReportExtraction.model_validate(
+                {k: v for k, v in payload.items()
+                 if k in ReportExtraction.model_fields})
+        except Exception:
+            comment_ext = None
+        self._lab_report_last_page[key] = time.time()
+        self._lab_report_link_sent.pop(key, None)
+        if comment_ext is not None:
+            self._track_background(asyncio.create_task(
+                self._assess_and_settle_report_link(
+                    open_kfid, external_userid, comment_ext,
+                    expected_fp=payload.get("metrics_fp") or "",
+                    prefill_who=prefill_who,
+                    summary=payload.get("summary") or "已识别主要指标",
+                    coalesce_sec=0)))
+        return sm.REPORT_WAIT_ACK
+
+    def _lab_compare_store(self):
+        """读 lab_compare 命名空间。本改动不负责创建粘性对比挂起。"""
+        store = getattr(self, "_pending_lab_compare", None)
+        if store is not None:
+            return store
+        return PendingStore("lab_compare", ttl_seconds=7 * 24 * 3600)
+
+    def _consume_lab_compare(
+        self, session, profile, open_kfid: str, external_userid: str,
+        payload: dict,
+    ) -> str | None:
+        """身份已确认并落档之后才消费对比挂起。没有挂起则不动。"""
+        key = (open_kfid, external_userid)
+        store = self._lab_compare_store()
+        try:
+            held = store.get(key)
+        except Exception:
+            logger.warning("读取 lab_compare 挂起失败", exc_info=True)
+            return None
+        if not held:
+            return None
+        ask = "对比"
+        if isinstance(held, dict):
+            ask = str(held.get("text") or held.get("ask") or "对比").strip() or "对比"
+        reply = self._lab_compare_reply(
+            session, profile, open_kfid, external_userid, ask, payload)
+        try:
+            store.pop(key, None)
+        except Exception:
+            logger.warning("清除 lab_compare 挂起失败", exc_info=True)
+        return reply
 
     def _body_comp_organize_corpus(self, session, external_userid: str,
                                    text: str) -> str:
@@ -2379,6 +2689,7 @@ class KfPipeline:
     def _reply(self, texts: list[str], open_kfid: str, external_userid: str,
                msgid: str = "") -> str:
         text = "\n".join(texts)  # 合并原文（闸门输入红线复核 / 落库 raw_text 用）
+        lab_image_unconfirmed = _unconfirmed_lab_describe(texts)
         session = get_session()
         try:
             clients = ClientRepository(session)
@@ -2431,10 +2742,27 @@ class KfPipeline:
                     return reply
 
             # 体检报告身份不符三选一（须在体成分对比闸之前，避免「整体分析」被 BMI 空回执截走）
+            # 空身份挂起用另一套确认（本人 / 称呼），不进三选一，也不出对照表。
             pending_ri = self._pending_report_identity.get(key)
             lab_ctx = self._lab_report_ask_context(
                 session, texts, key, external_userid)
-            if pending_ri is not None and not redline_now:
+            empty_identity_open = (
+                isinstance(pending_ri, dict)
+                and pending_ri.get("reason") == "empty_identity"
+            )
+            if empty_identity_open and not redline_now:
+                filed = self._apply_empty_lab_identity(
+                    session, profile, open_kfid, external_userid,
+                    user_line or text, pending_ri)
+                if filed is not None:
+                    reply, action = filed
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action=action)
+                    logger.info("化验空身份确认 -> %s action=%s",
+                                external_userid[:8], action)
+                    return reply
+                logger.info("化验空身份挂起保留(接话茬) -> %s", external_userid[:8])
+            elif pending_ri is not None and not redline_now:
                 from shared.utils.report_identity import report_identity_choice
                 choice = report_identity_choice(text)
                 # 对比/比较/对照在报告挂起时直接整理这一份，不改成建档选择，
@@ -2485,7 +2813,10 @@ class KfPipeline:
 
             # 化验/体检整体分析：用挂起包或草稿指标，绝不走体成分空 BMI 模板。
             # 有报告上下文时，裸「分析下 / 分析一下 / 整体分析 / 帮我看看」也走这里。
-            if is_lab_report_overall_ask(text, report_context=lab_ctx) and not redline_now:
+            # 空身份还没确认：不出对照表，lab_compare 挂起留着。
+            if (not empty_identity_open
+                    and is_lab_report_overall_ask(text, report_context=lab_ctx)
+                    and not redline_now):
                 overall = self._lab_report_overall_reply(
                     session, profile, open_kfid, external_userid, text,
                     pending_ri=self._pending_report_identity.get(key))
@@ -3315,13 +3646,17 @@ class KfPipeline:
                     result.output.extracted_data.adherence = None
             if result.output is not None and not subject_is_self(user_line):
                 result.output.extracted_data.metrics = []
+            if lab_image_unconfirmed and result.output is not None:
+                result.output.extracted_data.metrics = []
             gate_result = self.gate.run(
                 raw_text=text, output=result.output,
                 client=client, parse_error=result.parse_error,
                 dialog_text=dialog_text,
             )
-            if not subject_is_self(user_line):
+            if not subject_is_self(user_line) or lab_image_unconfirmed:
                 gate_result.normalized_metrics = []
+            if lab_image_unconfirmed and result.output is not None:
+                result.output.extracted_data.metrics = []
             logger.info(
                 "闸门判定: action=%s confidence=%.2f reasons=%s model=%s",
                 gate_result.action.value, gate_result.confidence,
@@ -3345,6 +3680,10 @@ class KfPipeline:
                 and not records.already_saved(msgid)
             ):
                 ex = result.output.extracted_data
+                # 未确认的化验描述：指标不进本人打卡。
+                if lab_image_unconfirmed:
+                    ex.metrics = []
+                    gate_result.normalized_metrics = []
                 # 别人的餐即使理解层抽成了饮食，也不进当前档案
                 if third_party_meal and ex.diet:
                     ex.diet = []
@@ -3750,12 +4089,23 @@ class KfPipeline:
             symptom_hold = bool(
                 symptom_for_advisor_hold(user_line, result.output)
                 and "ESCALATE_HANDOFF" in (gate_result.alerts or []))
+            outbound_action = gate_result.action.value
+            if lab_image_unconfirmed:
+                out_text = sm.LAB_OCR_RESEND
+                outbound_action = "lab_ocr_resend"
+            elif empty_identity_open and _SELF_LAB_ATTR.search(out_text or ""):
+                who = ((pending_ri or {}).get("who") or "").strip()
+                if (pending_ri or {}).get("mode") == "confirm" and who:
+                    out_text = sm.LAB_EMPTY_CONFIRM_RETRY.format(who=who)
+                else:
+                    out_text = sm.LAB_EMPTY_WHO_RETRY
+                outbound_action = "lab_empty_ask"
             return self._finalize_outbound(
                 msglog,
                 open_kfid=open_kfid,
                 external_userid=external_userid,
                 reply=out_text,
-                gate_action=gate_result.action.value,
+                gate_action=outbound_action,
                 confidence=gate_result.confidence,
                 model=result.model or None,
                 msgid=msgid,
