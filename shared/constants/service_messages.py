@@ -233,6 +233,15 @@ ADVISOR_BOUND_HINT = (
 # S17 体检报告智能预填
 # 上传一开始先回等待；评估写完（或确认暂无）后再发带链接的预填提示
 REPORT_WAIT_ACK = "收到体检报告了，正在识别整理，稍等一下～"
+# 先说「对比」、报告图还没到：挂起等图，不把这句话答成饮食/运动对比。
+LAB_COMPARE_WAIT_IMAGE = (
+    "收到，请发要对照的体检报告图（两期可以拼在一张图里）。"
+)
+LAB_COMPARE_OCR_RETRY = "识别超时请再发图。"
+LAB_COMPARE_EXPIRED = (
+    "对比等待已过期。请再说一次「对比」，并发送体检报告图片。"
+)
+LAB_COMPARE_CANCELLED = "好的，先不对照了。"
 REPORT_PREFILL_PROMPT = (
     "识别到您的体检报告：{summary}\n"
     "我已按报告内容预填了健康档案，请点击链接逐项核对（可修改），"

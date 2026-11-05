@@ -59,6 +59,19 @@ def test_ttl_expiry(fresh_db, monkeypatch):
     assert s2.purge_expired() == 1
 
 
+def test_pop_expired_keeps_live_row(fresh_db, monkeypatch):
+    s = PendingStore("lab_compare", ttl_seconds=600)
+    s[KEY] = {"raw_text": "对比"}
+    assert s.pop_expired(KEY) is None
+    assert s[KEY]["raw_text"] == "对比"
+    base = pending_store._now()
+    monkeypatch.setattr(pending_store, "_now", lambda: base + timedelta(seconds=601))
+    got = s.pop_expired(KEY)
+    assert got["raw_text"] == "对比"
+    assert s.pop_expired(KEY) is None
+    assert s.get(KEY) is None
+
+
 def test_pydantic_roundtrip(fresh_db):
     ex = ExtractedData(metrics=[Metric(type="weight", value=70, unit="kg")],
                        diet=[], symptoms=[])
@@ -74,7 +87,7 @@ def test_pydantic_roundtrip(fresh_db):
 def test_pipeline_uses_persistent_store():
     from gateway import pipeline
     src = open(pipeline.__file__, encoding="utf-8").read()
-    for ns in ("overwrite", "confirm", "report_identity"):
+    for ns in ("overwrite", "confirm", "report_identity", "lab_compare"):
         assert f'PendingStore("{ns}"' in src or f"PendingStore(\n            \"{ns}\"" in src
 
 

@@ -146,6 +146,31 @@ class PendingStore(MutableMapping):
         if self.pop(key, None) is None:
             raise KeyError(key)
 
+    def pop_expired(self, key, default=None):
+        """仅当这一行已经过期时删除并返回 payload。
+
+        还没到期、或本来就没有：原样留着，返回 default。
+        和 pop 一样用 updated_at 抢删，避免两个 worker 各发一次过期提示。
+        """
+        kf, uid = self._split(key)
+        session = db.get_session()
+        try:
+            row = self._row(session, key)
+            if row is None or row.expires_at > _now():
+                return default
+            payload = row.payload
+            res = session.execute(delete(PendingState).where(
+                PendingState.namespace == self.namespace,
+                PendingState.open_kfid == kf,
+                PendingState.external_userid == uid,
+                PendingState.updated_at == row.updated_at))
+            session.commit()
+            if res.rowcount == 0:
+                return default
+            return _decode(payload)
+        finally:
+            session.close()
+
     def pop(self, key, default=None):  # type: ignore[override]
         """取出并删除。只有真正删到行的那个 worker 拿到值，避免多 worker 重复处理。"""
         kf, uid = self._split(key)

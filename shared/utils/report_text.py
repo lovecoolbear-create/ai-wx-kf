@@ -165,6 +165,16 @@ def is_bare_lab_overall_ask(text: str) -> bool:
 _LAB_COMPARE_VERB = re.compile(r"(对比|比较(?!好)|对照)")
 _LAB_REPORT_WORD = re.compile(r"(体检|检验|化验)\s*报告")
 _BODY_COMP_TOPIC = re.compile(r"(体重|体脂|体成分|体测|BMI|bmi|内脏脂肪|骨骼肌)")
+# 饮食/餐/运动：不能因为「有报告上下文」或挂起就把生活方式对比收进化验对照。
+_LAB_COMPARE_LIFESTYLE = re.compile(
+    r"(饮食|早餐|午餐|晚餐|加餐|三餐|这餐|吃饭|吃的|食谱|饭|"
+    r"运动|锻炼|健身|跑步|步行|训练)"
+)
+_LAB_COMPARE_CANCEL = re.compile(
+    r"(?:不用了|不要了|取消了|取消|算了|不用|不要|别记了|别记|不要记|"
+    r"不记|先不记|先不写|先不了|先不|不是的|不是|不对|别)"
+    r"(?:对比|比较|对照)?"
+)
 
 
 def _compare_user_blob(text: str) -> str:
@@ -180,16 +190,69 @@ def _compare_user_blob(text: str) -> str:
     return "\n".join(lines)
 
 
+def is_lab_compare_cancel(text: str) -> bool:
+    """整句就是取消对照：不用了 / 取消 / 算了 / 不要了，以及确认、身份挂起里的否认短句。
+
+    只认整句，避免闲聊里带「不用」把挂起清掉。
+    """
+    raw = (text or "").strip()
+    raw = re.sub(r"^[嗯啊哦]+\s*", "", raw)
+    raw = re.sub(r"[。!！~～吧呀啊\s]+$", "", raw)
+    if not raw or len(raw) > 12:
+        return False
+    return bool(_LAB_COMPARE_CANCEL.fullmatch(raw))
+
+
+def is_sticky_lab_compare_ask(text: str) -> bool:
+    """无报告上下文时，这句话可以挂起等体检图。
+
+    要有对比/比较/对照，原文不超过 80 字。
+    饮食、餐次、运动、体重、BMI 不算，避免把生活方式对比收成等化验图。
+    点名了体检/检验/化验报告也可以挂起；这里不把句子当成已有报告上下文。
+    """
+    blob = _compare_user_blob(text)
+    if not blob or len(blob) > 80 or not _LAB_COMPARE_VERB.search(blob):
+        return False
+    mentions_lab = bool(_LAB_REPORT_WORD.search(blob))
+    if _LAB_COMPARE_LIFESTYLE.search(blob) and not mentions_lab:
+        return False
+    if not mentions_lab and (
+            _BODY_COMP_TOPIC.search(blob)
+            or _has_body_comp_snapshot(text or "")
+            or any(word in (text or "") for word in _BODY_COMP_STRONG)):
+        return False
+    return True
+
+
+def lab_compare_intent_in_lines(lines) -> bool:
+    """从新到旧看客户原文。碰到取消就不再算对比；闲聊不打断更早的对比句。"""
+    for line in reversed(list(lines or [])):
+        text = (line or "").strip()
+        if not text:
+            continue
+        if is_lab_compare_cancel(text):
+            return False
+        if is_lab_report_compare_ask(text, report_context=True):
+            return True
+        if is_sticky_lab_compare_ask(text):
+            return True
+    return False
+
+
 def is_lab_report_compare_ask(text: str, *, report_context: bool = False) -> bool:
     """体检/检验/化验语境里的对比、比较、对照。
 
     体成分读数或体重/体脂话题仍走数字对比，除非同时点明了体检/检验/化验报告。
+    饮食、餐次、运动同样不收进化验对照，即使调用方传了 report_context。
     裸「帮我做下对比」只在已有体检报告上下文时成立，避免空口对比被截走。
+    挂起等图不要靠把 report_context 改成 True 来复用本函数。
     """
     blob = _compare_user_blob(text)
     if not blob or not _LAB_COMPARE_VERB.search(blob):
         return False
     mentions_lab = bool(_LAB_REPORT_WORD.search(blob))
+    if _LAB_COMPARE_LIFESTYLE.search(blob) and not mentions_lab:
+        return False
     bodyish = bool(
         _has_body_comp_snapshot(text or "")
         or any(word in (text or "") for word in _BODY_COMP_STRONG)

@@ -67,9 +67,11 @@ from shared.utils.claims import (
 )
 from persistence.pending_store import PendingStore
 from shared.utils.report_text import (
-    body_comp_report_line, compare_report_numbers, format_lab_period_compare,
-    format_lab_report_brief, has_body_comp_reading, is_bare_lab_overall_ask,
-    is_lab_report_compare_ask, is_lab_report_overall_ask,
+    body_comp_report_line, collapse_lab_periods, compare_report_numbers,
+    format_lab_period_compare, format_lab_report_brief, has_body_comp_reading,
+    is_bare_lab_overall_ask, is_lab_compare_cancel, is_lab_report_compare_ask,
+    is_lab_report_overall_ask, is_sticky_lab_compare_ask,
+    lab_compare_intent_in_lines,
     lab_report_overall_subject, looks_like_body_comp_compare,
     looks_like_body_comp_organize, looks_like_health_report,
     summarize_lab_reports_for_card,
@@ -339,6 +341,9 @@ class KfPipeline:
         # 方案打卡窗：顾问确认催办成功后 24h。菜单点选或短确认才写依从。
         self._pending_plan_adherence = PendingStore(
             PENDING_NAMESPACE, ttl_seconds=PENDING_TTL_SECONDS)
+        # 裸「对比」先挂起等体检图。10 分钟；过期要发一句，不能静默丢掉。
+        self._pending_lab_compare = PendingStore("lab_compare", ttl_seconds=600)
+        self._lab_compare_timers: dict[tuple[str, str], asyncio.Task] = {}
         # 连发窗口内「稍等」去重：{(open_kfid, uid): last_wait_ts}
         self._recent_lab_report_wait: dict[tuple[str, str], float] = {}
         # 连发窗口内最近一页到达时间（用于安静后再发链接）
@@ -947,6 +952,9 @@ class KfPipeline:
                     if len(dates) >= 2:
                         compare_now = self._same_turn_lab_compare(
                             session, profile, open_kfid, external_userid, payload)
+                    compare_now = self._apply_pending_lab_compare_after_lab_image(
+                        session, profile, open_kfid, external_userid, payload,
+                        compare_now)
                 finally:
                     session.close()
                 self._log_incoming(open_kfid, external_userid,
@@ -1034,6 +1042,9 @@ class KfPipeline:
                     only_if_product=True)
                 if handled:
                     return
+            # 对比还挂着：识别失败不能掉进图片描述，否则冲刷后会回「已记录」。
+            if self._hold_lab_compare_on_ocr_fail(open_kfid, external_userid):
+                return
             # S6：普通图片走描述 → 防抖 → 理解层
             # 饭菜用餐食细描述；体检/运动/杂图保持短描述
             desc = None
@@ -2462,6 +2473,15 @@ class KfPipeline:
                         msglog.log(open_kfid, external_userid, "out", reply,
                                    gate_action=f"report_identity_{choice}")
                         return reply
+
+            # 裸「对比」没有报告上下文：挂起等图，不要冲成生活方式问答。
+            # 已有报告上下文或库里够两期：仍走下面的立刻对照，不挂起。
+            if not redline_now:
+                held = self._maybe_hold_lab_compare(
+                    session, profile, open_kfid, external_userid,
+                    texts, text, lab_ctx)
+                if held is not None:
+                    return held
 
             # 化验/体检整体分析：用挂起包或草稿指标，绝不走体成分空 BMI 模板。
             # 有报告上下文时，裸「分析下 / 分析一下 / 整体分析 / 帮我看看」也走这里。
@@ -4206,6 +4226,198 @@ class KfPipeline:
         return body.rstrip() + "\n\n" + note
 
     @staticmethod
+    def _batch_has_report_media(texts) -> bool:
+        """合批里已经有图或报告行。这种批次不要改成「只等体检图」。"""
+        for item in texts or []:
+            for line in (item or "").splitlines():
+                stripped = line.strip()
+                if stripped.startswith(("[图片]", "[报告]", "[体检报告")):
+                    return True
+        return False
+
+    @staticmethod
+    def _count_lab_periods(periods) -> int:
+        folded = [
+            period for period in collapse_lab_periods(periods)
+            if period.get("metrics") or str(period.get("exam_date") or "").strip()
+        ]
+        return len(folded)
+
+    def _lab_periods_ready(self, session, profile) -> bool:
+        """库里已经能对照：至少两期，或有好几位就诊人对不上（要先问是谁）。"""
+        periods, note = self._collect_lab_compare_periods(
+            session, profile, "对比", {})
+        if note == "ambiguous":
+            return True
+        return self._count_lab_periods(periods) >= 2
+
+    def _arm_lab_compare_timeout(self, open_kfid: str, external_userid: str) -> None:
+        """到点发一句过期提示。测试不跑满 10 分钟时，直接调过期检查即可。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        key = (open_kfid, external_userid)
+        old = self._lab_compare_timers.get(key)
+        if old is not None and not old.done():
+            old.cancel()
+        seconds = self._pending_lab_compare.ttl.total_seconds()
+
+        async def _fire():
+            try:
+                await asyncio.sleep(seconds)
+            except asyncio.CancelledError:
+                return
+            prev = self._effect_msgids
+            self._effect_msgids = []
+            try:
+                self._expire_lab_compare_if_due(open_kfid, external_userid)
+            finally:
+                self._effect_msgids = prev
+
+        task = loop.create_task(_fire())
+        self._lab_compare_timers[key] = task
+        self._track_background(task)
+
+    def _expire_lab_compare_if_due(self, open_kfid: str, external_userid: str) -> bool:
+        """挂起已过期：发一句提示并清掉。没过期或已经没有，则什么都不做。"""
+        payload = self._pending_lab_compare.pop_expired((open_kfid, external_userid))
+        if not payload:
+            return False
+        reply = sm.LAB_COMPARE_EXPIRED
+        session = get_session()
+        try:
+            MessageLogRepository(session).log(
+                open_kfid, external_userid, "out", reply,
+                gate_action="lab_compare_expired")
+        finally:
+            session.close()
+        self._send(open_kfid, external_userid, reply)
+        logger.info("体检对比等待过期 -> %s", external_userid[:8])
+        return True
+
+    def _pend_lab_compare(
+            self, session, open_kfid: str, external_userid: str, raw_text: str,
+    ) -> str:
+        key = (open_kfid, external_userid)
+        self._pending_lab_compare[key] = {
+            "asked_at": time.time(),
+            "raw_text": (raw_text or "")[:80],
+        }
+        self._arm_lab_compare_timeout(open_kfid, external_userid)
+        reply = sm.LAB_COMPARE_WAIT_IMAGE
+        MessageLogRepository(session).log(
+            open_kfid, external_userid, "out", reply,
+            gate_action="lab_compare_pending")
+        logger.info("体检对比挂起等图 -> %s", external_userid[:8])
+        return reply
+
+    def _maybe_hold_lab_compare(
+            self, session, profile, open_kfid: str, external_userid: str,
+            texts, text: str, lab_ctx: bool,
+    ) -> str | None:
+        """裸对比且还不能出表：挂起等图。能出表则交给原有对照，不挂起。
+
+        返回要发给客户的话；None 表示这条继续走后面的链路。
+        闲聊不清挂起。饮食/运动对比不进这里。
+        """
+        key = (open_kfid, external_userid)
+        user_line = user_text_only(texts) or (text or "")
+        sticky = is_sticky_lab_compare_ask(user_line)
+        has_media = self._batch_has_report_media(texts)
+        if sticky and not has_media:
+            # 新的对比口令接上即可，不必再报上一轮已过期。
+            self._pending_lab_compare.pop_expired(key)
+        else:
+            self._expire_lab_compare_if_due(open_kfid, external_userid)
+
+        pending = self._pending_lab_compare.get(key)
+        if pending is not None and is_lab_compare_cancel(user_line):
+            self._pending_lab_compare.pop(key, None)
+            reply = sm.LAB_COMPARE_CANCELLED
+            MessageLogRepository(session).log(
+                open_kfid, external_userid, "out", reply,
+                gate_action="lab_compare_cancel")
+            logger.info("体检对比挂起已取消 -> %s", external_userid[:8])
+            return reply
+        if has_media or not sticky:
+            return None
+        if lab_ctx or self._lab_periods_ready(session, profile):
+            self._pending_lab_compare.pop(key, None)
+            # 有报告上下文，或这句话点了化验报告：原有闸门会立刻对照。
+            if lab_ctx or is_lab_report_compare_ask(user_line, report_context=False):
+                return None
+            return self._lab_compare_reply(
+                session, profile, open_kfid, external_userid, user_line, None)
+        return self._pend_lab_compare(
+            session, open_kfid, external_userid, user_line)
+
+    def _hold_lab_compare_on_ocr_fail(
+            self, open_kfid: str, external_userid: str,
+    ) -> bool:
+        """识别失败仍留着挂起，并拦住图片描述。没有挂起则返回 False。
+
+        挂起刚好过期时也拦住描述：只发过期那一句，避免再回「已记录」。
+        """
+        if self._expire_lab_compare_if_due(open_kfid, external_userid):
+            return True
+        key = (open_kfid, external_userid)
+        pending = self._pending_lab_compare.get(key)
+        if pending is None:
+            return False
+        self._pending_lab_compare[key] = {
+            "asked_at": pending.get("asked_at") or time.time(),
+            "raw_text": pending.get("raw_text") or "",
+        }
+        self._arm_lab_compare_timeout(open_kfid, external_userid)
+        reply = sm.LAB_COMPARE_OCR_RETRY
+        session = get_session()
+        try:
+            MessageLogRepository(session).log(
+                open_kfid, external_userid, "out", reply,
+                gate_action="lab_compare_ocr_retry")
+        finally:
+            session.close()
+        self._send(open_kfid, external_userid, reply)
+        logger.info("体检对比识别失败，保留挂起 -> %s", external_userid[:8])
+        return True
+
+    def _apply_pending_lab_compare_after_lab_image(
+            self, session, profile, open_kfid: str, external_userid: str,
+            payload: dict, compare_now: str | None,
+    ) -> str | None:
+        """图已入库。挂起还在：两期及以上出表并清掉；只有一期就老实说，并续期。"""
+        key = (open_kfid, external_userid)
+        if compare_now:
+            self._pending_lab_compare.pop(key, None)
+            return compare_now
+        # 对比这句话还在防抖缓冲里：留给冲刷出一张表，避免同轮打两遍。
+        _intent, buffered, _blob = self._lab_compare_intent_state(
+            open_kfid, external_userid)
+        if buffered:
+            return None
+        if self._expire_lab_compare_if_due(open_kfid, external_userid):
+            return None
+        pending = self._pending_lab_compare.get(key)
+        if not pending:
+            return None
+        raw = (pending.get("raw_text") or "对比").strip() or "对比"
+        periods, _note = self._collect_lab_compare_periods(
+            session, profile, raw, payload)
+        multi = self._count_lab_periods(periods) >= 2
+        reply = self._lab_compare_reply(
+            session, profile, open_kfid, external_userid, raw, payload)
+        if multi:
+            self._pending_lab_compare.pop(key, None)
+        else:
+            self._pending_lab_compare[key] = {
+                "asked_at": pending.get("asked_at") or time.time(),
+                "raw_text": pending.get("raw_text") or raw,
+            }
+            self._arm_lab_compare_timeout(open_kfid, external_userid)
+        return reply
+
+    @staticmethod
     def _draft_saved_recently(draft, minutes: int = 30) -> bool:
         from datetime import datetime, timedelta, timezone
         created = getattr(draft, "created_at", None)
@@ -4337,9 +4549,9 @@ class KfPipeline:
                 log_lines.append(content)
         extra = [line for line in buf_lines if line not in log_lines]
         blob = "\n".join(log_lines + extra)
-        buf_blob = "\n".join(buf_lines)
-        intent = is_lab_report_compare_ask(blob, report_context=True)
-        buffered = is_lab_report_compare_ask(buf_blob, report_context=True)
+        # 取消之后不再用更早的「对比」当同轮兜底；闲聊不擦掉这句。
+        intent = lab_compare_intent_in_lines(log_lines + extra)
+        buffered = lab_compare_intent_in_lines(buf_lines)
         return intent, buffered, blob
 
     def _same_turn_lab_compare(
