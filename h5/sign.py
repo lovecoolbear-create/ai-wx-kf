@@ -11,6 +11,8 @@ import hashlib
 import hmac
 import logging
 import os
+import re
+import time
 from urllib.parse import quote
 
 logger = logging.getLogger("h5.sign")
@@ -85,3 +87,94 @@ def bind_url(uid: str, advisor_userid: str) -> str:
     base = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
     return (f"{base}/h5/bind?u={uid}&sig={sign_uid(uid)}"
             f"&advisor={quote(advisor_userid or '')}")
+
+
+# 两期对照页：默认 24 小时，签发时硬顶 72 小时。过期或签名不符一律拒绝。
+LAB_COMPARE_TTL_DEFAULT = 24 * 3600
+LAB_COMPARE_TTL_CAP = 72 * 3600
+_LAB_COMPARE_SKEW = 120
+_LAB_WHO = re.compile(r"^(?:self|r[1-9][0-9]{0,8})$")
+
+
+def _lab_compare_ids(report_a, report_b) -> tuple[int, int] | None:
+    try:
+        left = int(report_a)
+        right = int(report_b)
+    except (TypeError, ValueError):
+        return None
+    if left <= 0 or right <= 0 or left == right:
+        return None
+    return tuple(sorted((left, right)))
+
+
+def _lab_compare_message(uid: str, who: str, report_a, report_b, exp) -> bytes | None:
+    """签名原文绑定客户、就诊人槽、两份报告和到期时间。不含姓名。"""
+    user = (uid or "").strip()
+    subject = (who or "").strip()
+    if not user or any(ch in user for ch in "\r\n|&"):
+        return None
+    if not _LAB_WHO.match(subject):
+        return None
+    pair = _lab_compare_ids(report_a, report_b)
+    if pair is None:
+        return None
+    try:
+        expires = int(exp)
+    except (TypeError, ValueError):
+        return None
+    if expires <= 0:
+        return None
+    low, high = pair
+    return f"lab-compare\n{user}\n{subject}\n{low}\n{high}\n{expires}".encode()
+
+
+def sign_lab_compare(uid: str, who: str, report_a, report_b, exp) -> str:
+    message = _lab_compare_message(uid, who, report_a, report_b, exp)
+    if message is None:
+        raise ValueError("对照链接缺少可签名的客户、就诊人或报告")
+    return hmac.new(_secret(), message, hashlib.sha256).hexdigest()[:32]
+
+
+def verify_lab_compare(uid: str, who: str, report_a, report_b, exp, sig: str) -> bool:
+    """失败一律 False：坏签、缺字段、过期、超过 72 小时硬顶。"""
+    message = _lab_compare_message(uid, who, report_a, report_b, exp)
+    token = str(sig or "")
+    if message is None or not token:
+        return False
+    try:
+        expires = int(exp)
+    except (TypeError, ValueError):
+        return False
+    now = int(time.time())
+    if expires <= now:
+        return False
+    if expires > now + LAB_COMPARE_TTL_CAP + _LAB_COMPARE_SKEW:
+        return False
+    expected = hmac.new(_secret(), message, hashlib.sha256).hexdigest()[:32]
+    if len(token) != len(expected):
+        return False
+    return hmac.compare_digest(expected, token)
+
+
+def lab_compare_url(
+        uid: str, who: str, report_a, report_b, *,
+        ttl_seconds: int | None = None,
+) -> str:
+    """持链接即可打开，不绑企微会话。查询串不放姓名。"""
+    ttl = LAB_COMPARE_TTL_DEFAULT if ttl_seconds is None else int(ttl_seconds)
+    if ttl <= 0:
+        ttl = LAB_COMPARE_TTL_DEFAULT
+    if ttl > LAB_COMPARE_TTL_CAP:
+        ttl = LAB_COMPARE_TTL_CAP
+    pair = _lab_compare_ids(report_a, report_b)
+    if pair is None:
+        raise ValueError("对照链接需要两份不同的报告")
+    exp = int(time.time()) + ttl
+    low, high = pair
+    sig = sign_lab_compare(uid, who, low, high, exp)
+    base = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+    return (
+        f"{base}/h5/lab-compare?u={quote(uid, safe='')}"
+        f"&who={quote(who, safe='')}"
+        f"&a={low}&b={high}&exp={exp}&sig={sig}"
+    )

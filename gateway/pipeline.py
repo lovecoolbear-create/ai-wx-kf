@@ -24,7 +24,7 @@ from ai_platform.generate.generator import ReplyGenerator
 from ai_platform.safety_gate.gate import ClientContext, SafetyGate
 from ai_platform.safety_gate import templates as gate_templates
 from ai_platform.understand.understander import Understander
-from h5.sign import me_url, profile_url, trend_url, growth_url
+from h5.sign import growth_url, lab_compare_url, me_url, profile_url, trend_url
 from persistence.db import get_session, init_db
 from persistence.repositories import (
     AlertRepository, ClientRepository, DraftRepository,
@@ -68,13 +68,16 @@ from shared.utils.claims import (
 from persistence.pending_store import PendingStore
 from shared.utils.report_text import (
     body_comp_report_line, collapse_lab_periods, compare_report_numbers,
-    format_lab_period_compare, format_lab_report_brief, has_body_comp_reading,
+    format_lab_period_compare, format_lab_period_compare_chat,
+    format_lab_report_brief, has_body_comp_reading,
     is_bare_lab_overall_ask, is_lab_compare_cancel, is_lab_report_compare_ask,
     is_lab_report_overall_ask, is_sticky_lab_compare_ask,
-    lab_compare_intent_in_lines,
+    lab_compare_intent_in_lines, lab_compare_link_periods,
+    lab_compare_subject_token, lab_compare_who_label,
     lab_report_overall_subject, looks_like_body_comp_compare,
     looks_like_body_comp_organize, looks_like_health_report,
-    summarize_lab_reports_for_card,
+    looks_like_lab_sheet, summarize_lab_reports_for_card,
+    text_has_lab_report_context,
 )
 from shared.utils.utterance_safety import (
     assess_critical, family_reading_ack, subject_is_self,
@@ -1091,12 +1094,23 @@ class KfPipeline:
                 logger.warning("图片识别失败: %s", e)
             if desc:
                 logger.info("图片描述 len=%d: %s", len(desc), desc[:120])
-                # 识图失败后的描述若像化验单：不当普通打卡。lab_compare 挂起保留。
+                # 识图失败后的描述若像化验单：标成 [报告]，不进防抖，不当普通打卡。
+                # 缓冲里已经有对照句（先文后图同批）时改口重拍，并挂起等下一张清晰图。
                 if looks_like_health_report(desc):
                     content = f"[报告] {desc}"
                     self._log_incoming(
                         open_kfid, external_userid, content, "image")
-                    self._send(open_kfid, external_userid, sm.LAB_OCR_RESEND)
+                    buffered = ""
+                    if looks_like_lab_sheet(desc):
+                        buffered = self._consume_buffered_lab_compare(
+                            open_kfid, external_userid)
+                    if buffered:
+                        self._remember_lab_compare_hold(
+                            open_kfid, external_userid, buffered)
+                        self._send(
+                            open_kfid, external_userid, sm.LAB_OCR_COMPARE_RESEND)
+                    else:
+                        self._send(open_kfid, external_userid, sm.LAB_OCR_RESEND)
                     logger.info(
                         "化验图未识别完整，不记本人打卡 -> %s", external_userid[:8])
                     return
@@ -2801,6 +2815,20 @@ class KfPipeline:
                         msglog.log(open_kfid, external_userid, "out", reply,
                                    gate_action=f"report_identity_{choice}")
                         return reply
+
+            # 同批：识图失败的化验描述 + 对照句。先拦住，禁止掉进打卡/重复确认。
+            # 先图后文若已经合成一批（描述被标成 [报告] 或仍是 [图片]）也走这里。
+            if not redline_now and self._batch_failed_lab_compare(texts):
+                asked = self._compare_ask_text(texts)
+                self._remember_lab_compare_hold(
+                    open_kfid, external_userid, asked)
+                reply = sm.LAB_OCR_COMPARE_RESEND
+                msglog.log(
+                    open_kfid, external_userid, "out", reply,
+                    gate_action="lab_ocr_resend")
+                logger.info(
+                    "化验图未识别且同批要对照，不记打卡 -> %s", external_userid[:8])
+                return reply
 
             # 裸「对比」没有报告上下文：挂起等图，不要冲成生活方式问答。
             # 已有报告上下文或库里够两期：仍走下面的立刻对照，不挂起。
@@ -4595,11 +4623,106 @@ class KfPipeline:
 
     def _lab_periods_ready(self, session, profile) -> bool:
         """库里已经能对照：至少两期，或有好几位就诊人对不上（要先问是谁）。"""
+        count, note = self._stored_lab_period_count(session, profile, "对比")
+        return note == "ambiguous" or count >= 2
+
+    def _stored_lab_period_count(self, session, profile, text: str) -> tuple[int, str]:
         periods, note = self._collect_lab_compare_periods(
-            session, profile, "对比", {})
+            session, profile, text or "对比", {})
         if note == "ambiguous":
-            return True
-        return self._count_lab_periods(periods) >= 2
+            return 2, note
+        return self._count_lab_periods(periods), note
+
+    def _remember_lab_compare_hold(
+            self, open_kfid: str, external_userid: str, raw_text: str,
+    ) -> None:
+        """记下对照意图，不另发「请发图」。下一张清晰报告仍可接上。"""
+        key = (open_kfid, external_userid)
+        self._pending_lab_compare[key] = {
+            "asked_at": time.time(),
+            "raw_text": (raw_text or "")[:80],
+        }
+        self._arm_lab_compare_timeout(open_kfid, external_userid)
+
+    def _buffered_lines(self, open_kfid: str, external_userid: str) -> list:
+        key = Debouncer.make_key(open_kfid, external_userid)
+        backend = getattr(self.debouncer, "backend", None)
+        bufs = getattr(backend, "_buffers", None)
+        if not isinstance(bufs, dict):
+            return []
+        return list(bufs.get(key) or [])
+
+    def _consume_buffered_lab_compare(
+            self, open_kfid: str, external_userid: str,
+    ) -> str:
+        """缓冲里只有对照句时取走，避免识图失败后再冲刷出第二条回复。"""
+        msgs = self._buffered_lines(open_kfid, external_userid)
+        lines = []
+        for msg in msgs:
+            content = (getattr(msg, "content", "") or "").strip()
+            if not content:
+                continue
+            if not (
+                    is_lab_report_compare_ask(content, report_context=False)
+                    or is_sticky_lab_compare_ask(content)):
+                return ""
+            lines.append(content)
+        if not lines:
+            return ""
+        key = Debouncer.make_key(open_kfid, external_userid)
+        backend = getattr(self.debouncer, "backend", None)
+        bufs = getattr(backend, "_buffers", None)
+        if isinstance(bufs, dict):
+            bufs.pop(key, None)
+        expires = getattr(backend, "_expires", None)
+        if isinstance(expires, dict):
+            expires.pop(key, None)
+        task = getattr(self.debouncer, "_tasks", {}).get(key)
+        if task is not None and not task.done():
+            task.cancel()
+        dropped = len(msgs)
+        self._unflushed[open_kfid] = max(
+            0, self._unflushed.get(open_kfid, 0) - dropped)
+        self._maybe_persist_cursor(open_kfid)
+        return "\n".join(lines)[:80]
+
+    @staticmethod
+    def _compare_ask_text(texts) -> str:
+        for raw in reversed(list(texts or [])):
+            for line in reversed((raw or "").splitlines()):
+                stripped = line.strip()
+                if not stripped or stripped.startswith(
+                        ("[图片]", "[报告]", "[体检报告")):
+                    continue
+                if (is_lab_report_compare_ask(stripped, report_context=False)
+                        or is_sticky_lab_compare_ask(stripped)):
+                    return stripped[:80]
+        return (user_text_only(list(texts or [])) or "")[:80]
+
+    @staticmethod
+    def _batch_failed_lab_compare(texts) -> bool:
+        """同批有未结构化的化验描述，并且客户在要对照。
+
+        已经结构化的 [体检报告] 不算失败。体成分图没有化验单用语，不拦。
+        """
+        saw_failed = False
+        for raw in texts or []:
+            for line in (raw or "").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("[体检报告"):
+                    return False
+                if stripped.startswith(("[报告]", "[图片]")) and looks_like_lab_sheet(
+                        stripped):
+                    saw_failed = True
+        if not saw_failed:
+            return False
+        blob = "\n".join(texts or [])
+        return (
+            is_lab_report_compare_ask(blob, report_context=False)
+            or is_sticky_lab_compare_ask(blob)
+        )
 
     def _arm_lab_compare_timeout(self, open_kfid: str, external_userid: str) -> None:
         """到点发一句过期提示。测试不跑满 10 分钟时，直接调过期检查即可。"""
@@ -4692,10 +4815,16 @@ class KfPipeline:
             return reply
         if has_media or not sticky:
             return None
-        if lab_ctx or self._lab_periods_ready(session, profile):
+        recognized = is_lab_report_compare_ask(user_line, report_context=False)
+        period_count, note = self._stored_lab_period_count(
+            session, profile, user_line)
+        ready = note == "ambiguous" or period_count >= 2
+        # 没有入库报告时，点名对照仍挂起等图（与「对比这两份体检报告」相同）。
+        # 已经有至少一期：立刻对照，一期就老实说，不改成空等。
+        if lab_ctx or ready or (recognized and period_count >= 1):
             self._pending_lab_compare.pop(key, None)
             # 有报告上下文，或这句话点了化验报告：原有闸门会立刻对照。
-            if lab_ctx or is_lab_report_compare_ask(user_line, report_context=False):
+            if lab_ctx or recognized:
                 return None
             return self._lab_compare_reply(
                 session, profile, open_kfid, external_userid, user_line, None)
@@ -4784,7 +4913,7 @@ class KfPipeline:
         合批里的 [体检报告]、身份挂起、刚保存的报告草稿，或近半小时的报告入站。
         不凭一句「分析下」发明就诊人姓名。
         """
-        if any("[体检报告" in (t or "") for t in (texts or [])):
+        if any(text_has_lab_report_context(t) for t in (texts or [])):
             return True
         if self._pending_report_identity.get(key) is not None:
             return True
@@ -4803,8 +4932,8 @@ class KfPipeline:
         except Exception:
             return False
         for row in rows:
-            if (getattr(row, "direction", "") == "in"
-                    and "[体检报告" in (getattr(row, "content", "") or "")):
+            content = getattr(row, "content", "") or ""
+            if getattr(row, "direction", "") == "in" and text_has_lab_report_context(content):
                 return True
         return False
 
@@ -5008,7 +5137,24 @@ class KfPipeline:
                 "请再传一份报告，我按同名项目列数值和参考标记，不下结论。"
             )
         else:
-            body = format_lab_period_compare(periods)
+            shown = lab_compare_link_periods(periods)
+            link = ""
+            if len(shown) == 2:
+                try:
+                    link = lab_compare_url(
+                        external_userid,
+                        lab_compare_subject_token(shown),
+                        int(shown[0]["report_id"]),
+                        int(shown[1]["report_id"]),
+                    )
+                except Exception:
+                    logger.exception("两期对照链接签名失败")
+                    link = ""
+            if link:
+                body = format_lab_period_compare_chat(
+                    shown, link=link, who_label=lab_compare_who_label(shown))
+            else:
+                body = format_lab_period_compare(periods)
             reply = body or (
                 "目前还没有识别到可对照的体检报告。"
                 "请再传一份，我按同名项目列数值和参考标记，不下结论。"
@@ -5083,9 +5229,14 @@ class KfPipeline:
             who = (relatives[pinned[1]].name or "").strip()
         if not who:
             who = str(payload.get("patient_name") or "").strip()
+        subject_type = "relative" if pinned[0] == "relative" else "self"
+        relative_id = pinned[1] if pinned[0] == "relative" else None
         periods = [{
             "exam_date": str(row.exam_date or "").strip(),
             "patient_name": who,
+            "report_id": row.id,
+            "subject_type": subject_type,
+            "relative_id": relative_id,
             "metrics": [
                 {
                     "name": (ind.raw_name or ind.name or "").strip(),
