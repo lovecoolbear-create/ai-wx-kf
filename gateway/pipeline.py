@@ -706,6 +706,8 @@ class KfPipeline:
                 if handled:
                     return
             # S17：先试体检报告结构化提取（线程池，避免阻塞事件循环导致 H5 超时）
+            # 缓存键是客户原图（media_id / sha1）。缩边只在 ReportExtractor 里做，
+            # 这里必须继续传入原始 image_bytes，不能改成送去 VL 的缩图。
             extraction = self._lab_image_cache_get(external_userid, media_id, image_bytes)
             if extraction is None:
                 try:
@@ -5608,6 +5610,7 @@ class KfPipeline:
 
     def _lab_image_cache_keys(self, external_userid: str, media_id: str,
                               image_bytes: bytes | None) -> list[str]:
+        """客户原图的 media_id 与 sha1。传入缩边后的 VL 载荷会对不上再次上传。"""
         keys = []
         if media_id:
             keys.append(f"{external_userid}:mid:{media_id}")

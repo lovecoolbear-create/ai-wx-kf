@@ -3,17 +3,24 @@
 职责边界：AI 只做「读和预填」。提取结果存 profile_draft 草稿，
 客户必须在 H5 逐项确认后才落档案——本模块不碰档案。
 解析失败 / 非体检报告 → 返回 doc_kind=other 或 None，调用方回退 S6 图片描述链路。
+
+过大的图先缩长边和字节再送 VL。读超时后用更小一档重试当前模型一次。
+默认超时 60 秒，可用 REPORT_OCR_TIMEOUT 覆盖。提示词仍是 v1.3。
 """
 from __future__ import annotations
 
+import base64
+import io
 import json
 import logging
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import httpx
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from ai_platform.understand.vl_models import vl_model_chain, with_vl_http_params
@@ -22,6 +29,20 @@ logger = logging.getLogger("report_ocr")
 
 DASHSCOPE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 PROMPT_PATH = Path(__file__).resolve().parent / "prompt_report_v1.3.md"
+
+# 单次 VL 的 httpx 超时。双模型串行，默认不要抬到 120。
+DEFAULT_REPORT_OCR_TIMEOUT_S = 60.0
+REPORT_OCR_TIMEOUT_ENV = "REPORT_OCR_TIMEOUT"
+
+# 送 VL 前的第一档。密集拼图原图会在读超时里走不完。
+LAB_VL_MAX_EDGE = 2048
+LAB_VL_MAX_BYTES = 1_500_000
+LAB_VL_JPEG_QUALITY = 85
+
+# 超时后只再缩一档。每个模型最多用这一档重试一次。
+LAB_VL_HARD_MAX_EDGE = 1280
+LAB_VL_HARD_MAX_BYTES = 600_000
+LAB_VL_HARD_JPEG_QUALITY = 70
 
 
 class ReportMetric(BaseModel):
@@ -58,53 +79,235 @@ class ReportExtraction(BaseModel):
     comments: str = ""              # AI 初步健康评估（参考性，H5 只读展示）
 
 
-class ReportExtractor:
-    """体检报告照片 → 结构化草稿。VL 不可用/解析失败返回 None。"""
+@dataclass(frozen=True)
+class _VlLimits:
+    max_edge: int
+    max_bytes: int
+    quality: int
 
-    def __init__(self, api_key: Optional[str] = None, timeout: float = 45.0):
+
+_VL_PROFILES = {
+    "primary": _VlLimits(LAB_VL_MAX_EDGE, LAB_VL_MAX_BYTES, LAB_VL_JPEG_QUALITY),
+    "harder": _VlLimits(
+        LAB_VL_HARD_MAX_EDGE, LAB_VL_HARD_MAX_BYTES, LAB_VL_HARD_JPEG_QUALITY),
+}
+
+
+@dataclass(frozen=True)
+class LabVlImage:
+    """送给 VL 的一档图。data 可能是原字节（未超限）或重新编码的 JPEG。"""
+    data: bytes
+    edge: int
+    resized: bool
+    profile: str
+
+
+def report_ocr_timeout_s() -> float:
+    """REPORT_OCR_TIMEOUT 为正数时采用；缺省或无法解析时用 60 秒。"""
+    raw = os.environ.get(REPORT_OCR_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_REPORT_OCR_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "REPORT_OCR_TIMEOUT=%r 无法解析，改用默认 %.0fs",
+            raw, DEFAULT_REPORT_OCR_TIMEOUT_S)
+        return DEFAULT_REPORT_OCR_TIMEOUT_S
+    if not value > 0:
+        logger.warning(
+            "REPORT_OCR_TIMEOUT=%s 需要正数，改用默认 %.0fs",
+            raw, DEFAULT_REPORT_OCR_TIMEOUT_S)
+        return DEFAULT_REPORT_OCR_TIMEOUT_S
+    return value
+
+
+def _to_rgb(im: Image.Image) -> Image.Image:
+    if im.mode == "RGB":
+        return im
+    if im.mode in ("RGBA", "LA"):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    if im.mode == "P" and "transparency" in im.info:
+        return _to_rgb(im.convert("RGBA"))
+    return im.convert("RGB")
+
+
+def _jpeg_bytes(im: Image.Image, quality: int) -> bytes:
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def _fit_rgb(im: Image.Image, limits: _VlLimits) -> tuple[bytes, int]:
+    work = im
+    if max(work.size) > limits.max_edge:
+        work = work.copy()
+        work.thumbnail((limits.max_edge, limits.max_edge), Image.Resampling.LANCZOS)
+    quality = limits.quality
+    blob = _jpeg_bytes(work, quality)
+    for _ in range(8):
+        if len(blob) <= limits.max_bytes:
+            break
+        if quality > 55:
+            quality = max(55, quality - 10)
+            blob = _jpeg_bytes(work, quality)
+            continue
+        if max(work.size) <= 640:
+            break
+        work = work.resize(
+            (max(1, int(work.width * 0.85)), max(1, int(work.height * 0.85))),
+            Image.Resampling.LANCZOS,
+        )
+        blob = _jpeg_bytes(work, quality)
+    edge = max(work.size) if work.size else 0
+    return blob, edge
+
+
+def prepare_lab_vl_image(image_bytes: bytes, *, profile: str = "primary") -> LabVlImage:
+    """把图压到该档的长边和字节上限。未超限则原样返回，避免无谓重压缩。
+
+    解不开的字节原样送回，edge=0。调用方用返回值送 VL，缓存仍用客户原图。
+    """
+    limits = _VL_PROFILES[profile]
+    if not image_bytes:
+        return LabVlImage(image_bytes, 0, False, profile)
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            oriented = ImageOps.exif_transpose(im) or im
+            oriented.load()
+            edge = max(oriented.size) if oriented.size else 0
+            if edge <= limits.max_edge and len(image_bytes) <= limits.max_bytes:
+                return LabVlImage(image_bytes, edge, False, profile)
+            data, fitted_edge = _fit_rgb(_to_rgb(oriented), limits)
+    except Exception as e:
+        logger.warning(
+            "体检图缩边失败，原样送 VL bytes=%d profile=%s: %s",
+            len(image_bytes), profile, e)
+        return LabVlImage(image_bytes, 0, False, profile)
+    return LabVlImage(data, fitted_edge, True, profile)
+
+
+def _is_smaller_payload(src: LabVlImage, harder: LabVlImage) -> bool:
+    """更小一档必须真的更短，否则同一份字节再等一轮没有意义。"""
+    return len(harder.data) < len(src.data)
+
+
+def _exam_dates_for_log(result: ReportExtraction) -> str:
+    """有 periods 就列各期日期；没有也要列出顶层日期。空日期留空，不编一个。"""
+    if result.periods:
+        dates = [period.exam_date for period in result.periods]
+    else:
+        dates = [result.exam_date]
+    return ",".join("" if date is None else str(date) for date in dates)
+
+
+class ReportExtractor:
+    """体检报告照片 → 结构化草稿。VL 不可用/解析失败返回 None。
+
+    默认超时 60 秒，构造时读 REPORT_OCR_TIMEOUT。显式 timeout 优先于环境变量。
+    """
+
+    def __init__(self, api_key: Optional[str] = None, timeout: float | None = None):
         self.api_key = api_key if api_key is not None else os.environ.get("DASHSCOPE_API_KEY", "")
-        self.client = httpx.Client(timeout=timeout)
+        self.timeout = float(timeout) if timeout is not None else report_ocr_timeout_s()
+        self.client = httpx.Client(timeout=self.timeout)
 
     @property
     def available(self) -> bool:
         return bool(self.api_key)
 
     def extract(self, image_bytes: bytes) -> Optional[ReportExtraction]:
-        """返回提取结果；非体检报告返回 doc_kind=other 的结果；失败返回 None。"""
+        """返回提取结果；非体检报告返回 doc_kind=other 的结果；失败返回 None。
+
+        先按 primary 缩边。某个模型读超时后，用 harder 再打这一模型一次。
+        成功立刻返回，不继续打备用模型，避免同一次提取写两遍。
+        """
         if not self.available:
             return None
-        import base64
-        b64 = base64.b64encode(image_bytes).decode()
+        primary = prepare_lab_vl_image(image_bytes, profile="primary")
+        harder: LabVlImage | None = None
         last_err: Exception | None = None
         for model in vl_model_chain():
-            try:
-                resp = self.client.post(
-                    DASHSCOPE_URL,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json=with_vl_http_params({
-                        "model": model,
-                        "messages": [
-                            {"role": "system",
-                             "content": PROMPT_PATH.read_text(encoding="utf-8")},
-                            {"role": "user", "content": [
-                                {"type": "image_url",
-                                 "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                                {"type": "text",
-                                 "text": "请按系统要求提取这张图片的信息，只输出 JSON。"},
-                            ]},
-                        ],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.1,
-                    }),
-                )
-                resp.raise_for_status()
-                raw = resp.json()["choices"][0]["message"]["content"]
-                return self._parse(raw)
-            except Exception as e:
-                last_err = e
-                logger.warning("体检报告提取调用失败 model=%s: %s", model, e)
+            payload = primary
+            resize_retried = False
+            while True:
+                try:
+                    parsed = self._call_model(model, payload)
+                except httpx.TimeoutException as e:
+                    last_err = e
+                    logger.warning(
+                        "体检报告提取超时 model=%s profile=%s image_bytes=%d "
+                        "vl_bytes=%d edge=%d: %s",
+                        model, payload.profile, len(image_bytes),
+                        len(payload.data), int(payload.edge or 0), e)
+                    if resize_retried:
+                        break
+                    resize_retried = True
+                    if harder is None:
+                        harder = prepare_lab_vl_image(image_bytes, profile="harder")
+                    if not _is_smaller_payload(payload, harder):
+                        logger.info(
+                            "体检报告超时后无法再缩小，换下一个模型 model=%s "
+                            "edge=%d vl_bytes=%d",
+                            model, int(payload.edge or 0), len(payload.data))
+                        break
+                    logger.info(
+                        "体检报告提取超时，缩小后重试 model=%s edge=%d->%d "
+                        "vl_bytes=%d->%d",
+                        model, int(payload.edge or 0), int(harder.edge or 0),
+                        len(payload.data), len(harder.data))
+                    payload = harder
+                    continue
+                except Exception as e:
+                    last_err = e
+                    logger.warning("体检报告提取调用失败 model=%s: %s", model, e)
+                    break
+                if parsed is None:
+                    return None
+                self._log_extract_ok(parsed, image_bytes, payload, model)
+                return parsed
         logger.warning("体检报告提取全部失败: %s", last_err)
         return None
+
+    def _call_model(self, model: str, image: LabVlImage) -> Optional[ReportExtraction]:
+        b64 = base64.b64encode(image.data).decode()
+        resp = self.client.post(
+            DASHSCOPE_URL,
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json=with_vl_http_params({
+                "model": model,
+                "messages": [
+                    {"role": "system",
+                     "content": PROMPT_PATH.read_text(encoding="utf-8")},
+                    {"role": "user", "content": [
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {"type": "text",
+                         "text": "请按系统要求提取这张图片的信息，只输出 JSON。"},
+                    ]},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.1,
+            }),
+        )
+        resp.raise_for_status()
+        raw = resp.json()["choices"][0]["message"]["content"]
+        return self._parse(raw)
+
+    @staticmethod
+    def _log_extract_ok(result: ReportExtraction, image_bytes: bytes,
+                        payload: LabVlImage, model: str) -> None:
+        # 单期、空 periods 也打。不打指标正文。
+        logger.info(
+            "体检报告提取成功 doc_kind=%s periods=%d exam_dates=%s "
+            "image_bytes=%d vl_bytes=%d edge=%d profile=%s model=%s",
+            result.doc_kind or "",
+            len(result.periods), _exam_dates_for_log(result),
+            len(image_bytes), len(payload.data), int(payload.edge or 0),
+            payload.profile, model)
 
     @staticmethod
     def _parse(raw: str) -> Optional[ReportExtraction]:
