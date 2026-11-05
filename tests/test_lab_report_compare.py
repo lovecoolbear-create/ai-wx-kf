@@ -8,8 +8,9 @@ from sqlalchemy import select
 
 from persistence.models import MessageLog
 from shared.utils.report_text import (
-    format_lab_period_compare, is_lab_report_compare_ask,
-    is_lab_report_overall_ask, looks_like_body_comp_compare,
+    format_lab_period_compare, is_lab_compare_cancel,
+    is_lab_report_compare_ask, is_lab_report_overall_ask,
+    is_sticky_lab_compare_ask, looks_like_body_comp_compare,
 )
 
 _BANNED = (
@@ -41,6 +42,28 @@ def test_friend_compare_utterance_is_lab_overall_not_body_comp():
     assert not is_lab_report_compare_ask(body, report_context=True)
     assert not is_lab_report_compare_ask("对照一下体重", report_context=True)
     assert not is_lab_report_overall_ask("整体分析一下体重体脂对比")
+    # 饮食/运动不能靠 report_context 收进化验对照，也不能挂起等体检图。
+    for lifestyle in ("对比一下这周饮食", "帮我对比这周运动", "对照一下三餐", "比较一下体重"):
+        assert not is_lab_report_compare_ask(lifestyle)
+        assert not is_lab_report_compare_ask(lifestyle, report_context=True)
+        assert not is_sticky_lab_compare_ask(lifestyle)
+    assert is_sticky_lab_compare_ask("帮我做个对比")
+    assert is_sticky_lab_compare_ask("对比一下")
+    assert is_sticky_lab_compare_ask("帮我对比")
+    assert is_sticky_lab_compare_ask("对比")
+    assert is_sticky_lab_compare_ask("比较一下")
+    assert is_sticky_lab_compare_ask("对照")
+    assert is_sticky_lab_compare_ask("对比这两份体检报告")
+    assert not is_sticky_lab_compare_ask("帮我做下对比" + "呀" * 80)
+    assert not is_sticky_lab_compare_ask("比较好")
+    for word in ("不用了", "取消", "算了", "不要了", "不用", "不要"):
+        assert is_lab_compare_cancel(word)
+    assert not is_lab_compare_cancel("今天不用跑步")
+    assert not is_lab_compare_cancel("对比一下这周饮食")
+    from shared.utils.report_text import lab_compare_intent_in_lines
+    assert lab_compare_intent_in_lines(["帮我做个对比", "今天天气不错"])
+    assert not lab_compare_intent_in_lines(["帮我做个对比", "不用了"])
+    assert lab_compare_intent_in_lines(["不用了", "对比这两份体检报告"])
 
 
 def test_one_period_states_the_date_and_does_not_invent_another():
