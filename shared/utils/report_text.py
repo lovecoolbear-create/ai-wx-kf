@@ -226,6 +226,125 @@ def looks_like_lab_sheet(text: str) -> bool:
     return bool(_LAB_REPORT_WORD.search(blob))
 
 
+# 短 VL 常写成「空腹血糖5.09，餐后血糖5.70」，没有「检验报告」四个字。
+# 单独一次血糖仪读数不是化验单，仍可当本人打卡。
+_LAB_CAPTION_DOC = re.compile(
+    r"体检|化验|检验单|检验科|检验结果|报告单|"
+    r"参考范围|参考值|参考区间|送检|标本"
+)
+_LAB_CAPTION_METER = re.compile(r"血糖仪|血糖计")
+_LAB_CAPTION_DURATION = re.compile(
+    r"\s*(?:个)?(?:小时|分钟|分|天|日|周|月|年)"
+)
+_LAB_CAPTION_ANALYTES = (
+    ("glucose", re.compile(r"血糖|葡萄糖")),
+    ("hba1c", re.compile(r"糖化")),
+    ("tc", re.compile(r"胆固醇")),
+    ("tg", re.compile(r"甘油三酯")),
+    ("ldl", re.compile(r"低密度")),
+    ("hdl", re.compile(r"高密度")),
+    ("ua", re.compile(r"尿酸")),
+    ("enzyme", re.compile(r"转氨酶|谷丙|谷草")),
+    ("cr", re.compile(r"肌酐")),
+    ("wbc", re.compile(r"白细胞")),
+    ("hb", re.compile(r"血红蛋白")),
+    ("plt", re.compile(r"血小板")),
+    ("lipid", re.compile(r"血脂")),
+)
+_LAB_CAPTION_GLUCOSE = (
+    re.compile(r"(?:血糖|葡萄糖)[^\d\n]{0,8}(\d+(?:\.\d+)?)"),
+    re.compile(r"(?:空腹|餐后|餐前)[^\d\n]{0,8}(\d+(?:\.\d+)?)"),
+    re.compile(
+        r"(?:血糖|葡萄糖)[^\d\n]{0,6}\d+(?:\.\d+)?"
+        r"\s*[/、,，和]\s*(\d+(?:\.\d+)?)"
+    ),
+)
+_LAB_CAPTION_REF = re.compile(
+    r"(?:血糖|葡萄糖|胆固醇|甘油三酯|尿酸|肌酐|糖化)"
+    r"[^\n]{0,16}\d+(?:\.\d+)?\s*[-~～]\s*\d+(?:\.\d+)?"
+)
+
+
+def _caption_number_is_duration(blob: str, end: int) -> bool:
+    return bool(_LAB_CAPTION_DURATION.match(blob[end:end + 6]))
+
+
+def _caption_analyte_keys(blob: str) -> list[str]:
+    return [key for key, pat in _LAB_CAPTION_ANALYTES if pat.search(blob)]
+
+
+def _caption_glucose_values(blob: str) -> list[float]:
+    found: list[float] = []
+    for pat in _LAB_CAPTION_GLUCOSE:
+        for match in pat.finditer(blob):
+            if _caption_number_is_duration(blob, match.end(1)):
+                continue
+            value = round(float(match.group(1)), 3)
+            if value not in found:
+                found.append(value)
+    return found
+
+
+def looks_like_lab_report_caption(text: str) -> bool:
+    """识图失败后的短描述像化验/体检单，不能当成客户自己的血糖打卡。
+
+    「血糖仪 5.6」这种单次读数返回 False。两处血糖、血脂组合、或带体检/化验/
+    参考范围的读数返回 True。体成分词本身不算化验单。
+    """
+    blob = text or ""
+    if not blob.strip():
+        return False
+    if looks_like_lab_sheet(blob):
+        return True
+    analytes = _caption_analyte_keys(blob)
+    glucoses = _caption_glucose_values(blob)
+    doc = bool(_LAB_CAPTION_DOC.search(blob))
+    ref = bool(_LAB_CAPTION_REF.search(blob))
+    meter = bool(_LAB_CAPTION_METER.search(blob))
+    panel = len(analytes) >= 2 or len(glucoses) >= 2 or ref
+    if meter and not (doc or panel):
+        return False
+    if panel:
+        return True
+    if doc and (analytes or glucoses):
+        return True
+    return False
+
+
+def lab_extraction_caption(extraction) -> str:
+    """把没归类成化验单的提取结果摊成一行描述，供上面的硬闸判断。"""
+    if extraction is None:
+        return ""
+    parts: list[str] = []
+
+    def add_metric(metric) -> None:
+        name = str(getattr(metric, "name", "") or "").strip()
+        value = getattr(metric, "value", None)
+        unit = str(getattr(metric, "unit", "") or "").strip()
+        ref = str(getattr(metric, "ref_range", "") or "").strip()
+        value_text = "" if value is None else str(value)
+        bit = " ".join(x for x in (name, value_text, unit, ref) if x)
+        if bit:
+            parts.append(bit)
+
+    summary = str(getattr(extraction, "summary", "") or "").strip()
+    if summary:
+        parts.append(summary)
+    for finding in getattr(extraction, "findings", None) or []:
+        text = str(finding or "").strip()
+        if text:
+            parts.append(text)
+    for metric in getattr(extraction, "metrics", None) or []:
+        add_metric(metric)
+    for period in getattr(extraction, "periods", None) or []:
+        period_summary = str(getattr(period, "summary", "") or "").strip()
+        if period_summary:
+            parts.append(period_summary)
+        for metric in getattr(period, "metrics", None) or []:
+            add_metric(metric)
+    return "\n".join(parts)
+
+
 def text_has_lab_report_context(text: str) -> bool:
     """[体检报告] 或像化验单的 [报告]。单独的 [图片] 不算报告上下文。"""
     for line in (text or "").splitlines():

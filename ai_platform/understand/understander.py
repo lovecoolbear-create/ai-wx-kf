@@ -365,7 +365,17 @@ class Understander:
 
         if result.output is None or result.parse_error:
             return result
-        text = "\n".join(message_batch or [])
+        # 图上的化验描述不是客户这句报的读数。只按客户原文纠偏，
+        # 避免「空腹血糖5.09，餐后5.70」被改写成本人打卡。
+        kept_lines: list[str] = []
+        for raw in message_batch or []:
+            for line in str(raw).splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith(
+                        ("[图片]", "[报告]", "[体检", "[餐食图]")):
+                    continue
+                kept_lines.append(stripped)
+        text = "\n".join(kept_lines)
         if not text.strip():
             return result
 

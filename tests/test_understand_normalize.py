@@ -167,6 +167,25 @@ def test_guard_weight_not_hijacked_by_session_glucose():
     assert "血糖" not in r.output.draft_reply
 
 
+def test_guard_ignores_lab_caption_glucose():
+    """图上的空腹/餐后血糖不能被纠偏写成客户自己的打卡。"""
+    from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+    from ai_platform.understand.understander import UnderstandResult
+
+    seen = UnderstandingOutput(
+        intent="chat",
+        extracted_data=ExtractedData(),
+        draft_reply="看到一张化验单。",
+    )
+    r = Understander._guard_metrics_against_utterance(
+        ["[图片] 空腹血糖5.09，餐后血糖5.70"],
+        UnderstandResult(output=seen, parse_error=False, model="stub"),
+    )
+    assert r.output.extracted_data.metrics == []
+    assert r.output.intent == "chat"
+    assert "已记下" not in (r.output.draft_reply or "")
+
+
 def test_meal_action_unknown_does_not_break_parse():
     raw = """{
       "intent": "input",
