@@ -1067,6 +1067,14 @@ class KfPipeline:
                         prior = payload
                         filed_payloads.append(payload)
                     payload = filed_payloads[-1]
+                    if subject_type == "relative" and relative_id not in (None, ""):
+                        payload = self._bind_confirmed_relative_draft(
+                            payload,
+                            external_userid=external_userid,
+                            relative_id=relative_id,
+                            archive_name=self._archive_relative_name(
+                                session, client_id, relative_id),
+                        )
                     self._pending_report_identity.pop(key, None)
                     repo.save_draft(external_userid, open_kfid, payload)
                     expected_fp = payload.get("metrics_fp") or ""
@@ -1086,6 +1094,9 @@ class KfPipeline:
                     compare_now = self._apply_pending_lab_compare_after_lab_image(
                         session, profile, open_kfid, external_userid, payload,
                         compare_now)
+                    if compare_now:
+                        payload = self._remember_issued_compare(
+                            session, external_userid, open_kfid, payload, compare_now)
                 finally:
                     session.close()
                 self._log_incoming(open_kfid, external_userid,
@@ -2068,6 +2079,14 @@ class KfPipeline:
                 item["archive_owner"] = external_userid
             filed_payloads.append(item)
         payload = filed_payloads[-1] if filed_payloads else payload
+        if subject_type == "relative" and relative_id not in (None, ""):
+            payload = self._bind_confirmed_relative_draft(
+                payload,
+                external_userid=external_userid,
+                relative_id=relative_id,
+                archive_name=self._archive_relative_name(
+                    session, profile.id, relative_id),
+            )
         DraftRepository(session).save_draft(external_userid, open_kfid, payload)
         key = (open_kfid, external_userid)
         self._pending_report_identity.pop(key, None)
@@ -2084,6 +2103,8 @@ class KfPipeline:
                 compare_now = self._same_turn_lab_compare(
                     session, profile, open_kfid, external_userid, payload)
         if compare_now:
+            payload = self._remember_issued_compare(
+                session, external_userid, open_kfid, payload, compare_now)
             self._send(open_kfid, external_userid, compare_now)
         try:
             comment_ext = ReportExtraction.model_validate(
@@ -5583,6 +5604,80 @@ class KfPipeline:
             two_dates=len(self._pending_normal_dates(pending)) >= 2)
         return reply, False
 
+    @staticmethod
+    def _archive_relative_name(session, client_id, relative_id) -> str:
+        """已确认亲属档上的姓名。对不上这个客户时当没有。"""
+        from persistence.models import RelativeProfile
+
+        if relative_id in (None, ""):
+            return ""
+        try:
+            row = session.get(RelativeProfile, int(relative_id))
+        except (TypeError, ValueError):
+            return ""
+        if row is None or row.client_id != client_id:
+            return ""
+        return (row.name or "").strip()
+
+    @staticmethod
+    def _bind_confirmed_relative_draft(
+            payload: dict, *, external_userid: str, relative_id, archive_name: str,
+    ) -> dict:
+        """客户已经确认挂到某一档之后，草稿姓名改成该档档案名。
+
+        清掉识图残留的称呼（如「张雯爸爸」），避免档案页按姓名对不上再开第二位。
+        不在这里新建亲属，也不把称呼静默对到另一位。
+        """
+        from shared.utils.report_identity import looks_like_kinship_nickname
+
+        stamped = dict(payload or {})
+        stamped["archive_target"] = "relative"
+        stamped["archive_owner"] = external_userid
+        stamped["subject_type"] = "relative"
+        stamped["subject_relative_id"] = relative_id
+        name = (archive_name or "").strip()
+        if name:
+            stamped["patient_name"] = name
+        elif looks_like_kinship_nickname(stamped.get("patient_name")):
+            stamped["patient_name"] = ""
+        return stamped
+
+    @staticmethod
+    def _issued_compare_lock(compare_text: str) -> dict | None:
+        """从刚发出的对照链接取出 who 与 a/b。没有链接则不锁。"""
+        from urllib.parse import parse_qs, urlparse
+
+        for part in str(compare_text or "").split():
+            if "/h5/lab-compare?" not in part:
+                continue
+            query = parse_qs(urlparse(part).query)
+            who = (query.get("who") or [""])[0].strip()
+            try:
+                report_ids = [
+                    int((query.get("a") or [""])[0]),
+                    int((query.get("b") or [""])[0]),
+                ]
+            except (TypeError, ValueError):
+                return None
+            if not who or any(item <= 0 for item in report_ids):
+                return None
+            return {"who": who, "report_ids": report_ids}
+        return None
+
+    def _remember_issued_compare(
+            self, session, external_userid: str, open_kfid: str,
+            payload: dict, compare_text: str,
+    ) -> dict:
+        """本回合签发的 who/a/b 写进草稿。之后的档案保存不能按姓名改挂这几行。"""
+        lock = self._issued_compare_lock(compare_text)
+        if not lock:
+            return payload
+        stamped = dict(payload or {})
+        stamped["lab_compare_who"] = lock["who"]
+        stamped["lab_compare_report_ids"] = list(lock["report_ids"])
+        DraftRepository(session).save_draft(external_userid, open_kfid, stamped)
+        return stamped
+
     def _file_soft_relative_confirm(
             self, open_kfid: str, external_userid: str, profile, pending: dict,
     ) -> str | None:
@@ -5645,10 +5740,13 @@ class KfPipeline:
                 return None
             payload = dict(periods[-1])
             payload.pop("periods", None)
-            payload["archive_target"] = "relative"
-            payload["archive_owner"] = external_userid
-            payload["subject_type"] = "relative"
-            payload["subject_relative_id"] = rel.id
+            archive_name = (kept_name or "").strip() or (rel.name or "").strip()
+            payload = self._bind_confirmed_relative_draft(
+                payload,
+                external_userid=external_userid,
+                relative_id=rel.id,
+                archive_name=archive_name,
+            )
             payload["history_report_id"] = filed.id
             payload["comments"] = payload.get("comments") or ""
             payload["metrics_fp"] = payload.get("metrics_fp") or metrics_fingerprint(
@@ -5664,6 +5762,9 @@ class KfPipeline:
             if len(dates) >= 2:
                 compare_now = self._same_turn_lab_compare(
                     session, profile, open_kfid, external_userid, payload)
+            if compare_now:
+                payload = self._remember_issued_compare(
+                    session, external_userid, open_kfid, payload, compare_now)
             expected_fp = payload.get("metrics_fp") or ""
             try:
                 comment_ext = ReportExtraction.model_validate(
@@ -6271,10 +6372,12 @@ class KfPipeline:
                     )
                 payload = dict(periods[-1])
                 payload.pop("periods", None)
-                payload["archive_target"] = "relative"
-                payload["archive_owner"] = external_userid
-                payload["subject_type"] = "relative"
-                payload["subject_relative_id"] = rel.id
+                payload = self._bind_confirmed_relative_draft(
+                    payload,
+                    external_userid=external_userid,
+                    relative_id=rel.id,
+                    archive_name=(rel.name or "").strip(),
+                )
                 payload["history_report_id"] = filed.id
                 payload["comments"] = payload.get("comments") or ""
                 payload["metrics_fp"] = payload.get("metrics_fp") or metrics_fingerprint(
@@ -6296,6 +6399,9 @@ class KfPipeline:
                 if len(dates) >= 2:
                     compare_now = self._same_turn_lab_compare(
                         session, profile, open_kfid, external_userid, payload)
+                if compare_now:
+                    payload = self._remember_issued_compare(
+                        session, external_userid, open_kfid, payload, compare_now)
             finally:
                 session.close()
             if compare_now:

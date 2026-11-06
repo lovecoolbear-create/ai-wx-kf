@@ -376,6 +376,30 @@ def test_d5_two_periods_emit_signed_link_not_full_table(monkeypatch):
     assert "二甲双胍" not in body
 
 
+_LUCY_DENY = (
+    "对照链接已失效",
+    "这份体检对照打不开了，多半是链接过期或档案已更新。",
+    "请回到企微对话，再说一次「对比」，我给你发新的对照链接。",
+)
+_DENY_BANNED = ("无权", "拒绝", "错误码", "诊断", "恐吓", "硬闸", "误建")
+
+
+def _assert_html_deny(response):
+    """L3：403 是企微可读 HTML，文案是 Lucy 定稿三条，不是裸 JSON。"""
+    ctype = (response.headers.get("content-type") or "").lower()
+    assert response.status_code == 403
+    assert "text/html" in ctype
+    assert "charset=utf-8" in ctype
+    assert 'meta charset="utf-8"' in response.text
+    for line in _LUCY_DENY:
+        assert line in response.text
+    assert "<h1>对照链接已失效</h1>" in response.text
+    assert '"detail"' not in response.text
+    assert not response.text.lstrip().startswith("{")
+    for word in _DENY_BANNED:
+        assert word not in response.text, word
+
+
 def test_d6_bad_and_expired_signature_are_403(monkeypatch):
     _setup(monkeypatch)
     user = "u_d6"
@@ -391,26 +415,27 @@ def test_d6_bad_and_expired_signature_are_403(monkeypatch):
     client = TestClient(app)
     url = lab_compare_url(user, "self", first, second)
     parsed = parse_qs(urlparse(url).query)
-    assert client.get("/h5/lab-compare").status_code == 403
+    _assert_html_deny(client.get("/h5/lab-compare"))
     assert client.get(urlparse(url).path + "?" + urlparse(url).query).status_code == 200
     tampered = dict(parsed)
     tampered["b"] = [str(int(parsed["b"][0]) + 9)]
-    assert client.get("/h5/lab-compare", params={k: v[0] for k, v in tampered.items()}).status_code == 403
+    _assert_html_deny(client.get(
+        "/h5/lab-compare", params={k: v[0] for k, v in tampered.items()}))
     expired = int(time.time()) - 30
     sig = sign_lab_compare(user, "self", first, second, expired)
     assert not verify_lab_compare(user, "self", first, second, expired, sig)
-    assert client.get("/h5/lab-compare", params={
+    _assert_html_deny(client.get("/h5/lab-compare", params={
         "u": user, "who": "self", "a": first, "b": second,
         "exp": expired, "sig": sig,
-    }).status_code == 403
+    }))
     too_long = int(time.time()) + LAB_COMPARE_TTL_CAP + 3600
     long_sig = sign_lab_compare(user, "self", first, second, too_long)
     assert not verify_lab_compare(user, "self", first, second, too_long, long_sig)
     foreign = lab_compare_url("someone-else", "self", first, second)
-    assert client.get(urlparse(foreign).path + "?" + urlparse(foreign).query).status_code == 403
+    _assert_html_deny(client.get(urlparse(foreign).path + "?" + urlparse(foreign).query))
     wrong_who = lab_compare_url(user, "r99", first, second)
-    assert client.get(
-        urlparse(wrong_who).path + "?" + urlparse(wrong_who).query).status_code == 403
+    _assert_html_deny(client.get(
+        urlparse(wrong_who).path + "?" + urlparse(wrong_who).query))
     fresh = urlparse(lab_compare_url(user, "self", first, second))
     delta = int(parse_qs(fresh.query)["exp"][0]) - int(time.time())
     assert LAB_COMPARE_TTL_DEFAULT - 5 <= delta <= LAB_COMPARE_TTL_DEFAULT + 5

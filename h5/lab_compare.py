@@ -1,13 +1,14 @@
 """两期化验对照页。只排已识别的数值，不做诊断。
 
 链接由 h5.sign.lab_compare_url 签发。查询串绑定客户、就诊人槽和两份报告 id，
-不放姓名。签名不符、过期或报告不属于该客户，一律 403。
+不放姓名。签名不符、过期或报告不属于该客户，一律 403，并返回和成功页同一套
+HTML（utf-8），不回裸 JSON。
 """
 from __future__ import annotations
 
 import html
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse
 
 from h5.sign import verify_lab_compare
@@ -18,11 +19,42 @@ from shared.utils.report_text import build_lab_compare_grid
 
 router = APIRouter(prefix="/h5", tags=["h5-lab-compare"])
 
-_DENY = "链接无效或已过期，请在对话中重新获取"
+# Lucy 定稿。标题 / 正文 / 引导分开写，页面上原样出现，不加错误码或硬闸说明。
+_DENY_TITLE = "对照链接已失效"
+_DENY_BODY = "这份体检对照打不开了，多半是链接过期或档案已更新。"
+_DENY_CTA = "请回到企微对话，再说一次「对比」，我给你发新的对照链接。"
 
 
-def _deny() -> None:
-    raise HTTPException(status_code=403, detail=_DENY)
+def render_lab_compare_deny_page() -> str:
+    """签名、过期或归属对不上时的人话页。版式跟成功页同一套，正文用 Lucy 定稿。"""
+    title = html.escape(_DENY_TITLE)
+    body = html.escape(_DENY_BODY)
+    cta = html.escape(_DENY_CTA)
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+body {{ margin:0; font-family:"PingFang SC","Noto Sans SC",sans-serif;
+  background:#f6f4f1; color:#1a1a1a; font-size:15px; }}
+main {{ max-width:720px; margin:0 auto; padding:16px 14px 32px; }}
+h1 {{ font-size:20px; margin:0 0 6px; }}
+.who {{ color:#2c5f4a; font-weight:600; margin:0 0 4px; line-height:1.6; }}
+.sub {{ color:#6b6560; font-size:13px; margin:0 0 14px; line-height:1.6; }}
+</style></head><body><main>
+<h1>{title}</h1>
+<p class="who">{body}</p>
+<p class="sub">{cta}</p>
+</main></body></html>"""
+
+
+def _deny() -> HTMLResponse:
+    return HTMLResponse(
+        render_lab_compare_deny_page(),
+        status_code=403,
+        media_type="text/html; charset=utf-8",
+    )
 
 
 def _period_from_report(row: HealthReport, who: str) -> dict:
@@ -161,17 +193,17 @@ def lab_compare_page(
         sig: str = Query(""),
 ):
     if not verify_lab_compare(u, who, a, b, exp, sig):
-        _deny()
+        return _deny()
     session = get_session()
     try:
         loaded = _load_subject(session, u, who, a, b)
         if loaded is None:
-            _deny()
+            return _deny()
         subject, rows = loaded
         periods = [_period_from_report(row, who) for row in rows]
         grid = build_lab_compare_grid(periods)
         if not grid:
-            _deny()
+            return _deny()
         page = render_lab_compare_page(subject, grid)
     finally:
         session.close()

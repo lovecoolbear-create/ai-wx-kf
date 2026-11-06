@@ -704,8 +704,8 @@ def test_compare_waits_for_inflight_ocr_before_identity_hold(monkeypatch):
     assert snap["profile"] == ("大熊", 45, "男")
 
 
-def test_rejected_soft_not_revived(monkeypatch):
-    """T-rejected-soft-not-revived：同一证据下，「不是」之后不再把这位问回来。"""
+def test_t4_rejected_candidate_does_not_revive_slot(monkeypatch):
+    """T4：否定候选后不再问回来，也不按「张雯爸爸」复活或新建亲属槽。"""
     workdir = _setup(monkeypatch, "t_id_rej_")
     user, kf_id = "u_id_rej", "kf1"
     client_id = _consent(user, kf_id)
@@ -930,3 +930,191 @@ def test_compare_without_pending_still_uses_two_db_periods(monkeypatch):
     assert "2026-10-12" in reply and "2026-10-29" in reply
     assert "目前只识别到一份" not in reply
     assert "6.1" in reply and "7.2" in reply
+
+
+def _profile_client():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from h5.lab_compare import router as lab_compare_router
+    from h5.routes import router as h5_router
+
+    app = FastAPI()
+    app.include_router(h5_router)
+    app.include_router(lab_compare_router)
+    return TestClient(app)
+
+
+def _report_bindings(client_id):
+    from persistence import db
+    from persistence.models import HealthReport
+
+    session = db.get_session()
+    try:
+        rows = list(session.scalars(select(HealthReport).where(
+            HealthReport.client_id == client_id)))
+        return {row.id: row.relative_id for row in rows}
+    finally:
+        session.close()
+
+
+def _save_profile_vl_name(user, kf_id):
+    """档案页交回识图称呼。草稿里的锁定字段保留，只把姓名改回「张雯爸爸」。"""
+    from h5.sign import sign_uid
+    from persistence import db
+    from persistence.repositories import DraftRepository
+
+    session = db.get_session()
+    try:
+        draft = DraftRepository(session).get_draft(user)
+        assert draft is not None
+        poisoned = dict(draft.payload or {})
+        poisoned["patient_name"] = "张雯爸爸"
+        DraftRepository(session).save_draft(user, kf_id, poisoned)
+        metrics = list(poisoned.get("metrics") or [])
+    finally:
+        session.close()
+    data = {"rel_name": "张雯爸爸", "age": "69", "gender": "男"}
+    for i, metric in enumerate(metrics):
+        data[f"m{i}_on"] = "1"
+        data[f"m{i}_value"] = str(metric.get("value"))
+        data[f"m{i}_type"] = metric.get("type") or "other"
+        data[f"m{i}_unit"] = metric.get("unit") or ""
+        data[f"m{i}_name"] = metric.get("name") or ""
+    client = _profile_client()
+    saved = client.post(
+        f"/h5/profile?u={user}&sig={sign_uid(user)}", data=data)
+    assert saved.status_code == 200
+    assert "另建" not in saved.text
+    return client
+
+
+def _assert_only_zhang_huabin(user, kf_id, client_id, rel_id, before_ids):
+    from persistence import db
+    from persistence.models import RelativeProfile
+    from persistence.repositories import ClientRepository
+
+    session = db.get_session()
+    try:
+        rows = list(session.scalars(select(RelativeProfile).where(
+            RelativeProfile.client_id == client_id)))
+        assert [(row.id, row.name) for row in rows] == [(rel_id, "张华斌")]
+        assert all(row.name != "张雯爸爸" for row in rows)
+        people = ClientRepository(session).list_relatives(user)
+        assert [item.get("name") for item in people] == ["张华斌"]
+        owner = ClientRepository(session).get_or_create(user, kf_id)
+        assert (owner.nickname, owner.age, owner.gender) == ("大熊", 45, "男")
+    finally:
+        session.close()
+    assert _report_bindings(client_id) == before_ids
+    assert set(before_ids.values()) == {rel_id}
+
+
+def test_t1_soft_yes_zhang_huabin_does_not_create_vl_slot(monkeypatch):
+    """T1：软确认「是」只挂张华斌，VL「张雯爸爸」不能再建一位亲属。"""
+    from h5.sign import sign_uid
+    from persistence import db
+    from persistence.repositories import DraftRepository
+
+    workdir = _setup(monkeypatch, "t_id_t1_")
+    user, kf_id = "u_id_t1", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, kf = _pipe(monkeypatch, workdir, [_page(periods=_metric_periods())])
+    _run_image(pipe, kf_id, user)
+    assert "是挂到张华斌（爸爸）吗" in kf.sent[0]
+    assert "张雯爸爸" not in kf.sent[0]
+    reply = _say(pipe, kf_id, user, "是", "yes")
+    assert "收到体检报告" in reply
+
+    session = db.get_session()
+    try:
+        payload = dict(DraftRepository(session).get_draft(user).payload or {})
+    finally:
+        session.close()
+    assert payload.get("patient_name") == "张华斌"
+    assert payload.get("subject_relative_id") == rel_id
+    assert "张雯爸爸" not in (payload.get("patient_name") or "")
+    before_ids = _report_bindings(client_id)
+    assert len(before_ids) == 2
+    assert set(before_ids.values()) == {rel_id}
+
+    form = _profile_client().get(f"/h5/profile?u={user}&sig={sign_uid(user)}")
+    assert form.status_code == 200
+    assert 'value="张华斌"' in form.text
+    assert "张雯爸爸" not in form.text
+    _save_profile_vl_name(user, kf_id)
+    _assert_only_zhang_huabin(user, kf_id, client_id, rel_id, before_ids)
+
+
+def test_t2_signed_compare_who_survives_vl_profile_save(monkeypatch):
+    """T2：已签 who=rN&a=&b= 后，这两行不能被「张雯爸爸」改挂；原链接仍然有效。"""
+    from urllib.parse import parse_qs, urlparse
+
+    from persistence import db
+    from persistence.repositories import DraftRepository, MessageLogRepository
+
+    workdir = _setup(monkeypatch, "t_id_t2_")
+    user, kf_id = "u_id_t2", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, kf = _pipe(monkeypatch, workdir, [_page(periods=_metric_periods())])
+    _run_image(pipe, kf_id, user)
+    session = db.get_session()
+    try:
+        MessageLogRepository(session).log(
+            kf_id, user, "in", "对比这两份体检报告")
+    finally:
+        session.close()
+    reply = _say(pipe, kf_id, user, "是", "yes-t2")
+    assert "收到体检报告" in reply
+    link_text = next(text for text in kf.sent if "/h5/lab-compare?" in text)
+    url = next(part for part in link_text.split() if "/h5/lab-compare?" in part)
+    parsed = parse_qs(urlparse(url).query)
+    who = parsed["who"][0]
+    pair = {int(parsed["a"][0]), int(parsed["b"][0])}
+    assert who == f"r{rel_id}"
+    before_ids = _report_bindings(client_id)
+    assert pair == set(before_ids)
+    assert set(before_ids.values()) == {rel_id}
+
+    session = db.get_session()
+    try:
+        payload = dict(DraftRepository(session).get_draft(user).payload or {})
+    finally:
+        session.close()
+    assert payload.get("lab_compare_who") == who
+    assert set(payload.get("lab_compare_report_ids") or []) == pair
+    assert payload.get("subject_relative_id") == rel_id
+
+    client = _save_profile_vl_name(user, kf_id)
+    _assert_only_zhang_huabin(user, kf_id, client_id, rel_id, before_ids)
+    page = client.get(urlparse(url).path + "?" + urlparse(url).query)
+    assert page.status_code == 200
+    assert "text/html" in (page.headers.get("content-type") or "").lower()
+    assert "charset=utf-8" in (page.headers.get("content-type") or "").lower()
+    assert "对照对象：亲属（张华斌）" in page.text
+    assert "张雯爸爸" not in page.text
+
+
+def test_t3_soft_ask_before_confirm_then_lock(monkeypatch):
+    """T3：未确认前仍只软询问；确认后 VL 姓名不能静默改挂。"""
+    workdir = _setup(monkeypatch, "t_id_t3_")
+    user, kf_id = "u_id_t3", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, kf = _pipe(monkeypatch, workdir, [_page(periods=_metric_periods())])
+    _run_image(pipe, kf_id, user)
+    assert "是挂到张华斌（爸爸）吗" in kf.sent[0]
+    assert "张雯爸爸" not in "\n".join(kf.sent)
+    assert _snap(user, kf_id)["reports"] == []
+    assert _snap(user, kf_id)["relatives"] == [(rel_id, "张华斌", "男", "爸爸")]
+    reply = _say(pipe, kf_id, user, "是", "yes-t3")
+    assert "收到体检报告" in reply
+    before_ids = _report_bindings(client_id)
+    assert set(before_ids.values()) == {rel_id}
+    _save_profile_vl_name(user, kf_id)
+    _assert_only_zhang_huabin(user, kf_id, client_id, rel_id, before_ids)

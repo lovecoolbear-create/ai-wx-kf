@@ -389,12 +389,131 @@ border-radius:8px;padding:14px;line-height:1.6}}
 {body_inner}
 </div></body></html>"""
 
+def _draft_relative_id(payload: dict) -> int | None:
+    raw = (payload or {}).get("subject_relative_id")
+    if raw in (None, ""):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return value
+
+
+def _issued_compare_relative_id(payload: dict) -> int | None:
+    """本回合已签发对照链接里的 who。形如 r3。"""
+    who = str((payload or {}).get("lab_compare_who") or "").strip()
+    if not who.startswith("r"):
+        return None
+    try:
+        value = int(who[1:])
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return value
+
+
+def _confirmed_relative_id(payload: dict) -> int | None:
+    """确认后的亲属槽。已签发的 who 优先于草稿里可能被改过的姓名。"""
+    issued = _issued_compare_relative_id(payload)
+    if issued is not None:
+        return issued
+    return _draft_relative_id(payload)
+
+
+def _issued_compare_report_ids(payload: dict) -> set[int]:
+    found = set()
+    for raw in (payload or {}).get("lab_compare_report_ids") or []:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            found.add(value)
+    return found
+
+
+def _save_bound_relative(
+        session, crepo, profile, external_userid: str, relative_id: int, *,
+        name, age, gender, metrics, findings, exam_date, summary, comments):
+    """只更新已经确认的那一位亲属。表单里的识图称呼不能据此再开一档。"""
+    from datetime import datetime, timezone
+
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from persistence.models import RelativeProfile
+    from shared.utils.report_identity import looks_like_kinship_nickname
+
+    row = session.get(RelativeProfile, int(relative_id))
+    if row is None or row.client_id != profile.id:
+        return None
+    archive_name = (row.name or "").strip()
+    submitted = (name or "").strip()
+    if (not submitted or submitted == archive_name
+            or (looks_like_kinship_nickname(submitted) and submitted != archive_name)):
+        use_name = archive_name or None
+    else:
+        use_name = submitted
+    if age is not None:
+        row.age = age
+    if gender:
+        row.gender = gender
+    if use_name:
+        row.name = use_name
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    row.updated_at = now
+    client = crepo.get_by_external_userid(external_userid)
+    entry = {
+        "slot": row.slot,
+        "relation": row.relation,
+        "name": row.name,
+        "age": row.age,
+        "gender": row.gender,
+        "exam_date": exam_date,
+        "summary": (summary or "")[:200],
+        "findings": list(findings or [])[:40],
+        "metrics": list(metrics or [])[:40],
+        "comments": (comments or "")[:2000],
+        "updated_at": now.isoformat(timespec="seconds"),
+    }
+    if client is not None:
+        data = dict(client.shadow_data or {})
+        rels = list(data.get("relatives") or [])
+        match_i = None
+        for i, item in enumerate(rels):
+            if (isinstance(item, dict)
+                    and int(item.get("slot") or 0) == int(row.slot or 0)):
+                match_i = i
+                break
+        if match_i is None and archive_name:
+            for i, item in enumerate(rels):
+                if (isinstance(item, dict)
+                        and (item.get("name") or "").strip() == archive_name):
+                    match_i = i
+                    break
+        if match_i is not None:
+            old = rels[match_i] if isinstance(rels[match_i], dict) else {}
+            if not entry["relation"]:
+                entry["relation"] = old.get("relation")
+            rels[match_i] = entry
+            data["relatives"] = rels
+            client.shadow_data = data
+            flag_modified(client, "shadow_data")
+    session.commit()
+    return entry
+
+
 def _append_history_report(session, client_id, payload, metrics, comment, *,
                            draft_id=None, relative_entry=None, source_record_id=None):
     """历次报告：追加一份 health_report（本人/亲属都不覆盖）。
 
     失败只记日志，不影响旧链路（health_record / shadow_data 照常写）。
+    已经挂在另一位亲属上的报告不改挂：对照链接仍按原 relative_id 验签。
     """
+    from persistence.models import HealthReport
     from persistence.report_repository import ReportRepository
     try:
         repo = ReportRepository(session)
@@ -407,6 +526,26 @@ def _append_history_report(session, client_id, payload, metrics, comment, *,
             rel_id = int(payload.get("subject_relative_id"))
             subject = "relative"
         hid = payload.get("history_report_id")
+        hid_int = None
+        if hid not in (None, ""):
+            try:
+                hid_int = int(hid)
+            except (TypeError, ValueError):
+                hid_int = None
+        locked_ids = _issued_compare_report_ids(payload)
+        issued_who = _issued_compare_relative_id(payload)
+        if hid_int is not None:
+            existing = session.get(HealthReport, hid_int)
+            if (existing is not None
+                    and existing.client_id == client_id
+                    and existing.relative_id is not None):
+                current = int(existing.relative_id)
+                # 已挂在别人名下，或属于本回合已签发的 a/b：不按表单姓名改 who。
+                signed_row = hid_int in locked_ids and issued_who is not None
+                moving = rel_id is not None and current != int(rel_id)
+                if moving or (signed_row and current != int(issued_who or current)):
+                    rel_id = current
+                    subject = existing.subject_type or subject
         common = dict(
             subject_type=subject,
             relative_id=rel_id,
@@ -417,8 +556,8 @@ def _append_history_report(session, client_id, payload, metrics, comment, *,
             source_record_id=source_record_id,
             ai_comment=comment,
         )
-        if hid:
-            updated = repo.rewrite_report(int(hid), **common)
+        if hid_int is not None:
+            updated = repo.rewrite_report(hid_int, **common)
             if updated is not None:
                 return
         repo.add_report(
@@ -506,24 +645,51 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
                 rel_name = (form.get("rel_name") or "").strip() or payload.get("patient_name")
                 rel_age = age if age is not None else payload.get("age")
                 rel_gender = gender or payload.get("gender")
-                entry = crepo.upsert_relative_archive(
-                    u,
-                    age=rel_age, gender=rel_gender,
-                    name=rel_name,
-                    metrics=selected_dicts,
-                    findings=payload.get("findings") or [],
-                    exam_date=payload.get("exam_date"),
-                    summary=payload.get("summary"),
-                    comments=comment or "",
-                )
-                if entry is None:
-                    archive_note = (
-                        "<p style='color:#c0392b'>亲属档已满 2 位，未能保存。"
-                        "本人档案未被修改。</p>")
+                bound_id = _confirmed_relative_id(payload)
+                if bound_id is not None:
+                    # 软确认或本回合对照 who 已锁定。只改这一位，不用识图称呼再开槽。
+                    entry = _save_bound_relative(
+                        session, crepo, profile, u, bound_id,
+                        name=rel_name, age=rel_age, gender=rel_gender,
+                        metrics=selected_dicts,
+                        findings=payload.get("findings") or [],
+                        exam_date=payload.get("exam_date"),
+                        summary=payload.get("summary"),
+                        comments=comment or "",
+                    )
                 else:
+                    entry = crepo.upsert_relative_archive(
+                        u,
+                        age=rel_age, gender=rel_gender,
+                        name=rel_name,
+                        metrics=selected_dicts,
+                        findings=payload.get("findings") or [],
+                        exam_date=payload.get("exam_date"),
+                        summary=payload.get("summary"),
+                        comments=comment or "",
+                    )
+                if entry is None:
+                    if bound_id is not None:
+                        archive_note = (
+                            "<p style='color:#c0392b'>这份报告已挂在确认过的亲属档上，"
+                            "不能按表单姓名另建一位。本人档案未被修改。</p>")
+                    else:
+                        archive_note = (
+                            "<p style='color:#c0392b'>亲属档已满 2 位，未能保存。"
+                            "本人档案未被修改。</p>")
+                else:
+                    history_payload = payload
+                    relative_entry = entry
+                    if bound_id is not None:
+                        history_payload = dict(payload)
+                        history_payload["subject_type"] = "relative"
+                        history_payload["subject_relative_id"] = bound_id
+                        if entry.get("name"):
+                            history_payload["patient_name"] = entry.get("name")
+                        relative_entry = None
                     _append_history_report(
-                        session, profile.id, payload, report_metrics, comment,
-                        draft_id=draft.id, relative_entry=entry)
+                        session, profile.id, history_payload, report_metrics, comment,
+                        draft_id=draft.id, relative_entry=relative_entry)
                     metrics_flushed = len(selected_dicts)
                     findings_n = len(payload.get("findings") or [])
                     archive_note = (
