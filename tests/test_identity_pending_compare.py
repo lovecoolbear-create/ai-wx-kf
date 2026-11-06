@@ -930,3 +930,107 @@ def test_compare_without_pending_still_uses_two_db_periods(monkeypatch):
     assert "2026-10-12" in reply and "2026-10-29" in reply
     assert "目前只识别到一份" not in reply
     assert "6.1" in reply and "7.2" in reply
+
+
+def test_soft_yes_profile_save_does_not_open_second_relative(monkeypatch):
+    """软确认挂到张华斌后，档案页再交回「张雯爸爸」也不另开亲属、不改挂已签发的两期。"""
+    from urllib.parse import urlparse
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from h5.lab_compare import router as lab_compare_router
+    from h5.routes import router as h5_router
+    from h5.sign import lab_compare_url, sign_uid
+    from persistence import db
+    from persistence.models import HealthReport, RelativeProfile
+    from persistence.repositories import ClientRepository, DraftRepository
+
+    workdir = _setup(monkeypatch, "t_id_bind_")
+    user, kf_id = "u_id_bind", "kf1"
+    client_id = _consent(user, kf_id)
+    rel_id, _none = _seed_relative(
+        user, client_id, name="张华斌", gender="男", relation="爸爸")
+    pipe, kf = _pipe(monkeypatch, workdir, [_page(periods=_metric_periods())])
+    _run_image(pipe, kf_id, user)
+    assert "是挂到张华斌（爸爸）吗" in kf.sent[0]
+    assert "张雯爸爸" not in kf.sent[0]
+    assert _snap(user, kf_id)["reports"] == []
+    reply = _say(pipe, kf_id, user, "是", "yes")
+    assert "收到体检报告" in reply
+
+    session = db.get_session()
+    try:
+        draft = DraftRepository(session).get_draft(user)
+        assert draft is not None
+        payload = dict(draft.payload or {})
+        assert payload.get("patient_name") == "张华斌"
+        assert payload.get("subject_relative_id") == rel_id
+        assert payload.get("subject_type") == "relative"
+        assert "张雯爸爸" not in (payload.get("patient_name") or "")
+        before = list(session.scalars(select(HealthReport).where(
+            HealthReport.client_id == client_id)))
+        before_ids = {row.id: row.relative_id for row in before}
+        assert len(before_ids) == 2
+        assert set(before_ids.values()) == {rel_id}
+    finally:
+        session.close()
+
+    app = FastAPI()
+    app.include_router(h5_router)
+    app.include_router(lab_compare_router)
+    client = TestClient(app)
+    sig = sign_uid(user)
+    form = client.get(f"/h5/profile?u={user}&sig={sig}")
+    assert form.status_code == 200
+    assert 'name="rel_name"' in form.text
+    assert 'value="张华斌"' in form.text
+    assert "张雯爸爸" not in form.text
+
+    session = db.get_session()
+    try:
+        draft = DraftRepository(session).get_draft(user)
+        poisoned = dict(draft.payload or {})
+        poisoned["patient_name"] = "张雯爸爸"
+        DraftRepository(session).save_draft(user, kf_id, poisoned)
+        metrics = list(poisoned.get("metrics") or [])
+    finally:
+        session.close()
+
+    data = {"rel_name": "张雯爸爸", "age": "69", "gender": "男"}
+    for i, metric in enumerate(metrics):
+        data[f"m{i}_on"] = "1"
+        data[f"m{i}_value"] = str(metric.get("value"))
+        data[f"m{i}_type"] = metric.get("type") or "other"
+        data[f"m{i}_unit"] = metric.get("unit") or ""
+        data[f"m{i}_name"] = metric.get("name") or ""
+    saved = client.post(f"/h5/profile?u={user}&sig={sig}", data=data)
+    assert saved.status_code == 200
+    assert "另建" not in saved.text
+
+    session = db.get_session()
+    try:
+        rows = list(session.scalars(select(RelativeProfile).where(
+            RelativeProfile.client_id == client_id)))
+        assert [(row.id, row.name) for row in rows] == [(rel_id, "张华斌")]
+        assert rows[0].age == 69
+        assert rows[0].relation == "爸爸"
+        people = ClientRepository(session).list_relatives(user)
+        assert [item.get("name") for item in people] == ["张华斌"]
+        assert people[0].get("age") == 69
+        reports = list(session.scalars(select(HealthReport).where(
+            HealthReport.client_id == client_id)))
+        assert {row.id: row.relative_id for row in reports} == before_ids
+        assert all(row.subject_type == "relative" for row in reports)
+        owner = ClientRepository(session).get_or_create(user, kf_id)
+        assert (owner.nickname, owner.age, owner.gender) == ("大熊", 45, "男")
+        report_ids = [row.id for row in reports]
+    finally:
+        session.close()
+
+    link = urlparse(lab_compare_url(user, f"r{rel_id}", report_ids[0], report_ids[1]))
+    page = client.get(link.path + "?" + link.query)
+    assert page.status_code == 200
+    assert "text/html" in (page.headers.get("content-type") or "")
+    assert "对照对象：亲属（张华斌）" in page.text
+    assert "张雯爸爸" not in page.text
