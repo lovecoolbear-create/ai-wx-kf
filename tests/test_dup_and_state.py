@@ -1,7 +1,8 @@
-"""状态感知测试：重复打卡拦截（覆盖/新增/默认保底）+ 画像已填好识别
+"""状态感知测试：重复打卡拦截（覆盖/新增/取消）+ 画像已填好识别
 
 用户需求（2026-09-25）：客服应该有状态——档案填好了再说「完善资料」要识别；
 当天已记过的指标再发要提示覆盖，而不是傻记两条或装没听见。
+无关的下一句不默认新增，挂起留到客户明确回复覆盖、新增或取消。
 """
 from __future__ import annotations
 
@@ -125,17 +126,52 @@ def test_duplicate_asks_then_append(env):
     assert {r.metrics[0]["value"] for r in recs} == {70.0, 71.0}
 
 
-def test_unrelated_reply_defaults_to_append(env):
-    """客户不接话茬：挂起记录按新增保底，当前消息正常处理"""
+def test_unrelated_reply_does_not_append(env):
+    """没回答覆盖/新增：不落第二条，当前消息照常回复，挂起还在。"""
     pipe, kf, u = env
     u.outputs.append(_chat_output())
     _say(pipe, "今天体重70", "m1")
     _say(pipe, "今天体重71", "m2")
-    _say(pipe, "你好", "m3")
-    assert len(_records()) == 2      # 保底落库
-    # 当前消息正常走链路（「你好」现由问候快路径回复，不再透传理解层草稿）
+    _say(pipe, "不同时期的体检指标", "m3")
+    assert len(_records()) == 1
+    assert _records()[0].metrics[0]["value"] == 70.0
     assert "覆盖" not in kf.sent[-1] and "新增" not in kf.sent[-1]
-    assert kf.sent[-1].startswith("你好呀")
+    assert (KF, USER) in pipe._pending_overwrite
+    _say(pipe, "覆盖", "m4")
+    recs = _records()
+    assert len(recs) == 1
+    assert recs[0].metrics[0]["value"] == 71.0
+    assert (KF, USER) not in pipe._pending_overwrite
+
+
+def test_soft_confirm_and_compare_do_not_append(env):
+    """身份软确认、对照句都不是新增。挂起留着，下一次明确新增才写。"""
+    pipe, kf, u = env
+    u.outputs.append(_chat_output())
+    u.outputs.append(_chat_output())
+    _say(pipe, "今天体重70", "m1")
+    _say(pipe, "今天体重71", "m2")
+    _say(pipe, "是", "m3")
+    assert len(_records()) == 1
+    assert (KF, USER) in pipe._pending_overwrite
+    _say(pipe, "这2份报告帮我做下对比", "m4")
+    assert len(_records()) == 1
+    assert "覆盖" not in kf.sent[-1]
+    assert (KF, USER) in pipe._pending_overwrite
+    _say(pipe, "新增", "m5")
+    assert len(_records()) == 2
+    assert (KF, USER) not in pipe._pending_overwrite
+
+
+def test_cancel_drops_pending_without_write(env):
+    pipe, kf, _u = env
+    _say(pipe, "今天体重70", "m1")
+    _say(pipe, "今天体重71", "m2")
+    _say(pipe, "算了", "m3")
+    assert kf.sent[-1] == sm.OVERWRITE_CANCELLED
+    assert len(_records()) == 1
+    assert _records()[0].metrics[0]["value"] == 70.0
+    assert (KF, USER) not in pipe._pending_overwrite
 
 
 def test_profile_complete_state_aware(env):

@@ -413,14 +413,15 @@ PRODUCT_INGEST_FAIL = (
 )
 
 # ---- 重复打卡拦截（当日同指标已记过）----
-# 客户可回复「覆盖」替换旧记录，或「新增」再记一条；
-# 不回复直接去聊别的 → 默认按新增落库（不丢数据）
+# 只在客户明确回复「覆盖」或「新增」时落库。
+# 取消则丢掉挂起。没接话茬不去默认新增，避免把化验数字写成本人打卡。
 OVERWRITE_ASK = (
     "您今天已记录过{label}（{old}），这次测的是 {new}。\n"
     "回复「覆盖」用新值替换旧记录；回复「新增」再记一条。"
 )
 OVERWRITE_DONE = "好的，已将今天的{label}更新为 {new}。"
 APPEND_DONE = "好的，已作为今天的另一条{label}记录保存。"
+OVERWRITE_CANCELLED = "好的，这次先不另记。"
 # 挂起过期（或已无待确认）后客户仍回「覆盖/新增」：不静默丢数，请对方重报读数
 OVERWRITE_EXPIRED = (
     "上次要确认的打卡已经过期了，数字没有改动。\n"
@@ -429,16 +430,29 @@ OVERWRITE_EXPIRED = (
 
 _OVERWRITE_WORDS = {"覆盖", "确认覆盖", "替换", "更新", "改一下"}
 _APPEND_WORDS = {"新增", "再记一次", "再记一条", "保留两条", "都保留", "两条都留"}
+_OVERWRITE_CANCEL_WORDS = {
+    "取消", "不用了", "不要了", "算了", "先不记", "别记了", "不记了",
+    "不用记", "不要记",
+}
+
+
+def _overwrite_reply_text(text: str) -> str:
+    return (text or "").strip().strip("。!！~～")
 
 
 def overwrite_decision(text: str) -> str | None:
     """判定客户对重复打卡的选择：overwrite / append / None（无关回复）"""
-    t = text.strip().strip("。!！~～")
+    t = _overwrite_reply_text(text)
     if t in _OVERWRITE_WORDS:
         return "overwrite"
     if t in _APPEND_WORDS:
         return "append"
     return None
+
+
+def overwrite_cancel(text: str) -> bool:
+    """整句就是取消这次覆盖/新增。无关长句不算。"""
+    return _overwrite_reply_text(text) in _OVERWRITE_CANCEL_WORDS
 
 
 # ---------- S15 纠错撤销 ----------

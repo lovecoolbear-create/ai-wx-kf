@@ -74,9 +74,11 @@ from shared.utils.report_text import (
     is_lab_report_overall_ask, is_sticky_lab_compare_ask,
     lab_compare_intent_in_lines, lab_compare_link_periods, mentions_two_lab_dates,
     lab_compare_subject_token, lab_compare_who_label,
-    lab_report_overall_subject, looks_like_body_comp_compare,
+    lab_extraction_caption, lab_report_overall_subject,
+    looks_like_body_comp_compare,
     looks_like_body_comp_organize, looks_like_health_report,
-    looks_like_lab_sheet, summarize_lab_reports_for_card,
+    looks_like_lab_report_caption, looks_like_lab_sheet,
+    summarize_lab_reports_for_card,
     text_has_lab_report_context,
 )
 from shared.utils.utterance_safety import (
@@ -153,7 +155,51 @@ def _unconfirmed_lab_describe(texts) -> bool:
                 other.append(stripped)
     if other or not image_lines:
         return False
-    return looks_like_health_report("\n".join(image_lines))
+    blob = "\n".join(image_lines)
+    return looks_like_health_report(blob) or looks_like_lab_report_caption(blob)
+
+
+def _customer_utterance(texts) -> str:
+    """去掉图片/报告描述，只留客户自己打的字。"""
+    lines: list[str] = []
+    for raw in texts or []:
+        for line in (raw or "").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(
+                    ("[图片]", "[报告]", "[体检", "[餐食图]")):
+                continue
+            lines.append(stripped)
+    return "\n".join(lines)
+
+
+def _batch_has_lab_report_caption(texts) -> bool:
+    """这批里有未结构化的化验/体检描述。成功入库的 [体检报告] 行不算。"""
+    for raw in texts or []:
+        for line in (raw or "").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("[体检报告"):
+                continue
+            if not stripped.startswith(("[图片]", "[报告]")):
+                continue
+            if looks_like_lab_report_caption(stripped):
+                return True
+    return False
+
+
+def _metrics_stated_by_customer(text: str):
+    """客户原文里的读数。图上的数字不从这里进来。"""
+    from shared.schemas.understanding import Metric, MetricContext
+    from shared.utils.utterance_metrics import extract_explicit_metrics
+
+    stated = []
+    for item in extract_explicit_metrics(text or ""):
+        ctx = None
+        if item.context in ("fasting", "postprandial", "random"):
+            ctx = MetricContext(item.context)
+        stated.append(Metric(
+            type=item.type, value=item.value, unit=item.unit or "", context=ctx,
+        ))
+    return stated
 
 # 指标中文名（与 selfquery 对齐）
 _METRIC_LABEL_CN = {
@@ -1130,6 +1176,13 @@ class KfPipeline:
             # 对比还挂着：识别失败不能掉进图片描述，否则冲刷后会回「已记录」。
             if self._hold_lab_compare_on_ocr_fail(open_kfid, external_userid):
                 return
+            # OCR 没给出化验/体成分种类，但摘要里已经是化验面板：不要再送去打卡。
+            if extraction is not None and getattr(extraction, "doc_kind", "") not in (
+                    "lab_report", "body_comp", "physical_exam"):
+                partial = lab_extraction_caption(extraction)
+                if self._refuse_unconfirmed_lab_desc(
+                        open_kfid, external_userid, partial):
+                    return
             # S6：普通图片走描述 → 防抖 → 理解层
             # 饭菜用餐食细描述；体检/运动/杂图保持短描述
             desc = None
@@ -1140,25 +1193,10 @@ class KfPipeline:
                 logger.warning("图片识别失败: %s", e)
             if desc:
                 logger.info("图片描述 len=%d: %s", len(desc), desc[:120])
-                # 识图失败后的描述若像化验单：标成 [报告]，不进防抖，不当普通打卡。
+                # 识图失败后的描述若像化验单或化验面板：标成 [报告]，不进防抖，不当本人打卡。
                 # 缓冲里已经有对照句（先文后图同批）时改口重拍，并挂起等下一张清晰图。
-                if looks_like_health_report(desc):
-                    content = f"[报告] {desc}"
-                    self._log_incoming(
-                        open_kfid, external_userid, content, "image")
-                    buffered = ""
-                    if looks_like_lab_sheet(desc):
-                        buffered = self._consume_buffered_lab_compare(
-                            open_kfid, external_userid)
-                    if buffered:
-                        self._remember_lab_compare_hold(
-                            open_kfid, external_userid, buffered)
-                        self._send(
-                            open_kfid, external_userid, sm.LAB_OCR_COMPARE_RESEND)
-                    else:
-                        self._send(open_kfid, external_userid, sm.LAB_OCR_RESEND)
-                    logger.info(
-                        "化验图未识别完整，不记本人打卡 -> %s", external_userid[:8])
+                if self._refuse_unconfirmed_lab_desc(
+                        open_kfid, external_userid, desc):
                     return
                 prefix = "[报告]" if looks_like_health_report(desc) else "[图片]"
                 content = f"{prefix} {desc}"
@@ -2800,6 +2838,17 @@ class KfPipeline:
             from shared.constants.redlines import input_redline_kind
             user_line = user_text_only(texts) or text
             redline_now = input_redline_kind(user_line)
+            # 只有化验描述、没有客户自己的字：不进理解层，也不说已经记下。
+            # 结构化的 [体检报告] 不在这里，整体分析和身份挂起照旧。
+            if (not redline_now and _batch_has_lab_report_caption(texts)
+                    and not _customer_utterance(texts).strip()):
+                reply = sm.LAB_OCR_RESEND
+                msglog.log(
+                    open_kfid, external_userid, "out", reply,
+                    gate_action="lab_ocr_resend")
+                logger.info(
+                    "化验图描述不记本人打卡 -> %s", external_userid[:8])
+                return reply
             if not redline_now and profile.consented_at is not None:
                 noted = self._apply_plan_reminder(
                     session, profile, open_kfid, external_userid, user_line)
@@ -3086,14 +3135,15 @@ class KfPipeline:
                     msglog.log(open_kfid, external_userid, "out", reply,
                                gate_action="confirm_no")
                     return reply
-                # 无关：不默认落库（与重复打卡不同），当前句继续正常理解
+                # 无关：不默认落库，当前句继续正常理解
                 logger.info("确认挂起取消(接话茬) -> %s", external_userid[:8])
 
-            # 重复打卡的待处理确认（覆盖/新增）；无关回复则默认按新增保底落库。
-            # TTL 过期后 pop 得到 None：若客户仍回「覆盖/新增」，须提示重报，禁止静默丢数。
-            pending = self._pending_overwrite.pop(key, None)
+            # 重复打卡只在明确回复「覆盖」或「新增」时落库。取消则丢掉。
+            # 对照、身份确认、别的话题都不默认新增。过期后再回覆盖/新增，提示重报。
+            decision_text = _customer_utterance(texts).strip() or (user_line or text)
+            pending = self._pending_overwrite.get(key)
             if pending is None:
-                decision = sm.overwrite_decision(text)
+                decision = sm.overwrite_decision(decision_text)
                 if decision in ("overwrite", "append"):
                     reply = sm.OVERWRITE_EXPIRED
                     msglog.log(open_kfid, external_userid, "out", reply,
@@ -3101,32 +3151,46 @@ class KfPipeline:
                     logger.info("重复打卡挂起已过期/不存在 -> %s decision=%s",
                                 external_userid[:8], decision)
                     return reply
-            elif pending is not None and redline_now:
-                records.save_input(**pending["save_kwargs"])
-                logger.info("重复打卡默认落库后继续红线 -> %s", external_userid[:8])
-            elif pending is not None:
-                decision = sm.overwrite_decision(text)
-                if decision == "overwrite":
-                    records.update_metric_value(
-                        pending["record_id"], pending["metric_type"],
-                        pending["new_value"])
-                    reply = sm.OVERWRITE_DONE.format(
-                        label=pending["label"], new=pending["new_fmt"])
+            elif not redline_now:
+                decision = sm.overwrite_decision(decision_text)
+                cancel = sm.overwrite_cancel(decision_text)
+                if decision in ("overwrite", "append") or cancel:
+                    pending = self._pending_overwrite.pop(key, None)
+                    if pending is None:
+                        reply = sm.OVERWRITE_EXPIRED
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="overwrite_expired")
+                        logger.info(
+                            "重复打卡挂起已过期/不存在 -> %s decision=%s",
+                            external_userid[:8], decision or "cancel")
+                        return reply
+                    if decision == "overwrite":
+                        records.update_metric_value(
+                            pending["record_id"], pending["metric_type"],
+                            pending["new_value"])
+                        reply = sm.OVERWRITE_DONE.format(
+                            label=pending["label"], new=pending["new_fmt"])
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="overwrite")
+                        logger.info("重复打卡已覆盖 -> %s %s",
+                                    external_userid[:8], pending["metric_type"])
+                        return reply
+                    if decision == "append":
+                        records.save_input(**pending["save_kwargs"])
+                        reply = sm.APPEND_DONE.format(label=pending["label"])
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action="append")
+                        return reply
+                    reply = sm.OVERWRITE_CANCELLED
                     msglog.log(open_kfid, external_userid, "out", reply,
-                               gate_action="overwrite")
-                    logger.info("重复打卡已覆盖 -> %s %s",
-                                external_userid[:8], pending["metric_type"])
+                               gate_action="overwrite_cancel")
+                    logger.info("重复打卡挂起已取消 -> %s", external_userid[:8])
                     return reply
-                if decision == "append":
-                    records.save_input(**pending["save_kwargs"])
-                    reply = sm.APPEND_DONE.format(label=pending["label"])
-                    msglog.log(open_kfid, external_userid, "out", reply,
-                               gate_action="append")
-                    return reply
-                # 客户没接这个话茬：先把挂起的记录按新增落库（不丢数据），
-                # 当前消息继续走正常链路
-                records.save_input(**pending["save_kwargs"])
-                logger.info("重复打卡默认按新增落库 -> %s", external_userid[:8])
+                logger.info(
+                    "重复打卡挂起保留(非覆盖/新增) -> %s", external_userid[:8])
+            else:
+                logger.info(
+                    "重复打卡挂起保留(红线优先) -> %s", external_userid[:8])
 
             client = ClientContext(
                 client_id=external_userid,
@@ -3820,14 +3884,27 @@ class KfPipeline:
                 result.output.extracted_data.metrics = []
             if lab_image_unconfirmed and result.output is not None:
                 result.output.extracted_data.metrics = []
+            # 同批有化验描述时，只保留客户自己打出来的读数。图上的血糖不进打卡。
+            stated_from_customer = None
+            if _batch_has_lab_report_caption(texts):
+                stated_from_customer = _metrics_stated_by_customer(
+                    _customer_utterance(texts))
+                if result.output is not None:
+                    result.output.extracted_data.metrics = stated_from_customer
+                logger.info(
+                    "化验图描述不进本人打卡 kept=%d -> %s",
+                    len(stated_from_customer), external_userid[:8])
             gate_result = self.gate.run(
                 raw_text=text, output=result.output,
                 client=client, parse_error=result.parse_error,
                 dialog_text=dialog_text,
             )
-            if not subject_is_self(user_line) or lab_image_unconfirmed:
+            if (not subject_is_self(user_line) or lab_image_unconfirmed
+                    or stated_from_customer == []):
                 gate_result.normalized_metrics = []
             if lab_image_unconfirmed and result.output is not None:
+                result.output.extracted_data.metrics = []
+            if stated_from_customer == [] and result.output is not None:
                 result.output.extracted_data.metrics = []
             logger.info(
                 "闸门判定: action=%s confidence=%.2f reasons=%s model=%s",
@@ -4857,8 +4934,9 @@ class KfPipeline:
                     continue
                 if stripped.startswith("[体检报告"):
                     return False
-                if stripped.startswith(("[报告]", "[图片]")) and looks_like_lab_sheet(
-                        stripped):
+                if stripped.startswith(("[报告]", "[图片]")) and (
+                        looks_like_lab_sheet(stripped)
+                        or looks_like_lab_report_caption(stripped)):
                     saw_failed = True
         if not saw_failed:
             return False
@@ -4974,6 +5052,30 @@ class KfPipeline:
                 session, profile, open_kfid, external_userid, user_line, None)
         return self._pend_lab_compare(
             session, open_kfid, external_userid, user_line)
+
+    def _refuse_unconfirmed_lab_desc(
+            self, open_kfid: str, external_userid: str, desc: str,
+    ) -> bool:
+        """化验/体检描述不进本人打卡。不像报告则返回 False，调用方继续原路径。"""
+        text = (desc or "").strip()
+        if not text:
+            return False
+        if not (looks_like_health_report(text) or looks_like_lab_report_caption(text)):
+            return False
+        content = f"[报告] {text}"
+        self._log_incoming(open_kfid, external_userid, content, "image")
+        buffered = ""
+        if looks_like_lab_sheet(text) or looks_like_lab_report_caption(text):
+            buffered = self._consume_buffered_lab_compare(
+                open_kfid, external_userid)
+        if buffered:
+            self._remember_lab_compare_hold(
+                open_kfid, external_userid, buffered)
+            self._send(open_kfid, external_userid, sm.LAB_OCR_COMPARE_RESEND)
+        else:
+            self._send(open_kfid, external_userid, sm.LAB_OCR_RESEND)
+        logger.info("化验图未识别完整，不记本人打卡 -> %s", external_userid[:8])
+        return True
 
     def _hold_lab_compare_on_ocr_fail(
             self, open_kfid: str, external_userid: str,

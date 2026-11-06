@@ -150,6 +150,12 @@ def description_looks_like_meal(desc: str) -> bool:
     d = (desc or "").strip()
     if not d:
         return False
+    from shared.utils.report_text import (
+        looks_like_health_report, looks_like_lab_report_caption,
+    )
+    # 「餐后血糖」里的「餐」不是一餐。化验描述不升级成餐食细描述。
+    if looks_like_health_report(d) or looks_like_lab_report_caption(d):
+        return False
     if re.search(r"不是饭菜|非饭菜|不是餐", d):
         return False
     if "饭菜：" in d or d.startswith("饭菜"):
@@ -278,9 +284,11 @@ def _meal_vl_denies_food(texts: list[str]) -> bool:
 
 
 def desc_suggests_diet(texts: list[str]) -> bool:
-    from shared.utils.report_text import looks_like_health_report
+    from shared.utils.report_text import (
+        looks_like_health_report, looks_like_lab_report_caption,
+    )
     blob = "\n".join(image_lines(texts))
-    if looks_like_health_report(blob):
+    if looks_like_health_report(blob) or looks_like_lab_report_caption(blob):
         return False
     # 餐食 VL 已经认过这张图。菜名里没有饭/面/菜/肉也仍然是饮食。
     if image_went_through_meal_vl(texts):
