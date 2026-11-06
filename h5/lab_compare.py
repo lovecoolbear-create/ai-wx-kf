@@ -19,28 +19,33 @@ from shared.utils.report_text import build_lab_compare_grid
 
 router = APIRouter(prefix="/h5", tags=["h5-lab-compare"])
 
-_DENY = "链接失效，请回对话再要一次对照"
+# Lucy 定稿。标题 / 正文 / 引导分开写，页面上原样出现，不加错误码或硬闸说明。
+_DENY_TITLE = "对照链接已失效"
+_DENY_BODY = "这份体检对照打不开了，多半是链接过期或档案已更新。"
+_DENY_CTA = "请回到企微对话，再说一次「对比」，我给你发新的对照链接。"
 
 
 def render_lab_compare_deny_page() -> str:
-    """签名、归属或过期失败时的人话页。版式跟成功页同一套，避免微信把 JSON 当乱码。"""
-    message = html.escape(_DENY)
+    """签名、过期或归属对不上时的人话页。版式跟成功页同一套，正文用 Lucy 定稿。"""
+    title = html.escape(_DENY_TITLE)
+    body = html.escape(_DENY_BODY)
+    cta = html.escape(_DENY_CTA)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>两期对照</title>
+<title>{title}</title>
 <style>
 body {{ margin:0; font-family:"PingFang SC","Noto Sans SC",sans-serif;
   background:#f6f4f1; color:#1a1a1a; font-size:15px; }}
 main {{ max-width:720px; margin:0 auto; padding:16px 14px 32px; }}
 h1 {{ font-size:20px; margin:0 0 6px; }}
-.who {{ color:#2c5f4a; font-weight:600; margin:0 0 4px; }}
-.sub {{ color:#6b6560; font-size:13px; margin:0 0 14px; }}
+.who {{ color:#2c5f4a; font-weight:600; margin:0 0 4px; line-height:1.6; }}
+.sub {{ color:#6b6560; font-size:13px; margin:0 0 14px; line-height:1.6; }}
 </style></head><body><main>
-<h1>两期对照</h1>
-<p class="who">{message}</p>
-<p class="sub">这条链接已经对不上当前档案。回到对话里再要一次即可。</p>
+<h1>{title}</h1>
+<p class="who">{body}</p>
+<p class="sub">{cta}</p>
 </main></body></html>"""
 
 

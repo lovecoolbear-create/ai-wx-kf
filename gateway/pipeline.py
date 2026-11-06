@@ -1094,6 +1094,9 @@ class KfPipeline:
                     compare_now = self._apply_pending_lab_compare_after_lab_image(
                         session, profile, open_kfid, external_userid, payload,
                         compare_now)
+                    if compare_now:
+                        payload = self._remember_issued_compare(
+                            session, external_userid, open_kfid, payload, compare_now)
                 finally:
                     session.close()
                 self._log_incoming(open_kfid, external_userid,
@@ -2100,6 +2103,8 @@ class KfPipeline:
                 compare_now = self._same_turn_lab_compare(
                     session, profile, open_kfid, external_userid, payload)
         if compare_now:
+            payload = self._remember_issued_compare(
+                session, external_userid, open_kfid, payload, compare_now)
             self._send(open_kfid, external_userid, compare_now)
         try:
             comment_ext = ReportExtraction.model_validate(
@@ -5637,6 +5642,42 @@ class KfPipeline:
             stamped["patient_name"] = ""
         return stamped
 
+    @staticmethod
+    def _issued_compare_lock(compare_text: str) -> dict | None:
+        """从刚发出的对照链接取出 who 与 a/b。没有链接则不锁。"""
+        from urllib.parse import parse_qs, urlparse
+
+        for part in str(compare_text or "").split():
+            if "/h5/lab-compare?" not in part:
+                continue
+            query = parse_qs(urlparse(part).query)
+            who = (query.get("who") or [""])[0].strip()
+            try:
+                report_ids = [
+                    int((query.get("a") or [""])[0]),
+                    int((query.get("b") or [""])[0]),
+                ]
+            except (TypeError, ValueError):
+                return None
+            if not who or any(item <= 0 for item in report_ids):
+                return None
+            return {"who": who, "report_ids": report_ids}
+        return None
+
+    def _remember_issued_compare(
+            self, session, external_userid: str, open_kfid: str,
+            payload: dict, compare_text: str,
+    ) -> dict:
+        """本回合签发的 who/a/b 写进草稿。之后的档案保存不能按姓名改挂这几行。"""
+        lock = self._issued_compare_lock(compare_text)
+        if not lock:
+            return payload
+        stamped = dict(payload or {})
+        stamped["lab_compare_who"] = lock["who"]
+        stamped["lab_compare_report_ids"] = list(lock["report_ids"])
+        DraftRepository(session).save_draft(external_userid, open_kfid, stamped)
+        return stamped
+
     def _file_soft_relative_confirm(
             self, open_kfid: str, external_userid: str, profile, pending: dict,
     ) -> str | None:
@@ -5721,6 +5762,9 @@ class KfPipeline:
             if len(dates) >= 2:
                 compare_now = self._same_turn_lab_compare(
                     session, profile, open_kfid, external_userid, payload)
+            if compare_now:
+                payload = self._remember_issued_compare(
+                    session, external_userid, open_kfid, payload, compare_now)
             expected_fp = payload.get("metrics_fp") or ""
             try:
                 comment_ext = ReportExtraction.model_validate(
@@ -6355,6 +6399,9 @@ class KfPipeline:
                 if len(dates) >= 2:
                     compare_now = self._same_turn_lab_compare(
                         session, profile, open_kfid, external_userid, payload)
+                if compare_now:
+                    payload = self._remember_issued_compare(
+                        session, external_userid, open_kfid, payload, compare_now)
             finally:
                 session.close()
             if compare_now:

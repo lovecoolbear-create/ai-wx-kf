@@ -376,17 +376,28 @@ def test_d5_two_periods_emit_signed_link_not_full_table(monkeypatch):
     assert "二甲双胍" not in body
 
 
+_LUCY_DENY = (
+    "对照链接已失效",
+    "这份体检对照打不开了，多半是链接过期或档案已更新。",
+    "请回到企微对话，再说一次「对比」，我给你发新的对照链接。",
+)
+_DENY_BANNED = ("无权", "拒绝", "错误码", "诊断", "恐吓", "硬闸", "误建")
+
+
 def _assert_html_deny(response):
-    """403 是人话 HTML，不是 FastAPI 的 JSON detail。微信内置浏览器靠 charset 认中文。"""
+    """L3：403 是企微可读 HTML，文案是 Lucy 定稿三条，不是裸 JSON。"""
     ctype = (response.headers.get("content-type") or "").lower()
     assert response.status_code == 403
     assert "text/html" in ctype
     assert "charset=utf-8" in ctype
     assert 'meta charset="utf-8"' in response.text
-    assert "链接失效，请回对话再要一次对照" in response.text
-    assert "两期对照" in response.text
+    for line in _LUCY_DENY:
+        assert line in response.text
+    assert "<h1>对照链接已失效</h1>" in response.text
     assert '"detail"' not in response.text
     assert not response.text.lstrip().startswith("{")
+    for word in _DENY_BANNED:
+        assert word not in response.text, word
 
 
 def test_d6_bad_and_expired_signature_are_403(monkeypatch):

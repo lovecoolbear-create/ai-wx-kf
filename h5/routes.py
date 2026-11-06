@@ -402,6 +402,40 @@ def _draft_relative_id(payload: dict) -> int | None:
     return value
 
 
+def _issued_compare_relative_id(payload: dict) -> int | None:
+    """本回合已签发对照链接里的 who。形如 r3。"""
+    who = str((payload or {}).get("lab_compare_who") or "").strip()
+    if not who.startswith("r"):
+        return None
+    try:
+        value = int(who[1:])
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return value
+
+
+def _confirmed_relative_id(payload: dict) -> int | None:
+    """确认后的亲属槽。已签发的 who 优先于草稿里可能被改过的姓名。"""
+    issued = _issued_compare_relative_id(payload)
+    if issued is not None:
+        return issued
+    return _draft_relative_id(payload)
+
+
+def _issued_compare_report_ids(payload: dict) -> set[int]:
+    found = set()
+    for raw in (payload or {}).get("lab_compare_report_ids") or []:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            found.add(value)
+    return found
+
+
 def _save_bound_relative(
         session, crepo, profile, external_userid: str, relative_id: int, *,
         name, age, gender, metrics, findings, exam_date, summary, comments):
@@ -498,14 +532,20 @@ def _append_history_report(session, client_id, payload, metrics, comment, *,
                 hid_int = int(hid)
             except (TypeError, ValueError):
                 hid_int = None
-        if hid_int is not None and rel_id is not None:
+        locked_ids = _issued_compare_report_ids(payload)
+        issued_who = _issued_compare_relative_id(payload)
+        if hid_int is not None:
             existing = session.get(HealthReport, hid_int)
             if (existing is not None
                     and existing.client_id == client_id
-                    and existing.relative_id is not None
-                    and int(existing.relative_id) != int(rel_id)):
-                rel_id = int(existing.relative_id)
-                subject = existing.subject_type or subject
+                    and existing.relative_id is not None):
+                current = int(existing.relative_id)
+                # 已挂在别人名下，或属于本回合已签发的 a/b：不按表单姓名改 who。
+                signed_row = hid_int in locked_ids and issued_who is not None
+                moving = rel_id is not None and current != int(rel_id)
+                if moving or (signed_row and current != int(issued_who or current)):
+                    rel_id = current
+                    subject = existing.subject_type or subject
         common = dict(
             subject_type=subject,
             relative_id=rel_id,
@@ -605,9 +645,9 @@ async def profile_save(request: Request, u: str = Query(""), sig: str = Query(""
                 rel_name = (form.get("rel_name") or "").strip() or payload.get("patient_name")
                 rel_age = age if age is not None else payload.get("age")
                 rel_gender = gender or payload.get("gender")
-                bound_id = _draft_relative_id(payload)
+                bound_id = _confirmed_relative_id(payload)
                 if bound_id is not None:
-                    # 软确认已经指定亲属。只改这一位，不用识图称呼再开槽、也不改挂报告。
+                    # 软确认或本回合对照 who 已锁定。只改这一位，不用识图称呼再开槽。
                     entry = _save_bound_relative(
                         session, crepo, profile, u, bound_id,
                         name=rel_name, age=rel_age, gender=rel_gender,
