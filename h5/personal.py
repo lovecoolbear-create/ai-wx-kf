@@ -2,8 +2,8 @@
 
 - GET  /h5/me?u=&sig=&who=  只读一屏。who=self（默认）或 who=r1 切本人名下亲属档
 - POST /h5/me/howami         生成「我最近怎么样」个人摘要（不过微信，仅本页）
-- GET  /h5/bind?u=&sig=&advisor=   确认挂顾问
-- POST /h5/bind           执行绑定
+- GET  /h5/bind?u=&sig=&advisor=   确认挂顾问（sig 覆盖 u 与 advisor）
+- POST /h5/bind           执行绑定（顾问须与签名一致，且在已配置的白名单内）
 - POST /h5/unbind         解绑（需签名）
 
 饮食、方案打卡、档案事实只在企微对话里写。本页不提供第二套录入。
@@ -18,7 +18,8 @@ from fastapi import APIRouter, Form, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ai_platform.shadow.howami import generate_howami
-from h5.sign import me_url, profile_url, verify_uid
+from gateway.auth.wecom_oauth import whitelist_allows
+from h5.sign import me_url, profile_url, sign_uid, verify_bind, verify_uid
 from persistence.db import get_session, init_db
 from persistence.report_repository import ReportRepository
 from persistence.repositories import (
@@ -41,6 +42,24 @@ def _check(u: str, sig: str) -> None:
     if not u or not verify_uid(u, sig):
         raise HTTPException(
             status_code=403, detail="链接无效或已过期，请在对话中重新获取")
+
+
+def _check_bind(u: str, advisor: str, sig: str) -> tuple[str, str]:
+    """客户确认链接：签名必须盖住顾问，白名单已配置时名单外一律拒绝。
+
+    返回签名里的客户 id 和顾问 id（去掉首尾空白）。未配置 ADVISOR_USERIDS
+    时与其它入口一样不隔离（开发期）。签名不符时不先看白名单，避免用不同错误区分名单内外。
+    """
+    user = (u or "").strip()
+    advisor = (advisor or "").strip()
+    if not advisor:
+        raise HTTPException(status_code=400, detail="缺少顾问标识 advisor")
+    if not verify_bind(user, advisor, sig):
+        raise HTTPException(
+            status_code=403, detail="链接无效或已过期，请在对话中重新获取")
+    if not whitelist_allows(advisor):
+        raise HTTPException(status_code=403, detail="该顾问不可绑定")
+    return user, advisor
 
 
 def _shell(title: str, body: str, *, subtitle: str = "不是医疗诊断",
@@ -592,10 +611,7 @@ def bind_confirm(
     sig: str = Query(""),
     advisor: str = Query(""),
 ):
-    _check(u, sig)
-    advisor = (advisor or "").strip()
-    if not advisor:
-        raise HTTPException(status_code=400, detail="缺少顾问标识 advisor")
+    u, advisor = _check_bind(u, advisor, sig)
 
     init_db()
     session = get_session()
@@ -636,10 +652,7 @@ def bind_submit(
     sig: str = Form(...),
     advisor: str = Form(...),
 ):
-    _check(u, sig)
-    advisor = (advisor or "").strip()
-    if not advisor:
-        raise HTTPException(status_code=400, detail="缺少顾问标识")
+    u, advisor = _check_bind(u, advisor, sig)
     init_db()
     session = get_session()
     try:
@@ -647,7 +660,7 @@ def bind_submit(
     finally:
         session.close()
     return RedirectResponse(
-        url=(f"/h5/me?u={quote(u)}&sig={quote(sig)}"
+        url=(f"/h5/me?u={quote(u)}&sig={quote(sign_uid(u))}"
              f"&ok={quote(sm.ADVISOR_BOUND_HINT)}"),
         status_code=303,
     )
