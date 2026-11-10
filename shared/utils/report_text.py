@@ -364,15 +364,39 @@ def _counted_lab_reports(blob: str) -> bool:
     return bool(_COUNTED_LAB_REPORT.search(blob or ""))
 
 
+_CURVE_WORD = re.compile(r"(曲线|趋势|走势)")
+# 这些词在，曲线/趋势也不能把句子从化验对照里摘走。
+_LAB_STICKY_CONTEXT = re.compile(r"(体检|化验|检验|报告|化验单|两份单)")
+
+
+def _curve_compare_not_lab(blob: str) -> bool:
+    """对比句里有曲线/趋势/走势，且没有体检、化验、报告。
+
+    「对比曲线」「10.11月的对比曲线」走体重趋势，不挂起等体检图。
+    「对比这两份体检报告」「化验对比」没有曲线词，不受影响。
+    带了报告/化验/体检/两份单的曲线仍是化验对照。
+    """
+    if not _CURVE_WORD.search(blob or ""):
+        return False
+    if _explicit_lab_report(blob) or _counted_lab_reports(blob):
+        return False
+    if _LAB_STICKY_CONTEXT.search(blob or ""):
+        return False
+    return True
+
+
 def is_sticky_lab_compare_ask(text: str) -> bool:
     """无报告上下文时，这句话可以挂起等体检图。
 
     要有对比/比较/对照，原文不超过 80 字。
     饮食、餐次、运动、体重、BMI 不算，避免把生活方式对比收成等化验图。
+    没点体检/化验/报告的「对比曲线」也不挂起。
     点名了体检/检验/化验报告也可以挂起；这里不把句子当成已有报告上下文。
     """
     blob = _compare_user_blob(text)
     if not blob or len(blob) > 80 or not _LAB_COMPARE_VERB.search(blob):
+        return False
+    if _curve_compare_not_lab(blob):
         return False
     mentions_lab = _explicit_lab_report(blob)
     if _LAB_COMPARE_LIFESTYLE.search(blob) and not mentions_lab:
@@ -430,6 +454,9 @@ def is_lab_report_compare_ask(text: str, *, report_context: bool = False) -> boo
     """
     blob = _compare_user_blob(text)
     if not blob or not _LAB_COMPARE_VERB.search(blob):
+        return False
+    # 没点体检/化验/报告的曲线对比不是化验对照，即使调用方传了 report_context。
+    if _curve_compare_not_lab(blob):
         return False
     # 点名了体检/检验/化验（含检验及放射/影像报告）才压过体成分、饮食。
     # 「这2份报告」没有这些前缀，但份数+报告也算化验对照；体成分话题仍不收。

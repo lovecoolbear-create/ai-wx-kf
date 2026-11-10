@@ -422,6 +422,8 @@ class KfPipeline:
         # 裸「对比」先挂起等体检图。10 分钟；过期要发一句，不能静默丢掉。
         self._pending_lab_compare = PendingStore("lab_compare", ttl_seconds=600)
         self._lab_compare_timers: dict[tuple[str, str], asyncio.Task] = {}
+        # 刚发出的体征曲线窗口。短句「熊文的 / 我的」接着画同一条，不改去问化验身份。
+        self._recent_metric_curve: dict[tuple[str, str], dict] = {}
         # 连发窗口内「稍等」去重：{(open_kfid, uid): last_wait_ts}
         self._recent_lab_report_wait: dict[tuple[str, str], float] = {}
         # 连发窗口内最近一页到达时间（用于安静后再发链接）
@@ -2291,6 +2293,121 @@ class KfPipeline:
             already_sent_today=_row.last_sent_on == today)
         return reply, "plan_reminder_set"
 
+    def _drop_lab_compare_hold(self, open_kfid: str, external_userid: str) -> None:
+        """曲线已经接住时，清掉等体检图的挂起，避免过一会儿再问化验。"""
+        key = (open_kfid, external_userid)
+        store = getattr(self, "_pending_lab_compare", None)
+        if store is not None:
+            store.pop(key, None)
+        timers = getattr(self, "_lab_compare_timers", None)
+        if isinstance(timers, dict):
+            old = timers.pop(key, None)
+            if old is not None and not getattr(old, "done", lambda: True)():
+                old.cancel()
+
+    def _remember_metric_curve(self, key, spec) -> None:
+        until = getattr(spec, "until", None)
+        self._recent_metric_curve[key] = {
+            "at": time.time(),
+            "metric": spec.metric,
+            "metric_label": spec.metric_label,
+            "since": spec.since.isoformat(),
+            "until": until.isoformat() if until is not None else "",
+            "time_label": spec.time_label,
+        }
+
+    def _followup_curve_spec(self, key, text: str):
+        """「熊文的」接上一句曲线。超过 10 分钟或不是称呼短句则不管。"""
+        from datetime import datetime
+
+        from shared.utils.selfquery import QuerySpec, is_bare_curve_followup
+        if not is_bare_curve_followup(text or ""):
+            return None
+        row = self._recent_metric_curve.get(key)
+        if not row:
+            return None
+        if time.time() - float(row.get("at") or 0) > 600:
+            self._recent_metric_curve.pop(key, None)
+            return None
+        try:
+            since = datetime.fromisoformat(row["since"])
+            until_raw = row.get("until") or ""
+            until = datetime.fromisoformat(until_raw) if until_raw else None
+        except (TypeError, ValueError):
+            return None
+        return QuerySpec(
+            metric=row.get("metric") or "weight",
+            metric_label=row.get("metric_label") or "体重",
+            since=since,
+            time_label=row.get("time_label") or "近90天",
+            until=until,
+        )
+
+    def _curve_name_is_relative(self, session, profile, name: str) -> bool:
+        """点名对上亲属档才算亲属。对上客户昵称，或谁也对不上，仍是当前客户。"""
+        who = (name or "").strip()
+        if not who or profile is None:
+            return False
+        nick = (getattr(profile, "nickname", None) or "").strip()
+        if nick and who == nick:
+            return False
+        from persistence.report_repository import ReportRepository
+        for rel in ReportRepository(session).list_relatives(profile.id):
+            if (getattr(rel, "name", None) or "").strip() == who:
+                return True
+        try:
+            shadow = ClientRepository(session).list_relatives(
+                getattr(profile, "external_userid", "") or "")
+        except Exception:
+            shadow = []
+        for rel in shadow or []:
+            if isinstance(rel, dict) and (rel.get("name") or "").strip() == who:
+                return True
+        return False
+
+    def _metric_curve_reply(
+            self, session, profile, open_kfid: str, external_userid: str,
+            text: str,
+    ) -> tuple[str, str] | None:
+        """体重/血糖等曲线：有打卡就发签名趋势链接，没有就老实说。
+
+        不进模型，不按化验身份挂起，也不新开报告档。
+        返回 (回复, gate_action)；不是曲线则 None。
+        """
+        from types import SimpleNamespace
+
+        from shared.utils.selfquery import (
+            curve_subject_name, extract_points, is_trend_request, parse_query,
+            render_answer, render_relative_curve_refusal,
+        )
+        key = (open_kfid, external_userid)
+        spec = parse_query(text or "")
+        if not (spec is not None and is_trend_request(text or "")):
+            spec = self._followup_curve_spec(key, text or "")
+        if spec is None:
+            return None
+        name = curve_subject_name(text or "")
+        self._remember_metric_curve(key, spec)
+        self._drop_lab_compare_hold(open_kfid, external_userid)
+        if name and self._curve_name_is_relative(session, profile, name):
+            return (
+                render_relative_curve_refusal(name, spec.metric_label),
+                "trend_subject",
+            )
+        records = RecordRepository(session).list_since(profile.id, spec.since)
+        points = extract_points(
+            SimpleNamespace(metric=spec.metric, until=spec.until), records)
+        if not points:
+            return render_answer(spec, records), "self_query"
+        url = trend_url(
+            external_userid, spec.metric, spec.since.isoformat(),
+            spec.time_label,
+            spec.until.isoformat() if spec.until is not None else None,
+        )
+        reply = sm.TREND_PROMPT.format(
+            metric=spec.metric_label, label=spec.time_label, url=url)
+        return reply, "trend"
+
     # ---------- 前置分发：S16 身份披露 + S8 授权门（纯代码，不过 LLM） ----------
 
     def _pre_dispatch(self, open_kfid: str, external_userid: str, text: str,
@@ -2430,39 +2547,24 @@ class KfPipeline:
                         self._send(open_kfid, external_userid,
                                    sm.PRODUCT_INGEST_HINT)
                     return True
+                # S10 曲线：签名趋势链接或老实说没有数据。不过模型，不挂化验身份。
+                curved = self._metric_curve_reply(
+                    session, profile, open_kfid, external_userid, text)
+                if curved is not None:
+                    reply, action = curved
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action=action)
+                    self._send(open_kfid, external_userid, reply)
+                    logger.info("趋势曲线 -> %s action=%s",
+                                external_userid[:8], action)
+                    return True
                 # S14 对话式自查：查数纯代码统计（数值计算永不过 LLM）
-                from shared.utils.selfquery import (
-                    parse_query, render_answer, is_trend_request, extract_points)
-                from types import SimpleNamespace
+                from shared.utils.selfquery import parse_query, render_answer
                 spec = parse_query(text)
                 if spec is not None:
                     records = RecordRepository(session).list_since(
                         profile.id, spec.since)
-                    if is_trend_request(text):
-                        # S10 趋势可视化：有数据 → H5 曲线链接；无数据 → 文字引导
-                        pts = extract_points(
-                            SimpleNamespace(metric=spec.metric), records)
-                        if not pts:
-                            answer = render_answer(spec, records)
-                            msglog.log(open_kfid, external_userid, "in", text)
-                            msglog.log(open_kfid, external_userid, "out",
-                                       answer, gate_action="self_query")
-                            self._send(open_kfid, external_userid, answer)
-                        else:
-                            url = trend_url(
-                                external_userid, spec.metric,
-                                spec.since.isoformat(), spec.time_label)
-                            reply = sm.TREND_PROMPT.format(
-                                metric=spec.metric_label,
-                                label=spec.time_label, url=url)
-                            msglog.log(open_kfid, external_userid, "in", text)
-                            msglog.log(open_kfid, external_userid, "out",
-                                       reply, gate_action="trend")
-                            self._send(open_kfid, external_userid, reply)
-                        logger.info("趋势/自查回复 -> %s: %s %s (%d点)",
-                                    external_userid[:8], spec.time_label,
-                                    spec.metric, len(pts))
-                        return True
                     answer = render_answer(spec, records)
                     msglog.log(open_kfid, external_userid, "in", text)
                     msglog.log(open_kfid, external_userid, "out",
@@ -2898,6 +3000,20 @@ class KfPipeline:
                     msglog.log(open_kfid, external_userid, "out", reply,
                                gate_action=action)
                     logger.info("体成分确认归档 -> %s action=%s",
+                                external_userid[:8], action)
+                    return reply
+
+            # 体重/血糖曲线优先于化验身份和裸对比。短句「熊文的」在曲线语境里接着画，
+            # 不把人名收成报告身份，也不新开亲属档。
+            if not redline_now and profile.consented_at is not None:
+                curved = self._metric_curve_reply(
+                    session, profile, open_kfid, external_userid,
+                    user_line or text)
+                if curved is not None:
+                    reply, action = curved
+                    msglog.log(open_kfid, external_userid, "out", reply,
+                               gate_action=action)
+                    logger.info("趋势曲线 -> %s action=%s",
                                 external_userid[:8], action)
                     return reply
 

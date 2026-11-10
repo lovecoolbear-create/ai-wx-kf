@@ -812,10 +812,16 @@ def _render_trend_svg(metric: str, points: list):
     return svg, stats
 
 
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 @router.get("/trend", response_class=HTMLResponse)
 def trend_view(u: str = Query(""), sig: str = Query(""),
                metric: str = Query(""), since: str = Query(""),
-               label: str = Query("")):
+               label: str = Query(""), until: str = Query("")):
     _check(u, sig)
     # 解析窗口（聊天侧传 ISO，解析失败兜底近 7 天）
     since_dt = None
@@ -826,6 +832,12 @@ def trend_view(u: str = Query(""), sig: str = Query(""),
             since_dt = None
     if since_dt is None:
         since_dt = datetime.now(timezone.utc) - timedelta(days=6)
+    until_dt = None
+    if until:
+        try:
+            until_dt = datetime.fromisoformat(until)
+        except ValueError:
+            until_dt = None
     from shared.utils.selfquery import extract_points
     from types import SimpleNamespace
     session = get_session()
@@ -834,7 +846,17 @@ def trend_view(u: str = Query(""), sig: str = Query(""),
         records = RecordRepository(session).list_since(profile.id, since_dt)
     finally:
         session.close()
-    points = extract_points(SimpleNamespace(metric=metric), records)
+    if until_dt is not None:
+        end = _as_utc(until_dt)
+        kept = []
+        for rec in records:
+            created = getattr(rec, "created_at", None)
+            if created is None:
+                continue
+            if _as_utc(created) < end:
+                kept.append(rec)
+        records = kept
+    points = extract_points(SimpleNamespace(metric=metric, until=until_dt), records)
     _LABEL = {"blood_glucose": "血糖", "blood_pressure": "血压", "weight": "体重",
               "heart_rate": "心率", "sleep_duration": "睡眠时长", "body_temperature": "体温"}
     _UNIT = {"blood_glucose": " mmol/L", "weight": " kg", "heart_rate": " 次/分",
