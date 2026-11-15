@@ -58,15 +58,20 @@ def profile_url(uid: str) -> str:
     return f"{base}/h5/profile?u={uid}&sig={sign_uid(uid)}"
 
 
-def trend_url(uid: str, metric: str, since_iso: str, time_label: str) -> str:
+def trend_url(uid: str, metric: str, since_iso: str, time_label: str,
+              until_iso: str | None = None) -> str:
     """S10 趋势 H5 链接：u+sig 防篡改，metric/since/time_label 为查询条件。
 
     since 用 ISO 字符串透传（含时区），H5 端解析后按窗口取数。
+    until 可选，同样是 ISO，窗口不含这个时刻。不传则开到现在，和原来的链接一样。
     """
     base = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-    return (f"{base}/h5/trend?u={uid}&sig={sign_uid(uid)}"
-            f"&metric={quote(metric)}&since={quote(since_iso)}"
-            f"&label={quote(time_label)}")
+    url = (f"{base}/h5/trend?u={uid}&sig={sign_uid(uid)}"
+           f"&metric={quote(metric)}&since={quote(since_iso)}"
+           f"&label={quote(time_label)}")
+    if until_iso:
+        url += f"&until={quote(until_iso)}"
+    return url
 
 
 def growth_url(uid: str, range_key: str = "plan") -> str:

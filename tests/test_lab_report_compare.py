@@ -59,6 +59,16 @@ def test_friend_compare_utterance_is_lab_overall_not_body_comp():
     assert is_sticky_lab_compare_ask("比较一下")
     assert is_sticky_lab_compare_ask("对照")
     assert is_sticky_lab_compare_ask("对比这两份体检报告")
+    assert is_sticky_lab_compare_ask("化验对比")
+    # 曲线/趋势没有体检、化验、报告：不挂起，也不因报告上下文改成化验对照。
+    assert not is_sticky_lab_compare_ask("对比曲线")
+    assert not is_sticky_lab_compare_ask("那就只做10.11月的对比曲线")
+    assert not is_sticky_lab_compare_ask("对比下我的9月和10月体重变化曲线")
+    assert not is_lab_report_compare_ask("对比曲线", report_context=True)
+    assert not is_lab_report_overall_ask("对比曲线", report_context=True)
+    assert is_sticky_lab_compare_ask("对比这两份体检报告的曲线")
+    assert is_lab_report_compare_ask("对比这两份体检报告的曲线")
+    assert is_lab_report_compare_ask("对比这两份体检报告")
     assert not is_sticky_lab_compare_ask("帮我做下对比" + "呀" * 80)
     assert not is_sticky_lab_compare_ask("比较好")
     for word in ("不用了", "取消", "算了", "不要了", "不用", "不要"):
