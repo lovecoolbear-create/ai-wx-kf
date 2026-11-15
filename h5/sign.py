@@ -82,11 +82,52 @@ def me_url(uid: str) -> str:
     return f"{base}/h5/me?u={uid}&sig={sign_uid(uid)}"
 
 
+# 挂顾问链接必须把顾问 userid 写进 HMAC。只签客户时，&advisor= 可被改成
+# 另一名白名单顾问，或不在 ADVISOR_USERIDS 里的 id。只签 uid 的旧链接一律拒绝。
+_BIND_SIG_LEN = 32
+
+
+def _bind_message(uid: str, advisor_userid: str) -> bytes | None:
+    """签名原文绑定客户和顾问。分隔符不能出现在任一字段里。"""
+    user = (uid or "").strip()
+    advisor = (advisor_userid or "").strip()
+    if not user or not advisor:
+        return None
+    if len(user) > 64 or len(advisor) > 64:
+        return None
+    if any(ch in user for ch in "\r\n|&") or any(ch in advisor for ch in "\r\n|&"):
+        return None
+    return f"h5-bind\n{user}\n{advisor}".encode()
+
+
+def sign_bind(uid: str, advisor_userid: str) -> str:
+    message = _bind_message(uid, advisor_userid)
+    if message is None:
+        raise ValueError("绑定链接缺少可签名的客户或顾问")
+    return hmac.new(_secret(), message, hashlib.sha256).hexdigest()[:_BIND_SIG_LEN]
+
+
+def verify_bind(uid: str, advisor_userid: str, sig: str) -> bool:
+    """顾问与签名不一致、缺字段、超长或含分隔符时一律 False。"""
+    message = _bind_message(uid, advisor_userid)
+    token = str(sig or "")
+    if message is None or not token:
+        return False
+    expected = hmac.new(_secret(), message, hashlib.sha256).hexdigest()[:_BIND_SIG_LEN]
+    if len(token) != len(expected):
+        return False
+    return hmac.compare_digest(expected, token)
+
+
 def bind_url(uid: str, advisor_userid: str) -> str:
-    """挂顾问确认页：用户本人签名链接 + 顾问 ID。"""
+    """挂顾问确认页。顾问 userid 与客户一起签名，改 advisor 即失效。"""
+    advisor = (advisor_userid or "").strip()
+    sig = sign_bind(uid, advisor)
     base = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-    return (f"{base}/h5/bind?u={uid}&sig={sign_uid(uid)}"
-            f"&advisor={quote(advisor_userid or '')}")
+    return (
+        f"{base}/h5/bind?u={quote((uid or '').strip(), safe='')}"
+        f"&sig={sig}&advisor={quote(advisor, safe='')}"
+    )
 
 
 # 两期对照页：默认 24 小时，签发时硬顶 72 小时。过期或签名不符一律拒绝。

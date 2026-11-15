@@ -4,12 +4,13 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
 
 from h5.personal import _today_html
-from h5.sign import me_url, sign_uid
+from h5.sign import bind_url, me_url, sign_uid
 from persistence import db
 from persistence.repositories import ClientRepository, PlanRepository, RecordRepository, ShadowRepository
 from shared.constants.service_mode import MODE_ADVISOR_BOUND, MODE_SELF
@@ -58,15 +59,17 @@ def test_me_book_readonly_and_bind_flow(app_client):
     assert "确认写入" not in page.text  # 无顾问待确认操作
     assert "待确认" not in page.text
 
-    # bind via signed page
+    # bind via signed page（顾问写进签名；未配置白名单时仍允许）
+    issued = parse_qs(urlparse(bind_url(uid, "zhang_san")).query)
     b = app_client.get(
-        f"/h5/bind?u={uid}&sig={sign_uid(uid)}&advisor=zhang_san")
+        f"/h5/bind?u={issued['u'][0]}&sig={issued['sig'][0]}"
+        f"&advisor={issued['advisor'][0]}")
     assert b.status_code == 200
     assert "确认挂顾问" in b.text
 
     r = app_client.post(
         "/h5/bind",
-        data={"u": uid, "sig": sign_uid(uid), "advisor": "zhang_san"},
+        data={"u": uid, "sig": issued["sig"][0], "advisor": "zhang_san"},
         follow_redirects=True,
     )
     assert r.status_code == 200
