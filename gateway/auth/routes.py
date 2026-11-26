@@ -16,7 +16,7 @@ from gateway.auth.wecom_oauth import (
     STATE_COOKIE,
     STATE_TTL_SEC,
     WeComOAuthError,
-    build_authorize_url,
+    build_login_url,
     callback_url,
     cookie_secure,
     exchange_code_for_userid,
@@ -65,7 +65,11 @@ def create_wecom_auth_router() -> APIRouter:
         nxt = safe_next_path(nxt_raw)
         state = secrets.token_urlsafe(24)
         try:
-            url = build_authorize_url(state=state)
+            # 企微内置浏览器走 snsapi_base；Safari/Chrome 走官方扫码登录。
+            url = build_login_url(
+                state=state,
+                user_agent=request.headers.get("user-agent") or "",
+            )
             state_cookie = issue_state_value(state, nxt)
         except WeComOAuthError as exc:
             logger.info("oauth login rejected: %s", exc)

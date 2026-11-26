@@ -486,6 +486,12 @@ def _render_oauth_gate(t: str, request: Request) -> str:
     if t and not any(k == "t" for k, _ in pairs):
         pairs.insert(0, ("t", t))
     nxt = path + (("?" + urlencode(pairs)) if pairs else "")
+    from gateway.auth.wecom_oauth import in_wecom_client
+    if in_wecom_client(request.headers.get("user-agent") or ""):
+        hint = "将在企业微信内完成登录。不能通过地址栏的 advisor 参数切换身份。"
+    else:
+        hint = ("电脑浏览器会打开企业微信官方扫码页，请用手机企业微信扫码。"
+                "不能通过地址栏的 advisor 参数切换身份。")
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -504,7 +510,7 @@ def _render_oauth_gate(t: str, request: Request) -> str:
   </div>
   <div class="card">
     <div class="meta" style="margin-bottom:12px">
-      顾问身份由企业微信 OAuth 签发，不能通过地址栏的 advisor 参数切换。
+      {esc(hint)}
     </div>
     <form method="post" action="/auth/wecom/login">
       <input type="hidden" name="next" value="{esc(nxt)}">

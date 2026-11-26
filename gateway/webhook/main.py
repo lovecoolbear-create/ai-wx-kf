@@ -108,7 +108,7 @@ def build_app():
     logger.info("侧边栏地址: /sidebar?t=%s&u=<external_userid>",
                 _mask_token(sb_token))
 
-    # 顾问身份：企微 OAuth（snsapi_base）。默认不信任 ?advisor=。
+    # 顾问身份：企微内 snsapi_base，系统浏览器用官方扫码登录。默认不信任 ?advisor=。
     # 回调须登记为 https://landmill.com/auth/wecom/callback
     # 紧急回滚：ADVISOR_AUTH=legacy
     from gateway.auth.routes import create_wecom_auth_router

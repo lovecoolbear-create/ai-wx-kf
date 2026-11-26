@@ -378,10 +378,36 @@ def test_callback_other_exchange_errors_stay_generic(monkeypatch, caplog):
     assert secret_code not in auth_logs
 
 
+_WECOM_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 "
+    "wxwork/4.1.26 MicroMessenger/7.0.1"
+)
+_SAFARI_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+)
+_WECHAT_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 "
+    "MicroMessenger/8.0.0"
+)
+
+
+def test_in_wecom_client_requires_wxwork():
+    from gateway.auth.wecom_oauth import in_wecom_client
+    assert in_wecom_client(_WECOM_UA)
+    assert in_wecom_client("WXWORK/4.0")
+    assert not in_wecom_client(_SAFARI_UA)
+    assert not in_wecom_client(_WECHAT_UA)
+    assert not in_wecom_client("")
+
+
 def test_login_builds_snsapi_base_url(monkeypatch):
     app, _ = _app(monkeypatch)
     r = TestClient(app).get(
         "/auth/wecom/login?next=/workbench/clients?t=oauth-wb-token",
+        headers={"User-Agent": _WECOM_UA},
         follow_redirects=False,
     )
     assert r.status_code == 302
@@ -398,6 +424,80 @@ def test_login_builds_snsapi_base_url(monkeypatch):
         "wb_oauth_state" in c.lower() for c in r.headers.get_list("set-cookie"))
     set_cookie = " ".join(r.headers.get_list("set-cookie")).lower()
     assert "httponly" in set_cookie
+
+
+def _assert_corpapp_qr(location: str) -> None:
+    assert location.startswith("https://login.work.weixin.qq.com/wwlogin/sso/login?")
+    assert "snsapi_base" not in location
+    assert "#wechat_redirect" not in location
+    q = parse_qs(urlparse(location).query)
+    assert q["login_type"] == ["CorpApp"]
+    assert q["appid"] == ["ww_test"]
+    assert q["agentid"] == ["1000002"]
+    assert q["redirect_uri"] == ["https://landmill.com/auth/wecom/callback"]
+    assert q["lang"] == ["zh"]
+    assert q["state"]
+    assert "t=" not in location
+
+
+def test_browser_login_uses_official_qr(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    c = TestClient(app)
+    r = c.get(
+        "/auth/wecom/login",
+        headers={"User-Agent": _SAFARI_UA},
+        follow_redirects=False,
+    )
+    assert r.status_code == 302
+    _assert_corpapp_qr(r.headers["location"])
+    wechat = c.get(
+        "/auth/wecom/login",
+        headers={"User-Agent": _WECHAT_UA},
+        follow_redirects=False,
+    )
+    _assert_corpapp_qr(wechat.headers["location"])
+    nxt = "/workbench/dashboard"
+    posted = c.post(
+        "/auth/wecom/login",
+        data={"next": nxt},
+        headers={"User-Agent": _SAFARI_UA},
+        follow_redirects=False,
+    )
+    assert posted.status_code == 302
+    _assert_corpapp_qr(posted.headers["location"])
+    assert "t=" not in urlparse(posted.headers["location"]).query
+    from gateway.auth import routes as auth_routes
+    monkeypatch.setattr(auth_routes, "exchange_code_for_userid", lambda code: "DaXiong")
+    state = parse_qs(urlparse(posted.headers["location"]).query)["state"][0]
+    back = c.get(
+        f"/auth/wecom/callback?code=fixture-code&state={state}",
+        follow_redirects=False,
+    )
+    assert back.status_code == 302
+    assert back.headers["location"] == nxt
+    assert "wb_advisor_sess=" in " ".join(back.headers.get_list("set-cookie"))
+    page = c.get("/workbench/clients")
+    assert page.status_code == 200
+    assert "熊客户" in page.text
+    assert "金客户" not in page.text
+
+
+def test_workbench_gate_mentions_qr_only_outside_wecom(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    safari = TestClient(app)
+    page = safari.get("/workbench/", headers={"User-Agent": _SAFARI_UA})
+    assert page.status_code == 403
+    assert "扫码" in page.text
+    assert "通过企业微信登录" in page.text
+    assert "熊客户" not in page.text
+    phone = TestClient(app)
+    inside = phone.get("/workbench/", headers={"User-Agent": _WECOM_UA})
+    assert inside.status_code == 403
+    assert "扫码" not in inside.text
+    assert "通过企业微信登录" in inside.text
+    assert "熊客户" not in inside.text
 
 
 def test_login_post_keeps_return_path_out_of_the_query(monkeypatch):

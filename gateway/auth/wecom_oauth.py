@@ -5,6 +5,11 @@
 
 回调必须与企微后台可信域名一致：
 https://landmill.com/auth/wecom/callback
+
+两条登录路径共用这个回调，换票接口和 wb_advisor_sess：
+- 企业微信内置浏览器（UA 含 wxwork）：snsapi_base 静默授权。
+- 系统浏览器（Safari / Chrome，含 Mac 企微把链接丢给 Safari）：
+  官方 Web 登录 CorpApp（login.work.weixin.qq.com），用企业微信扫码。
 """
 from __future__ import annotations
 
@@ -26,6 +31,8 @@ from ai_platform.shadow.advisor_bot import advisor_userids_from_env
 logger = logging.getLogger("gateway.auth")
 
 OAUTH_AUTHORIZE = "https://open.weixin.qq.com/connect/oauth2/authorize"
+# 官方 Web 登录（自建应用扫码 / 快速登录）。文档 path/98152。
+WEB_LOGIN = "https://login.work.weixin.qq.com/wwlogin/sso/login"
 GETTOKEN_URL = "https://qyapi.weixin.qq.com/cgi-bin/gettoken"
 # 当前文档：获取访问用户身份（path 91023）。旧路径仍可用，仅在新路径 HTTP 404 时再试。
 GETUSERINFO_URL = "https://qyapi.weixin.qq.com/cgi-bin/auth/getuserinfo"
@@ -199,11 +206,26 @@ def safe_next_path(raw: str) -> str:
     return text
 
 
-def build_authorize_url(*, state: str) -> str:
+def in_wecom_client(user_agent: str) -> bool:
+    """企业微信内置浏览器的 UA 含 wxwork（手机和桌面 WebView 都有）。
+
+    系统浏览器、以及个人微信（只有 MicroMessenger、没有 wxwork）都不是。
+    Mac 企微点链接经常改由 Safari 打开，那种请求没有 wxwork。
+    """
+    return "wxwork" in (user_agent or "").lower()
+
+
+def _corp_app_ids() -> tuple[str, str]:
     corpid = (os.environ.get("WEWORK_CORPID") or "").strip()
     agentid = (os.environ.get("WEWORK_AGENTID") or "").strip()
     if not corpid or not agentid:
         raise WeComOAuthError("未配置 WEWORK_CORPID 或 WEWORK_AGENTID")
+    return corpid, agentid
+
+
+def build_authorize_url(*, state: str) -> str:
+    """企业微信内打开：snsapi_base 静默授权。"""
+    corpid, agentid = _corp_app_ids()
     query = urlencode(
         {
             "appid": corpid,
@@ -216,6 +238,33 @@ def build_authorize_url(*, state: str) -> str:
         quote_via=quote,
     )
     return f"{OAUTH_AUTHORIZE}?{query}#wechat_redirect"
+
+
+def build_web_login_url(*, state: str) -> str:
+    """系统浏览器：官方自建应用 Web 登录，页面上是企业微信扫码。
+
+    成功后跳回同一个 callback，query 为 code 与 state。
+    换成员身份仍走 cgi-bin/auth/getuserinfo（文档 path/98176）。
+    """
+    corpid, agentid = _corp_app_ids()
+    query = urlencode(
+        {
+            "login_type": "CorpApp",
+            "appid": corpid,
+            "agentid": agentid,
+            "redirect_uri": callback_url(),
+            "state": state,
+            "lang": "zh",
+        },
+        quote_via=quote,
+    )
+    return f"{WEB_LOGIN}?{query}"
+
+
+def build_login_url(*, state: str, user_agent: str = "") -> str:
+    if in_wecom_client(user_agent):
+        return build_authorize_url(state=state)
+    return build_web_login_url(state=state)
 
 
 def cookie_secure(request: Request) -> bool:
