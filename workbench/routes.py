@@ -4,12 +4,15 @@
 - POST /workbench/alerts/{id}/status  标记处理
 - GET  /workbench/clients             客户列表
 - GET  /workbench/client?u=           360 档案
-- 访问控制：?t=<WORKBENCH_TOKEN>
-- 营养师身份（默认）：企业微信 OAuth 会话 Cookie wb_advisor_sess。
+- 访问控制（默认）：企业微信 OAuth 会话 Cookie wb_advisor_sess。
+  白名单已配置时，有效会话即可打开 HTML 页面，不必再贴 WORKBENCH_TOKEN。
+  没有会话时展示「通过企业微信登录」，不展示访问令牌表单，也不返回客户数据。
   ?advisor= 与未签名 Cookie wb_advisor 不能授权；与会话不一致时忽略。
-  须在 ADVISOR_USERIDS 白名单内，否则 403。未绑定客户对已登录顾问可见。
-- 紧急回滚：ADVISOR_AUTH=legacy 恢复 ?advisor= 或 Cookie wb_advisor 自报，
-  以及身份点选页。
+  须在 ADVISOR_USERIDS 白名单内，否则停在登录页。未绑定客户对已登录顾问可见。
+- 未配置 ADVISOR_USERIDS 时仍要求 ?t=<WORKBENCH_TOKEN>（开发期不隔离）。
+  侧边栏 SIDEBAR_TOKEN、存档 dev ingest 等非页面调用仍要各自的令牌。
+- 紧急回滚：ADVISOR_AUTH=legacy 恢复访问令牌，以及 ?advisor= 或
+  Cookie wb_advisor 自报和身份点选页。
 
 统一外壳 _layout：顶部品牌栏 + 主导航（当前页高亮、告警红点徽标），
 所有页面共用，营养师在桌面端操作。
@@ -18,12 +21,14 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 import secrets
 from contextvars import ContextVar
 from urllib.parse import quote as _url_escape
 from urllib.parse import urlencode as _urlencode
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Form, Request, UploadFile
+from fastapi.routing import APIRoute
 from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 
@@ -47,6 +52,9 @@ logger = logging.getLogger("workbench")
 
 # 当前请求的营养师身份（企微 userid）；空=未隔离
 _wb_advisor: ContextVar[str] = ContextVar("wb_advisor", default="")
+# 路由包装写入，供 _check / 链接生成在线程池里读到同一个请求。
+_wb_request: ContextVar[Request | None] = ContextVar("wb_request", default=None)
+_wb_session_ok: ContextVar[bool] = ContextVar("wb_session_ok", default=False)
 _ADVISOR_COOKIE = "wb_advisor"
 
 # 库内时间按 UTC 存（SQLite naive）；后台展示统一转北京时间，避免比本地慢 8 小时
@@ -334,7 +342,9 @@ def _followup_redir(t: str, *, uid: str = "", ok: bool = False,
                     err: str = "", msg: str = ""):
     """回到今日。不附带 ?advisor=，身份只认登录会话。"""
     from fastapi.responses import RedirectResponse
-    q: dict[str, str] = {"t": t}
+    q: dict[str, str] = {}
+    if t and not _wb_session_ok.get():
+        q["t"] = t
     if msg:
         q["msg"] = msg.replace("\n", " ")[:180]
     if err:
@@ -345,16 +355,18 @@ def _followup_redir(t: str, *, uid: str = "", ok: bool = False,
             q["fu_ok"] = "1"
         else:
             q["fu_err"] = q["err"]
-    url = "/workbench/dashboard?" + _urlencode(q)
+    url = _with_q("/workbench/dashboard", _urlencode(q))
     if uid and (ok or err):
         url += "#followup-window"
     return RedirectResponse(url=url, status_code=303)
 
 
 def _adv_q(t: str, advisor: str = "", **extra: str) -> str:
-    """拼工作台查询串，自动带上当前营养师。"""
+    """拼工作台查询串，自动带上当前营养师。会话已够用时不再带共享令牌。"""
     adv = (advisor or _wb_advisor.get() or "").strip()
-    parts = [f"t={_url_escape(t)}"]
+    parts: list[str] = []
+    if t and not _wb_session_ok.get():
+        parts.append(f"t={_url_escape(t)}")
     if adv:
         parts.append(f"advisor={_url_escape(adv)}")
     for k, v in extra.items():
@@ -387,11 +399,11 @@ def _layout(t: str, title: str, sub: str, active: str,
     for key, label in NAV_PRIMARY:
         nav_html += (
             f'<a class="navitem{" active" if key == active else ""}" '
-            f'href="/workbench/{key}?{q}">{label}{_badge_for(key)}</a>')
+            f'href="{_with_q(f"/workbench/{key}", q)}">{label}{_badge_for(key)}</a>')
     more_hot = active in {k for k, _ in NAV_MORE}
     more_items = "".join(
         f'<a class="{"on" if key == active else ""}" '
-        f'href="/workbench/{key}?{q}">{label}{_badge_for(key)}</a>'
+        f'href="{_with_q(f"/workbench/{key}", q)}">{label}{_badge_for(key)}</a>'
         for key, label in NAV_MORE)
     nav_html += (
         f'<details class="nav-more{" hot" if more_hot else ""}">'
@@ -400,8 +412,11 @@ def _layout(t: str, title: str, sub: str, active: str,
     refresh_meta = (f'<meta http-equiv="refresh" content="{refresh}">' if refresh else "")
     from gateway.auth.wecom_oauth import advisor_auth_mode
     who_link = "切换" if advisor_auth_mode() == "legacy" else "身份"
+    who_href = "/workbench/whoami"
+    if t and not _wb_session_ok.get():
+        who_href += f"?t={esc(t)}"
     who = (f'<div class="b2">营养师 · {esc(adv)} · '
-           f'<a href="/workbench/whoami?t={esc(t)}">{who_link}</a></div>' if adv
+           f'<a href="{who_href}">{who_link}</a></div>' if adv
            else '<div class="b2">营养师工作台</div>')
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -513,6 +528,119 @@ def _is_redline_or_critical(flag: str) -> bool:
             or flag == "DRUG_CONFLICT_TRANSFER")
 
 
+# ---------- 会话门禁（HTML） ----------
+
+class WorkbenchOAuthGate(Exception):
+    """未登录的 OAuth 页面。路由包装把它换成企业微信登录页，而不是 JSON 403。"""
+
+    def __init__(self, response: HTMLResponse):
+        super().__init__("wecom login required")
+        self.response = response
+
+
+_ATTR_URL = re.compile(r"""\b(href|action|formaction)=("|')([^"']*)\2""")
+
+
+def _advisor_whitelist() -> list[str]:
+    from ai_platform.shadow.advisor_bot import advisor_userids_from_env
+    return advisor_userids_from_env()
+
+
+def _session_opens(request: Request) -> bool:
+    """白名单已配置，且签名会话命中时，HTML 工作台不再要求共享令牌。"""
+    from gateway.auth.wecom_oauth import advisor_auth_mode, read_session_userid
+    if advisor_auth_mode() == "legacy":
+        return False
+    allowed = _advisor_whitelist()
+    if not allowed:
+        return False
+    uid = read_session_userid(request)
+    return bool(uid) and uid in allowed
+
+
+def _oauth_gate_applies(request: Request | None) -> bool:
+    """默认 OAuth 且白名单已配置、但当前没有有效会话。"""
+    from gateway.auth.wecom_oauth import advisor_auth_mode
+    if request is None or advisor_auth_mode() == "legacy":
+        return False
+    if not _advisor_whitelist():
+        return False
+    return not _session_opens(request)
+
+
+def _drop_token_query(url: str) -> str:
+    """从一条 URL 去掉共享令牌参数，保留其余查询。"""
+    def repl(match: re.Match[str]) -> str:
+        return "?" if match.group(1) == "?" else ""
+
+    cleaned = re.sub(r"([?&])t=[^&#]*", repl, url)
+    cleaned = cleaned.replace("?&", "?").replace("?#", "#")
+    if cleaned.endswith("?"):
+        cleaned = cleaned[:-1]
+    return cleaned
+
+
+def _scrub_html_token(text: str) -> str:
+    """只改 href / action / formaction，不动页面正文。"""
+    def repl(match: re.Match[str]) -> str:
+        quote = match.group(2)
+        return f"{match.group(1)}={quote}{_drop_token_query(match.group(3))}{quote}"
+
+    return _ATTR_URL.sub(repl, text)
+
+
+def _scrub_workbench_token(response: object) -> None:
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        loc = headers.get("location")
+        if loc:
+            cleaned = _drop_token_query(loc)
+            if cleaned != loc:
+                headers["location"] = cleaned
+    body = getattr(response, "body", b"") or b""
+    if isinstance(body, memoryview):
+        body = body.tobytes()
+    if not isinstance(body, (bytes, bytearray)) or b"t=" not in body:
+        return
+    text = bytes(body).decode("utf-8", "surrogateescape")
+    cleaned_text = _scrub_html_token(text)
+    if cleaned_text == text:
+        return
+    raw = cleaned_text.encode("utf-8", "surrogateescape")
+    setattr(response, "body", raw)
+    if headers is not None:
+        headers["content-length"] = str(len(raw))
+
+
+def _with_q(path: str, query: str) -> str:
+    return f"{path}?{query}" if query else path
+
+
+class _WorkbenchRoute(APIRoute):
+    """在端点之前记下会话，并在会话足够时从 HTML 链接里去掉共享令牌。"""
+
+    def get_route_handler(self):
+        original = super().get_route_handler()
+
+        async def custom(request: Request):
+            opened = _session_opens(request)
+            ctx_ok = _wb_session_ok.set(opened)
+            ctx_req = _wb_request.set(request)
+            try:
+                try:
+                    response = await original(request)
+                except WorkbenchOAuthGate as exc:
+                    return exc.response
+                if opened:
+                    _scrub_workbench_token(response)
+                return response
+            finally:
+                _wb_session_ok.reset(ctx_ok)
+                _wb_request.reset(ctx_req)
+
+        return custom
+
+
 # ---------- 路由 ----------
 
 def create_workbench_router(token: str, kf=None) -> APIRouter:
@@ -534,16 +662,36 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
 
     router = APIRouter(
         prefix="/workbench",
+        route_class=_WorkbenchRoute,
         dependencies=[Depends(_oauth_write_guard)],
     )
 
+    def _token_ok(got: str) -> bool:
+        if not got or not token:
+            return False
+        try:
+            return secrets.compare_digest(got, token)
+        except (TypeError, ValueError):
+            return False
+
     def _check(t: str) -> None:
-        if not secrets.compare_digest(t, token):
+        """默认 OAuth 且白名单已配置：有效会话即可进入。
+
+        没有会话则展示企业微信登录，不把共享令牌当通行证。
+        legacy，或未配置白名单：仍要求 t 与工作台令牌一致。
+        """
+        request = _wb_request.get()
+        if _wb_session_ok.get() or (
+                request is not None and _session_opens(request)):
+            return
+        if request is not None and _oauth_gate_applies(request):
+            raise WorkbenchOAuthGate(
+                HTMLResponse(_render_oauth_gate(t, request), status_code=403))
+        if not _token_ok(t):
             raise HTTPException(status_code=403, detail="无效访问令牌")
 
     def _allowed_advisors() -> list[str]:
-        from ai_platform.shadow.advisor_bot import advisor_userids_from_env
-        return advisor_userids_from_env()
+        return _advisor_whitelist()
 
     def _resolve_advisor(request: Request, advisor_q: str = "") -> str:
         """OAuth 会话或（仅 legacy）自报身份。未配置白名单时返回空（不隔离）。"""
@@ -582,7 +730,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         from fastapi.responses import RedirectResponse
         adv = advisor or _wb_advisor.get() or ""
         q = _adv_q(t, adv, **extra)
-        resp = RedirectResponse(url=f"/workbench/{path}?{q}", status_code=303)
+        resp = RedirectResponse(url=_with_q(f"/workbench/{path}", q), status_code=303)
         if adv and _legacy_self_assert():
             resp.set_cookie(
                 _ADVISOR_COOKIE, adv,
@@ -641,7 +789,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             from urllib.parse import urlencode
             esc = html.escape
             back = "/workbench/dashboard"
-            if t:
+            if t and not _wb_session_ok.get():
                 back += "?" + urlencode([("t", t)])
             page = f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -1884,7 +2032,11 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                        msg: str = Query(""), err: str = Query(""),
                        fu_u: str = Query(""), fu_ok: str = Query(""),
                        fu_err: str = Query("")):
-        if not t or not secrets.compare_digest(t, token):
+        if _session_opens(request):
+            pass
+        elif _oauth_gate_applies(request):
+            return HTMLResponse(_render_oauth_gate(t, request), status_code=403)
+        elif not _token_ok(t):
             return HTMLResponse(
                 _render_login(t, err="请输入访问令牌" if not t else "令牌无效"),
                 status_code=401 if t else 200)

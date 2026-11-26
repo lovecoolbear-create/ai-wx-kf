@@ -90,7 +90,9 @@ def build_app():
             )
         return {"status": "ok", "grace_seconds": grace}
 
-    # 营养师工作台（N1/N2/N3）：token 从 .env 读，缺省随机生成（重启即失效，仅开发期）
+    # 营养师工作台。HTML 入口默认认企微会话。
+    # WORKBENCH_TOKEN 仍用于未配置白名单、ADVISOR_AUTH=legacy，以及非页面调用。
+    # 缺省随机生成（重启即失效，仅开发期）。
     from workbench.routes import create_workbench_router, new_token
     wb_token = os.environ.get("WORKBENCH_TOKEN", "") or new_token()
     logger.info("工作台地址: /workbench/alerts?t=%s", _mask_token(wb_token))
