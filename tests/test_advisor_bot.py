@@ -12,6 +12,15 @@ from persistence.models import AlertLog
 from persistence.repositories import ClientRepository
 
 
+def test_legacy_dashboard_url_keeps_token(monkeypatch):
+    monkeypatch.setenv("ADVISOR_AUTH", "legacy")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://landmill.com")
+    monkeypatch.setenv("WORKBENCH_TOKEN", "tok")
+    from ai_platform.shadow.advisor_bot import workbench_dashboard_url
+    assert workbench_dashboard_url("DaXiong") == (
+        "https://landmill.com/workbench/dashboard?t=tok&advisor=DaXiong")
+
+
 def test_advisor_userids_parse(monkeypatch):
     monkeypatch.setenv("ADVISOR_USERIDS", "Alice, Bob|Carol")
     assert advisor_userids_from_env() == ["Alice", "Bob", "Carol"]
@@ -33,7 +42,9 @@ def test_build_digest_lists_tasks(monkeypatch):
     assert "今日任务" in dig["text"]
     assert "现在先做" in dig["text"]
     assert "landmill.com/workbench/dashboard" in dig["text"]
-    assert "t=tok" in dig["url"]
+    assert dig["url"] == "https://landmill.com/workbench/dashboard"
+    assert "t=" not in dig["url"]
+    assert "tok" not in dig["text"]
     s.close()
 
 

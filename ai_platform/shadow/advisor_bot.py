@@ -2,7 +2,7 @@
 
 配置：
   ADVISOR_USERIDS=userid1|userid2   # 企微成员账号，必填才推送
-  PUBLIC_BASE_URL / WORKBENCH_TOKEN # 拼工作台链接（带 advisor=）
+  PUBLIC_BASE_URL                   # 工作台链接。默认不带共享令牌；legacy 仍带 ?t=
 
 每人只收到自己名下客户任务；未绑定营养师的客户任务会出现在每位营养师摘要中。
 """
@@ -41,11 +41,20 @@ def advisor_userids_from_env() -> list[str]:
 
 def workbench_dashboard_url(advisor_userid: str = "") -> str:
     base = (os.environ.get("PUBLIC_BASE_URL") or "").rstrip("/")
+    if not base:
+        return ""
+    adv = (advisor_userid or "").strip()
+    from gateway.auth.wecom_oauth import advisor_auth_mode
+    if advisor_auth_mode() != "legacy":
+        # 顾问在企业微信里用会话进入，推送链接不再携带共享令牌。
+        url = f"{base}/workbench/dashboard"
+        if adv:
+            url += f"?advisor={quote(adv)}"
+        return url
     token = os.environ.get("WORKBENCH_TOKEN") or ""
-    if not (base and token):
+    if not token:
         return ""
     url = f"{base}/workbench/dashboard?t={quote(token)}"
-    adv = (advisor_userid or "").strip()
     if adv:
         url += f"&advisor={quote(adv)}"
     return url

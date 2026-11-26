@@ -378,10 +378,36 @@ def test_callback_other_exchange_errors_stay_generic(monkeypatch, caplog):
     assert secret_code not in auth_logs
 
 
+_WECOM_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 "
+    "wxwork/4.1.26 MicroMessenger/7.0.1"
+)
+_SAFARI_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+)
+_WECHAT_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 "
+    "MicroMessenger/8.0.0"
+)
+
+
+def test_in_wecom_client_requires_wxwork():
+    from gateway.auth.wecom_oauth import in_wecom_client
+    assert in_wecom_client(_WECOM_UA)
+    assert in_wecom_client("WXWORK/4.0")
+    assert not in_wecom_client(_SAFARI_UA)
+    assert not in_wecom_client(_WECHAT_UA)
+    assert not in_wecom_client("")
+
+
 def test_login_builds_snsapi_base_url(monkeypatch):
     app, _ = _app(monkeypatch)
     r = TestClient(app).get(
         "/auth/wecom/login?next=/workbench/clients?t=oauth-wb-token",
+        headers={"User-Agent": _WECOM_UA},
         follow_redirects=False,
     )
     assert r.status_code == 302
@@ -398,6 +424,80 @@ def test_login_builds_snsapi_base_url(monkeypatch):
         "wb_oauth_state" in c.lower() for c in r.headers.get_list("set-cookie"))
     set_cookie = " ".join(r.headers.get_list("set-cookie")).lower()
     assert "httponly" in set_cookie
+
+
+def _assert_corpapp_qr(location: str) -> None:
+    assert location.startswith("https://login.work.weixin.qq.com/wwlogin/sso/login?")
+    assert "snsapi_base" not in location
+    assert "#wechat_redirect" not in location
+    q = parse_qs(urlparse(location).query)
+    assert q["login_type"] == ["CorpApp"]
+    assert q["appid"] == ["ww_test"]
+    assert q["agentid"] == ["1000002"]
+    assert q["redirect_uri"] == ["https://landmill.com/auth/wecom/callback"]
+    assert q["lang"] == ["zh"]
+    assert q["state"]
+    assert "t=" not in location
+
+
+def test_browser_login_uses_official_qr(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    c = TestClient(app)
+    r = c.get(
+        "/auth/wecom/login",
+        headers={"User-Agent": _SAFARI_UA},
+        follow_redirects=False,
+    )
+    assert r.status_code == 302
+    _assert_corpapp_qr(r.headers["location"])
+    wechat = c.get(
+        "/auth/wecom/login",
+        headers={"User-Agent": _WECHAT_UA},
+        follow_redirects=False,
+    )
+    _assert_corpapp_qr(wechat.headers["location"])
+    nxt = "/workbench/dashboard"
+    posted = c.post(
+        "/auth/wecom/login",
+        data={"next": nxt},
+        headers={"User-Agent": _SAFARI_UA},
+        follow_redirects=False,
+    )
+    assert posted.status_code == 302
+    _assert_corpapp_qr(posted.headers["location"])
+    assert "t=" not in urlparse(posted.headers["location"]).query
+    from gateway.auth import routes as auth_routes
+    monkeypatch.setattr(auth_routes, "exchange_code_for_userid", lambda code: "DaXiong")
+    state = parse_qs(urlparse(posted.headers["location"]).query)["state"][0]
+    back = c.get(
+        f"/auth/wecom/callback?code=fixture-code&state={state}",
+        follow_redirects=False,
+    )
+    assert back.status_code == 302
+    assert back.headers["location"] == nxt
+    assert "wb_advisor_sess=" in " ".join(back.headers.get_list("set-cookie"))
+    page = c.get("/workbench/clients")
+    assert page.status_code == 200
+    assert "熊客户" in page.text
+    assert "金客户" not in page.text
+
+
+def test_workbench_gate_mentions_qr_only_outside_wecom(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    safari = TestClient(app)
+    page = safari.get("/workbench/", headers={"User-Agent": _SAFARI_UA})
+    assert page.status_code == 403
+    assert "扫码" in page.text
+    assert "通过企业微信登录" in page.text
+    assert "熊客户" not in page.text
+    phone = TestClient(app)
+    inside = phone.get("/workbench/", headers={"User-Agent": _WECOM_UA})
+    assert inside.status_code == 403
+    assert "扫码" not in inside.text
+    assert "通过企业微信登录" in inside.text
+    assert "熊客户" not in inside.text
 
 
 def test_login_post_keeps_return_path_out_of_the_query(monkeypatch):
@@ -613,3 +713,206 @@ def test_legacy_kill_switch_restores_query_self_assert(monkeypatch):
     assert side.status_code == 403
     side_ok = c.get(f"/sidebar?t={SB}&u=u_dx&advisor=DaXiong")
     assert side_ok.status_code == 200
+
+
+def test_drop_token_query_keeps_other_params():
+    from workbench.routes import _drop_token_query, _scrub_html_token
+    assert _drop_token_query("/workbench/alerts?t=x&status=open") == (
+        "/workbench/alerts?status=open")
+    assert _drop_token_query("/workbench/products/add?t=x") == (
+        "/workbench/products/add")
+    assert _drop_token_query("/workbench/dashboard?t=x#followup-window") == (
+        "/workbench/dashboard#followup-window")
+    assert _drop_token_query("/workbench/clients?advisor=DaXiong") == (
+        "/workbench/clients?advisor=DaXiong")
+    page = '<a href="/workbench/alerts?t=x">告警</a><p>客户原文 t=留着</p>'
+    cleaned = _scrub_html_token(page)
+    assert 'href="/workbench/alerts"' in cleaned
+    assert "t=留着" in cleaned
+    assert "t=x" not in cleaned
+
+
+def test_workbench_without_token_or_session_shows_wecom_gate(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    c = TestClient(app)
+    for path in ("/workbench/", "/workbench/dashboard", "/workbench/clients",
+                 "/workbench/alerts"):
+        page = c.get(path)
+        assert page.status_code == 403, path
+        assert "通过企业微信登录" in page.text
+        assert "访问令牌" not in page.text
+        assert "令牌无效" not in page.text
+        assert "熊客户" not in page.text
+        assert "金客户" not in page.text
+        assert "普通用户" not in page.text
+        assert 'action="/auth/wecom/login"' in page.text
+        assert 'action="/auth/wecom/login?' not in page.text
+        assert 'name="next"' in page.text
+    forged = c.get("/workbench/clients?advisor=DaXiong")
+    assert forged.status_code == 403
+    assert "熊客户" not in forged.text
+    assert "通过企业微信登录" in forged.text
+    bad = c.get("/workbench/?t=not-the-token")
+    assert bad.status_code == 403
+    assert "通过企业微信登录" in bad.text
+    assert "访问令牌" not in bad.text
+    assert "熊客户" not in bad.text
+
+
+def test_gate_posts_next_so_leftover_token_stays_out_of_login_url(monkeypatch):
+    import html as html_lib
+    import re
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    c = TestClient(app)
+    page = c.get(f"/workbench/clients?t={TOKEN}")
+    assert page.status_code == 403
+    assert "熊客户" not in page.text
+    assert 'method="post"' in page.text
+    match = re.search(r'name="next" value="([^"]*)"', page.text)
+    assert match
+    nxt = html_lib.unescape(match.group(1))
+    assert nxt.startswith("/workbench/clients")
+    login = c.post("/auth/wecom/login", data={"next": nxt}, follow_redirects=False)
+    assert login.status_code == 302
+    assert "t=" not in urlparse(login.headers["location"]).query
+
+
+def test_valid_session_opens_workbench_without_token(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    c = TestClient(app)
+    c.cookies.set("wb_advisor_sess", _session_cookie("DaXiong"))
+    home = c.get("/workbench/")
+    assert home.status_code == 200
+    assert "通过企业微信登录" not in home.text
+    assert "访问令牌" not in home.text
+    assert "金客户" not in home.text
+    clients = c.get("/workbench/clients")
+    assert clients.status_code == 200
+    assert "熊客户" in clients.text
+    assert "普通用户" in clients.text
+    assert "金客户" not in clients.text
+    assert f"t={TOKEN}" not in clients.text
+    assert "?t=" not in clients.text and "&t=" not in clients.text
+    assert "/workbench/alerts" in clients.text
+    poisoned = c.get("/workbench/clients?t=leftover-token&advisor=jin")
+    assert poisoned.status_code == 200
+    assert "熊客户" in poisoned.text
+    assert "金客户" not in poisoned.text
+    assert "leftover-token" not in poisoned.text
+    who = c.get("/workbench/whoami")
+    assert who.status_code == 200
+    assert "DaXiong" in who.text
+    assert "选择你的营养师身份" not in who.text
+    alerts = c.get("/workbench/alerts")
+    assert alerts.status_code == 200
+
+
+def test_bad_or_expired_session_without_token_stays_logged_out(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    from gateway.auth import wecom_oauth
+    c = TestClient(app)
+    c.cookies.set("wb_advisor_sess", _session_cookie("eve"))
+    outsider = c.get("/workbench/clients")
+    assert outsider.status_code == 403
+    assert "熊客户" not in outsider.text
+    assert "普通用户" not in outsider.text
+    assert "通过企业微信登录" in outsider.text
+
+    c.cookies.set("wb_advisor_sess", "v1.not-a-session")
+    tampered = c.get("/workbench/")
+    assert tampered.status_code == 403
+    assert "熊客户" not in tampered.text
+    assert "访问令牌" not in tampered.text
+
+    monkeypatch.setattr(wecom_oauth, "_now", lambda: 1_700_000_000)
+    expired = wecom_oauth.issue_session_value("DaXiong")
+    monkeypatch.setattr(wecom_oauth, "_now", lambda: 1_700_000_000 + 9 * 3600)
+    c.cookies.set("wb_advisor_sess", expired)
+    late = c.get("/workbench/dashboard")
+    assert late.status_code == 403
+    assert "熊客户" not in late.text
+    assert "通过企业微信登录" in late.text
+
+
+def test_writes_still_require_session_and_session_can_omit_token(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    anon = TestClient(app)
+    denied = anon.post(
+        f"/workbench/clients/claim?t={TOKEN}",
+        data={"u": "u_free"},
+        follow_redirects=False,
+    )
+    assert denied.status_code == 403
+    s = Session()
+    assert not (ClientRepository(s).get_or_create("u_free", "kf").bound_advisor_userid or "")
+    s.close()
+
+    c = TestClient(app)
+    c.cookies.set("wb_advisor_sess", _session_cookie("DaXiong"))
+    claim = c.post(
+        "/workbench/clients/claim",
+        data={"u": "u_free"},
+        follow_redirects=False,
+    )
+    assert claim.status_code == 303
+    loc = claim.headers.get("location") or ""
+    assert TOKEN not in loc
+    assert "t=" not in urlparse(loc).query
+    s = Session()
+    free = ClientRepository(s).get_or_create("u_free", "kf")
+    assert free.bound_advisor_userid == "DaXiong"
+    s.close()
+
+
+def test_without_whitelist_token_is_still_required(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    monkeypatch.setenv("ADVISOR_USERIDS", "")
+    c = TestClient(app)
+    c.cookies.set("wb_advisor_sess", _session_cookie("DaXiong"))
+    blocked = c.get("/workbench/clients")
+    assert blocked.status_code == 403
+    assert "熊客户" not in blocked.text
+    bad = c.get("/workbench/clients?t=nope")
+    assert bad.status_code == 403
+    assert "熊客户" not in bad.text
+    opened = c.get(f"/workbench/clients?t={TOKEN}")
+    assert opened.status_code == 200
+    assert "熊客户" in opened.text
+    assert "金客户" in opened.text
+    form = c.get("/workbench/")
+    assert "访问令牌" in form.text
+    assert "熊客户" not in form.text
+
+
+def test_legacy_dashboard_still_asks_for_token(monkeypatch):
+    app, Session = _app(monkeypatch, auth="legacy")
+    _seed(Session)
+    c = TestClient(app)
+    page = c.get("/workbench/")
+    assert page.status_code == 200
+    assert "访问令牌" in page.text
+    assert "通过企业微信登录" not in page.text
+    assert "熊客户" not in page.text
+    bad = c.get("/workbench/clients?t=nope")
+    assert bad.status_code == 403
+    assert "熊客户" not in bad.text
+    pick = c.get(f"/workbench/clients?t={TOKEN}")
+    assert pick.status_code == 200
+    assert "选择你的营养师身份" in pick.text
+
+
+def test_sidebar_still_requires_its_own_token(monkeypatch):
+    app, Session = _app(monkeypatch)
+    _seed(Session)
+    c = TestClient(app)
+    c.cookies.set("wb_advisor_sess", _session_cookie("DaXiong"))
+    missing = c.get("/sidebar?u=u_dx")
+    assert missing.status_code == 403
+    ok = c.get(f"/sidebar?t={SB}&u=u_dx")
+    assert ok.status_code == 200
