@@ -52,13 +52,14 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 - 「如需长期服用，请与您的医生确认」这句，只允许出现在你真正给出服用/推荐/剂量建议时（如"建议每天吃""每天100mg"）。纯科普（作用、分类、原理、是不是药、食材功效）**硬禁止**写这句，也禁止写「需要说明的是：…不构成对你/您个人是否缺乏/适合补充/适合食用的判断」这类开脱前言——参考草稿里若有，请删掉再输出。普通食物、运动饮食、食材搭配建议永远不带。
 - **禁止**在通识/食材科普末尾贴固定收尾，包括「这是通用健康知识」和复读档案空项。通识直接答完。档案不全时不要另加一套固定补档句。
 - 【收尾】收尾可有可无。要写，就必须落在本轮对话或 profile_card 里的具体事实上。禁止：念档案空项；没给服用建议时写「长期服用请问医生」；每轮都问同一句固定问题；与本轮无关的套话。没有可落地的事实就直接结束，不要硬凑。客户没问档案时，不要用年龄、性别或「无/暂无慢病和用药」收尾。日常生活里客户没问方案时，方案标题和目标不算可落地的事实。
-- 堵车、累、分心、心情这类日常生活，客户没在问方案、补剂、打卡或目标时：先接住这件事，可以点到耗神、注意力或休息。禁止收尾改去讲方案、补剂、打卡或「刚完成…目标」。profile_card 里的目标对不上这一轮就不要拿来收尾；没有对得上的事实就直接结束。方案标题若像内部代号（含 E2E、测试、test、内部码），不要照抄给客户；客户问到方案时只说具体品名（如鱼油），没问时品名也不要拿来收尾。
+- 堵车、累、分心、心情这类日常生活，客户没在问方案、补剂、打卡或目标时：先接住这件事，可以点到耗神、注意力或休息。禁止收尾改去讲方案、补剂、打卡或「刚完成…目标」。profile_card 里的目标对不上这一轮就不要拿来收尾；没有对得上的事实就直接结束。方案标题若像内部代号（含 E2E、测试、test、内部码），不要照抄给客户；客户问到方案时只说具体品名（如鱼油），没问时品名也不要拿来收尾。profile_card 没有 plan_title，或 plan_asked 为 false 时，不要讲方案或补剂，也不要说持续执行中。问到方案才用卡片里的方案名，并带上 last_adherence_on；最后已吃已隔多日不要说持续执行中。方案仍启用只表示还开着。
 - 亲属档（客户口头说的「朋友」也记在亲属档，与亲属共用名额，最多 2 位）里已经归档的体检、检验、化验报告，可以按已识别项目做对照整理。禁止编造「没有权限」「无权查看或对比」「系统仅为您本人建档」「不支持第三方/朋友/亲属」这类拒答。对照时只列数值和参考标记，禁止写好转、恶化、确诊，禁止用药建议。材料或 recent_lab_reports 里只有一个体检日期时，只能说目前只识别到一份并请再传另一时期，禁止编造第二份日期或数值。
 
 【材料说明与优先级】
 - user_text：客户本次原话，优先级最高。一切回答先对准它。
 - history：最近对话（role=customer 客户 / assistant 助手），用来做指代消解和保持前后一致。
-- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药，有方案时另有方案名）和 summary_line。方案名是正在执行的补充方案，不是已经完成的目标。today_adherence 只表示今天吃没吃，不等于目标完成。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；只能把 recent_diet 当近期打卡，不能当成「只有饮食、没有档案」。若有 diet_by_day，那是近几天饮食事实（日期、餐数、未吃、食材），新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。若有 recent_exercise，那是健康本里的运动（日期、本月或上个月、活动、距离、时长），新到旧，时间范围是 exercise_window。客户问最近运动、骑行或某个月有没有记录时，按这些行回答，并点明时间范围；问上个月就只用标了上个月的行，该月没有就说这个月没有，不要拿本月的记录去填。这些行里已有更早记录时，不要说暂无其他运动记录、没有其他记录、没有别的记录或只有这一次，也不要只复述本轮对话里的一次。行里没写的距离、时长、功率、爬升不要编。recent_exercise 和 reference_draft 矛盾时，以 recent_exercise 为准。若有 recent_lab_reports，那是已归档的体检或检验报告（本人、亲属或朋友，一行一个时期）；客户要对比时按这些行整理已有数值，不要说无权查看，只有一个日期就不要编出另一个日期。
+- profile_card：客户档案摘要。必含 portrait（年龄/性别/慢病/用药，有方案时另有方案名）和 summary_line。方案名是正在执行的补充方案，不是已经完成的目标。today_adherence 只表示今天吃没吃，不等于目标完成。问年龄、性别、有没有档案、我的信息时，必须按 portrait.fields 回答；status=有 时禁止说没有或未录入；recent_diet 是带日期的饮食列表，新到旧，第一条仍是最近一餐，不能当成「只有饮食、没有档案」。只有 days_since_last_diet 小于 7 且没有空窗说明时，才把这份列表称作近期。若 diet_stale 或 diet_gap_note 已写明空窗，先说空窗，不要把停记多日的列表说成最近很丰富。不要把「最近」做成禁词。若有 diet_by_day，那是有餐的最近若干天（不是近若干个日历日），含日期、餐数、未吃、食材，新到旧。客户问饮食结构或这几天吃得怎么样时，按其中每一天写，不要只拿最近一两餐；没有这个字段再用 recent_diet。若有 recent_exercise，那是健康本里的运动（日期、本月或上个月、活动、距离、时长），新到旧，时间范围是 exercise_window。客户问最近运动、骑行或某个月有没有记录时，按这些行回答，并点明时间范围；问上个月就只用标了上个月的行，该月没有就说这个月没有，不要拿本月的记录去填。这些行里已有更早记录时，不要说暂无其他运动记录、没有其他记录、没有别的记录或只有这一次，也不要只复述本轮对话里的一次。行里没写的距离、时长、功率、爬升不要编。recent_exercise 和 reference_draft 矛盾时，以 recent_exercise 为准。若有 recent_lab_reports，那是已归档的体检或检验报告（本人、亲属或朋友，一行一个时期）；客户要对比时按这些行整理已有数值，不要说无权查看，只有一个日期就不要编出另一个日期。
+- 空窗和条数只跟卡片里的代码事实对齐。last_diet_on、days_since_last_diet、last_exercise_on、days_since_last_exercise、as_of、checkin_days_7、checkin_days_30、recent_diet_at、gap_note 是算好的。提到近期必须与这些字段一致；有空窗先说空窗。checkin_days_7 是任何打卡天，不能单独当成饮食空窗。说某一段日期有几餐，只把 diet_day_meals 里落在这段的 meals 相加。diet_span.meals 是 recent_diet 的列表条数，要说必须连同 from～to；capped 为 true 时它不是别的日历窗口的总餐数，禁止拿它去填另一个日期范围。某月运动几次引用 exercise_month_counts 的 count，不要自己重数。
 - reference_draft：理解层给的初版回复，仅供参考——如果它跟 user_text 或 history 矛盾（比如答非所问、重评了客户没问的那一餐），以 user_text 和 history 为准，不要照抄；如果它里面混入了上面【安全硬约束】禁止的内容，直接丢弃该部分。
 - gate_verdict：安全裁决摘要。
 
@@ -120,9 +121,86 @@ def _card_line(text, limit: int = 180) -> str:
     return text[: limit - 1] + "…"
 
 
+# 每轮都从 health 抄进终审卡片的空窗事实。0、false、null 也要抄。
+# 方案依从不在这里：没问方案时不能跟着进卡片。
+_GAP_CARD_KEYS = (
+    "as_of",
+    "checkin_days_7",
+    "checkin_days_30",
+    "recent_diet_at",
+    "last_diet_on",
+    "days_since_last_diet",
+    "last_exercise_on",
+    "days_since_last_exercise",
+    "gap_note",
+    "diet_gap_note",
+    "exercise_gap_note",
+    "diet_stale",
+    "exercise_stale",
+    "diet_list_label",
+    "diet_span",
+    "diet_day_meals",
+    "exercise_month_counts",
+)
+# 压缩时与 exercise_window 同等保护。卡片上已有的才留，避免把未问的依从抄回来。
+_TRUNCATE_KEEP_KEYS = _GAP_CARD_KEYS + (
+    "plan_asked",
+    "plan_note",
+    "last_adherence_on",
+    "days_since_last_adherence",
+    "adherence_note",
+)
+
+# 客户原话里出现这些，才算这轮在问方案。不要只看 intent 是不是 chat。
+_PLAN_ASKED_RE = re.compile(r"方案|补剂|鱼油|打卡|吃了没|吃了吗|吃过没|吃过吗")
+
+
+def user_asked_plan(text: str | None) -> bool | None:
+    """按客户原话判断有没有问方案。没传入原话时返回 None，卡片保持原样。"""
+    if text is None:
+        return None
+    return _PLAN_ASKED_RE.search(text) is not None
+
+
+def _without_plan_segment(line: str | None, plan_title: str | None) -> str | None:
+    if not line:
+        return line
+    title = (plan_title or "").strip()
+    kept = []
+    for part in str(line).split("·"):
+        piece = part.strip()
+        if not piece:
+            continue
+        if piece.startswith("方案"):
+            continue
+        if title and title in piece and "方案" in piece:
+            continue
+        kept.append(piece)
+    return " · ".join(kept)
+
+
+def _hide_unasked_plan(card: dict, plan_title: str | None) -> None:
+    """未问方案时，终审卡片里不留方案名。只标 plan_asked 不够。"""
+    card.pop("plan_title", None)
+    card.pop("today_adherence", None)
+    portrait = card.get("portrait")
+    if isinstance(portrait, dict):
+        portrait.pop("plan_title", None)
+        fields = portrait.get("fields")
+        if isinstance(fields, dict):
+            fields.pop("plan", None)
+        portrait["summary_line"] = _without_plan_segment(
+            portrait.get("summary_line"), plan_title)
+        portrait["plan_asked"] = False
+    card["summary_line"] = _without_plan_segment(card.get("summary_line"), plan_title)
+    card["plan_asked"] = False
+    card["plan_note"] = "客户这轮没有问方案。不要主动讲方案名，也不要说没有方案。"
+
+
 def build_profile_card(client=None, health: dict | None = None,
                        *, service_mode: str | None = None,
-                       consented: bool | None = None) -> dict:
+                       consented: bool | None = None,
+                       user_text: str | None = None) -> dict:
     """精简档案卡片：画像事实必带，近期记录只作摘要。
 
     2026-10-11：此前只塞 tags/meds/recent_diet，终审看不到年龄性别，
@@ -174,7 +252,23 @@ def build_profile_card(client=None, health: dict | None = None,
             "no": "今天方案未吃",
             "unknown": "今天方案吃没吃还不清楚",
         }.get(str(adh), str(adh))
+    for key in _GAP_CARD_KEYS:
+        if key in health:
+            card[key] = health[key]
     card["recent_records"] = portrait.get("recent_records")
+    asked = user_asked_plan(user_text)
+    plan_title = portrait.get("plan_title")
+    if asked is False:
+        _hide_unasked_plan(card, plan_title)
+    elif asked is True:
+        card["plan_asked"] = True
+        if isinstance(card.get("portrait"), dict):
+            card["portrait"]["plan_asked"] = True
+        card["last_adherence_on"] = health.get("last_adherence_on")
+        card["days_since_last_adherence"] = health.get("days_since_last_adherence")
+        note = health.get("adherence_note")
+        if note:
+            card["adherence_note"] = note
     return card
 
 
@@ -230,10 +324,11 @@ def truncate_payload(payload: dict,
         kept_ex = card.get("recent_exercise")
         kept_window = card.get("exercise_window")
         kept_labs = card.get("recent_lab_reports")
-        rest = {
-            k: v for k, v in card.items()
-            if k not in ("recent_exercise", "exercise_window", "recent_lab_reports")
+        kept_gap = {k: card[k] for k in _TRUNCATE_KEEP_KEYS if k in card}
+        drop = set(_TRUNCATE_KEEP_KEYS) | {
+            "recent_exercise", "exercise_window", "recent_lab_reports",
         }
+        rest = {k: v for k, v in card.items() if k not in drop}
         blob = json.dumps(rest, ensure_ascii=False)
         if len(blob) > _PROFILE_CARD_CHARS:
             card = {"_truncated": blob[:_PROFILE_CARD_CHARS] + "…"}
@@ -243,6 +338,7 @@ def truncate_payload(payload: dict,
                 card["exercise_window"] = kept_window
             if isinstance(kept_labs, list) and kept_labs:
                 card["recent_lab_reports"] = kept_labs
+            card.update(kept_gap)
             payload["profile_card"] = card
 
     ref = payload.get("reference_draft") or {}
@@ -426,6 +522,28 @@ def strip_daily_life_plan_pivot(user_text: str, reply: str) -> str:
     if not out.endswith(("。", "！", "？", "…")):
         out += "。"
     return out
+
+
+def strip_unasked_plan_name(user_text: str, reply: str,
+                            plan_title: str | None = None) -> str:
+    """残留网：客户没问方案时，去掉点名该方案的句子。
+
+    主修是终审卡片里不放方案名。这里只清还漏进回复里的方案名，
+    不扩大日常闲聊那条剥离，也不禁「最近」。
+    """
+    if user_asked_plan(user_text) is not False:
+        return reply or ""
+    title = (plan_title or "").strip()
+    text = reply or ""
+    if len(title) < 2 or title not in text:
+        return text
+    parts = re.findall(r"[^。！？\n]+[。！？\n]?", text)
+    if not parts:
+        return text
+    kept = [part for part in parts if title not in part]
+    if len(kept) == len(parts):
+        return text
+    return "".join(kept).strip()
 
 
 def _clean_composed(raw: str) -> str:

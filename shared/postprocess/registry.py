@@ -218,6 +218,20 @@ REGISTRY: tuple[PostProcessor, ...] = (
         added="2026-10",
     ),
     PostProcessor(
+        name="strip_unasked_plan_name",
+        target="ai_platform.generate.composer:strip_unasked_plan_name",
+        stage="generator（终审合成出口，日常闲聊剥离之后）",
+        purpose="客户没问方案时，去掉回复里点名该方案的句子。残留网，不是主修。",
+        trigger="user_asked_plan 为 False，且回复里出现方案标题（至少两个字）。"
+                "没传入原话、或原话在问方案/补剂/鱼油/吃了没/打卡时原样返回。"
+                "主修是终审卡片不放方案名；这里只清还漏出来的名字。",
+        call_sites=(
+            "ai_platform/generate/generator.py:composer_mod.strip_unasked_plan_name(user_text, text, plan_title)",
+        ),
+        tests=("tests/test_stale_recent.py", "tests/test_composer.py"),
+        added="2026-11-27",
+    ),
+    PostProcessor(
         name="guard_false_empty_exercise",
         target="shared.utils.health_context:guard_false_empty_exercise",
         stage="pipeline（发送前，画像守卫之后）",

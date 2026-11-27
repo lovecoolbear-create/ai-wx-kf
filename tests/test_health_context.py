@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from shared.utils.health_context import build_health_context
+from shared.utils.health_context import build_health_context, diet_line_body
 
 UTC = timezone.utc
 
@@ -35,7 +35,7 @@ def test_metrics_and_timeline():
     assert g["latest"] == "7.2"
     assert g["avg"] == "6.6"
     assert h["record_count"] == 2
-    assert "燕麦" in h["recent_diet"]
+    assert any("燕麦" in x for x in h["recent_diet"])
     assert any("客户更正：表面橙色的是肉松" in x for x in build_health_context(
         profile,
         [rec(0, diet=[{"item": "菠萝炒饭", "note": "客户更正：表面橙色的是肉松"}])],
@@ -108,9 +108,9 @@ def test_recent_diet_newest_first():
         rec(30, diet=[{"item": "燕麦"}]),
     ]
     h = build_health_context(SimpleNamespace(), records)
-    assert h["recent_diet"][0] == "白米饭、凉拌猪耳、炒菜花"
-    assert h["recent_diet"][-1] == "虾仁蛋饼+红薯"
-    assert h["recent_diet"].index("燕麦") > 0
+    assert diet_line_body(h["recent_diet"][0]) == "白米饭、凉拌猪耳、炒菜花"
+    assert diet_line_body(h["recent_diet"][-1]) == "虾仁蛋饼+红薯"
+    assert [diet_line_body(x) for x in h["recent_diet"]].index("燕麦") > 0
     assert "最近一餐" in h["note"]
 
 
@@ -121,7 +121,7 @@ def test_recent_diet_dedupes_keeping_newest_slot():
         rec(0, diet=[{"item": "燕麦"}]),
     ]
     h = build_health_context(SimpleNamespace(), records)
-    assert h["recent_diet"] == ["燕麦", "白米饭"]
+    assert [diet_line_body(x) for x in h["recent_diet"]] == ["燕麦", "白米饭"]
 
 
 def test_does_not_invent_missing_metric():
@@ -191,8 +191,8 @@ def test_foods_injected_and_days_grouped_without_vl_wall():
     assert h["diet_by_day"][2].startswith("2026-10-12：2餐，未吃早餐")
     assert "午餐：虾仁、西芹、米饭" in h["diet_by_day"][2]
     assert "晚餐：沙拉" in h["diet_by_day"][2]
-    assert h["recent_diet"][0] == "午餐：口蘑、熟虾、煎蛋"
-    assert any(x.startswith("早餐：蓝莓、鸡蛋") for x in h["recent_diet"])
+    assert diet_line_body(h["recent_diet"][0]) == "午餐：口蘑、熟虾、煎蛋"
+    assert any(diet_line_body(x).startswith("早餐：蓝莓、鸡蛋") for x in h["recent_diet"])
     assert all("TAILTOKEN_VL_ONLY" not in line for line in h["recent_timeline"])
     assert "这是事实，不是建议" in h["note"]
 
@@ -205,8 +205,10 @@ def test_vl_item_without_foods_is_short_label():
     )]
     h = build_health_context(
         SimpleNamespace(), records, now=_at("2026-10-14", 8))
-    assert h["recent_diet"][0].endswith("…")
-    assert len(h["recent_diet"][0]) <= 36
+    body = diet_line_body(h["recent_diet"][0])
+    assert body.endswith("…")
+    assert len(body) <= 36
+    assert h["recent_diet"][0].startswith("2026-10-14 ")
     assert "尾巴标记XYZ" not in h["recent_diet"][0]
     assert "尾巴标记XYZ" not in " ".join(h["diet_by_day"])
     assert h["diet_by_day"][0].startswith("2026-10-14：1餐")
@@ -267,9 +269,9 @@ def test_multi_item_text_dinner_is_one_meal_not_last_dish():
     )]
     h = build_health_context(
         SimpleNamespace(), records, now=_at("2026-10-16", 14))
-    assert h["recent_diet"][0] == "晚餐：米饭、桃子、酸奶、牛肉、鸡肉、牛肉汤"
+    assert diet_line_body(h["recent_diet"][0]) == "晚餐：米饭、桃子、酸奶、牛肉、鸡肉、牛肉汤"
     assert h["recent_diet"].count("晚餐：牛肉汤") == 0
-    assert len([x for x in h["recent_diet"] if x.startswith("晚餐：")]) == 1
+    assert len([x for x in h["recent_diet"] if diet_line_body(x).startswith("晚餐：")]) == 1
     assert h["diet_by_day"][0].startswith("2026-10-16：1餐")
     assert "晚餐：米饭、桃子、酸奶、牛肉、鸡肉、牛肉汤" in h["diet_by_day"][0]
 
@@ -278,7 +280,7 @@ def test_prompt_cites_diet_days_and_drops_empty_archive_padding():
     from pathlib import Path
 
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.22" in prompt.splitlines()[0]
+    assert "v1.1.23" in prompt.splitlines()[0]
     assert "结合慢病、用药、方案、已有指标作答" not in prompt
     assert "diet_by_day" in prompt
     assert "每一天" in prompt
