@@ -121,7 +121,9 @@ def build_portrait_facts(
             "diet": "有" if recent_diet else "暂无",
             "metrics": "有" if metrics else "暂无",
             "timeline": "有" if recent_timeline else "暂无",
-            "diet_n": len(recent_diet),
+            # 条数不裸露。要看列表长度，连同 diet_span 的起止和是否封顶一起看。
+            "diet_span": health.get("diet_span"),
+            "diet_stale": bool(health.get("diet_stale")),
             "metric_types": list(metrics.keys())[:8],
         },
         "note": "以上为系统档案事实。问年龄/性别/档案/信息时必须按 fields 回答；"
@@ -215,11 +217,13 @@ def render_portrait_answer(user_text: str, portrait: dict) -> str:
     met_s = recent.get("metrics")
     if diet_s == "有" or met_s == "有":
         bits = []
+        diet_stale = bool(recent.get("diet_stale"))
         if diet_s == "有":
-            bits.append("饮食打卡")
+            bits.append("更早的饮食打卡" if diet_stale else "饮食打卡")
         if met_s == "有":
             bits.append("体征记录")
-        lines.append("另外还有近期的" + "、".join(bits) + "。")
+        lead = "另外还有" if diet_stale else "另外还有近期的"
+        lines.append(lead + "、".join(bits) + "。")
     return "\n".join(lines)
 
 

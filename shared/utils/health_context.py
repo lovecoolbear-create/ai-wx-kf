@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 _CN = timezone(timedelta(hours=8))
@@ -54,6 +54,60 @@ def _bj_date(dt) -> str:
     if naive is None:
         return ""
     return naive.replace(tzinfo=timezone.utc).astimezone(_CN).strftime("%Y-%m-%d")
+
+
+def _beijing_today(now: datetime) -> date:
+    """as_of 用北京日历日。aware 时间先换到东八区，不用调用方时区的 date()。"""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(_CN).date()
+
+
+def _days_since(today: date, day: str | None) -> int | None:
+    """(as_of - last_on).days。没有记录日就返回 None，不用纪元或 0 凑数。"""
+    if not day:
+        return None
+    try:
+        last = date.fromisoformat(day)
+    except ValueError:
+        return None
+    return (today - last).days
+
+
+def diet_line_body(line: str) -> str:
+    """去掉 recent_diet 行首日期，留下餐食正文。追问「这顿」时用正文，不把日期当菜名。"""
+    return _DIET_DATE_PREFIX.sub("", str(line or "").strip()).strip()
+
+
+def listed_meal_count(health: dict | None, start: str, end: str) -> int:
+    """把 diet_day_meals 里落在 [start, end]（含端点）的 meals 相加。
+
+    只加已经列出来的有餐日，不是任意窗口的数据库计数。
+    窗口超出这份列表时，缺的日子不会被补成推断值；调用方不要改用 diet_span.meals。
+    """
+    total = 0
+    for row in (health or {}).get("diet_day_meals") or []:
+        if not isinstance(row, dict):
+            continue
+        day = str(row.get("on") or "")
+        if not day or day < start or day > end:
+            continue
+        try:
+            total += int(row.get("meals") or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def exercise_count_in_month(health: dict | None, month: str) -> int | None:
+    """recent_exercise 里该月出现了几次。月份不在列表里返回 None，不要当成 0 次。"""
+    for row in (health or {}).get("exercise_month_counts") or []:
+        if isinstance(row, dict) and str(row.get("month") or "") == month:
+            try:
+                return int(row.get("count") or 0)
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
 REVOKED_MARK = "[已撤销]"
@@ -291,6 +345,12 @@ _VL_LABEL_MAX = 36
 _FOODS_MAX = 80
 _NOTE_MAX = 80
 _DIET_DAY_CAP = 14
+# recent_diet 去重后的条数上限。这是列表长度，不是某段日历里的餐数。
+_RECENT_DIET_CAP = 12
+# 客服通道：北京日历日差达到这个天数，就标成空窗，列表不再叫「近期」。
+# 不要复用健康本 H5 的 summary_is_stale（那是另一套 14 天滚动摘要窗）。
+_STALE_GAP_DAYS = 7
+_DIET_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}\s+")
 # 刚记下的一餐还能往里加菜的窗口。过了就不再当成「这餐还开着」。
 # 模型只看见有没有这条事实，不自己算钟点。
 OPEN_MEAL_MINUTES = 120
@@ -491,7 +551,7 @@ def build_health_context(profile, records: list, plan=None,
                          now: Optional[datetime] = None) -> dict[str, Any]:
     """汇总档案 + 近期打卡，供理解层 client_context.health 使用。"""
     now = now or datetime.now(_CN)
-    today = now.date()
+    today = _beijing_today(now)
     window_days = 90
     # list_since 已是升序；这里再按时间排一次，避免调用方打乱后 [0] 又不是最近一餐
     recs = sorted(
@@ -503,9 +563,9 @@ def build_health_context(profile, records: list, plan=None,
     bp_pairs: list[tuple[datetime, float, float]] = []
     recent_lines: list[str] = []
     exercise_rows: list[tuple[datetime, str, str]] = []
-    diet_items: list[str] = []
     diet_events: list[dict] = []
     newest_diet_at = None
+    last_yes_at = None
     adh_yes = adh_no = 0
     days_with_record: set[str] = set()
 
@@ -518,6 +578,7 @@ def build_health_context(profile, records: list, plan=None,
         adh = getattr(r, "adherence", None)
         if adh == "yes":
             adh_yes += 1
+            last_yes_at = created
         elif adh == "no":
             adh_no += 1
 
@@ -562,7 +623,6 @@ def build_health_context(profile, records: list, plan=None,
             if fact:
                 record_facts.append(fact)
         for fact in _coalesce_record_diet_facts(record_facts):
-            diet_items.append(fact["shown"])
             newest_diet_at = created
             parts.append(f"饮食:{fact['shown']}")
             diet_events.append({"day": day, **fact})
@@ -629,40 +689,123 @@ def build_health_context(profile, records: list, plan=None,
     for ev in diet_events:
         if ev.get("day"):
             by_day[ev["day"]].append(ev)
+    diet_days_newest = sorted(by_day, reverse=True)[:_DIET_DAY_CAP]
     diet_by_day = [
         _diet_day_line(day, by_day[day])
-        for day in sorted(by_day, reverse=True)[:_DIET_DAY_CAP]
+        for day in diet_days_newest
+    ]
+    diet_day_meals = [
+        {
+            "on": day,
+            "meals": sum(1 for row in by_day[day] if not row.get("skipped")),
+        }
+        for day in diet_days_newest
     ]
 
-    # 近 7 / 30 天打卡天数
+    # 最新在前、按餐食正文去重，同一道菜只留最近一次的日期。[0] 仍是最近一餐。
+    unique_diet: list[dict] = []
+    seen_diet: set[str] = set()
+    for ev in reversed(diet_events):
+        shown = str(ev.get("shown") or "").strip()
+        if not shown or shown in seen_diet:
+            continue
+        seen_diet.add(shown)
+        unique_diet.append(ev)
+    diet_capped = len(unique_diet) > _RECENT_DIET_CAP
+    kept_diet = unique_diet[:_RECENT_DIET_CAP]
+    recent_diet = [
+        f"{ev['day']} {ev['shown']}".strip() if ev.get("day") else ev["shown"]
+        for ev in kept_diet
+    ]
+    span_days = [str(ev.get("day") or "") for ev in kept_diet if ev.get("day")]
+    if kept_diet:
+        diet_span = {
+            "from": min(span_days) if span_days else None,
+            "to": max(span_days) if span_days else None,
+            "meals": len(kept_diet),
+            "capped": diet_capped,
+        }
+        if diet_capped:
+            diet_span["note"] = (
+                "meals 是这份封顶列表的条数，只属于 from～to，"
+                "不是别的日历窗口的总餐数。"
+            )
+    else:
+        diet_span = None
+
+    # 近 7 / 30 天打卡天数。这是任何打卡日，不是饮食空窗。
     def _days_in(n: int) -> int:
         cutoff = (today - timedelta(days=n - 1)).isoformat()
         return sum(1 for d in days_with_record if d >= cutoff)
 
     exercise_rows.sort(key=lambda x: x[0], reverse=True)
     recent_exercise: list[str] = []
+    month_counts: dict[str, int] = {}
     for _created, day, fact in exercise_rows:
         label = _month_label(day, today)
         prefix = f"{day}（{label}）" if label else day
         recent_exercise.append(f"{prefix} {fact}".strip())
+        month = day[:7] if len(day) >= 7 else ""
+        if month:
+            month_counts[month] = month_counts.get(month, 0) + 1
         if len(recent_exercise) >= _EXERCISE_CAP:
             break
+    exercise_month_counts = [
+        {
+            "month": month,
+            "label": _month_label(f"{month}-01", today),
+            "count": month_counts[month],
+        }
+        for month in sorted(month_counts, reverse=True)
+    ]
+
+    diet_dates = [str(ev.get("day") or "") for ev in diet_events if ev.get("day")]
+    exercise_dates = [day for _created, day, _fact in exercise_rows if day]
+    last_diet_on = max(diet_dates) if diet_dates else None
+    last_exercise_on = max(exercise_dates) if exercise_dates else None
+    days_since_last_diet = _days_since(today, last_diet_on)
+    days_since_last_exercise = _days_since(today, last_exercise_on)
+    as_of = today.isoformat()
+    diet_gap_note = _gap_sentence(as_of, last_diet_on, days_since_last_diet, "饮食")
+    exercise_gap_note = _gap_sentence(
+        as_of, last_exercise_on, days_since_last_exercise, "运动")
+    gap_bits = [bit for bit in (diet_gap_note, exercise_gap_note) if bit]
+    gap_note = "".join(gap_bits) if gap_bits else None
+    if not recent_diet:
+        diet_list_label = None
+    elif diet_gap_note:
+        diet_list_label = "空窗前的饮食列表（不是近期）"
+    else:
+        diet_list_label = "近期饮食"
+
+    last_adherence_on = _bj_date(last_yes_at) or None
+    days_since_last_adherence = _days_since(today, last_adherence_on)
+    adherence_note = _adherence_note(as_of, last_adherence_on, days_since_last_adherence)
 
     open_meal = _open_meal_fact(recs, now)
     health = {
-        "as_of": today.isoformat(),
+        "as_of": as_of,
         "window_days": window_days,
         "record_count": len(recs),
         "checkin_days_7": _days_in(7),
         "checkin_days_30": _days_in(30),
         "today_adherence": today_adh,
         "adherence_in_window": {"yes": adh_yes, "no": adh_no},
+        "last_adherence_on": last_adherence_on,
+        "days_since_last_adherence": days_since_last_adherence,
+        "adherence_note": adherence_note,
         "metrics": metrics_out,
-        # 有饮食记录的近几天，一天一行：餐数、未吃、每餐食材。新到旧。事实，不是建议。
+        # 有餐的最近若干天，一天一行。不是近若干个日历日。事实，不是建议。
         "diet_by_day": diet_by_day,
-        # 最新在前、去重后最多 12 条。list_since 是升序，dict.fromkeys 会把
-        # 最先出现的旧餐留在 [0]；追问「这顿」和模型都把 [0] 当最近一餐。
-        "recent_diet": list(dict.fromkeys(reversed(diet_items)))[:12],
+        "diet_day_meals": diet_day_meals,
+        # 最新在前。每条带北京日期。[0] 是最近一餐，避免升序去重把旧餐留在开头。
+        "recent_diet": recent_diet,
+        "diet_span": diet_span,
+        "diet_list_label": diet_list_label,
+        "last_diet_on": last_diet_on,
+        "days_since_last_diet": days_since_last_diet,
+        "diet_gap_note": diet_gap_note,
+        "diet_stale": diet_gap_note is not None,
         # 最新一条饮食的时间，供追问时和会话餐评比新旧
         "recent_diet_at": (
             newest_diet_at.replace(tzinfo=timezone.utc).isoformat()
@@ -674,7 +817,13 @@ def build_health_context(profile, records: list, plan=None,
         "recent_timeline": list(reversed(recent_lines[-18:])),
         # 运动单独成列，避免被饮食行挤出时间线。新到旧，带日期和本月/上个月。
         "recent_exercise": recent_exercise,
-        "exercise_window": f"截至{today.isoformat()}的近{window_days}天",
+        "exercise_month_counts": exercise_month_counts,
+        "exercise_window": f"截至{as_of}的近{window_days}天",
+        "last_exercise_on": last_exercise_on,
+        "days_since_last_exercise": days_since_last_exercise,
+        "exercise_gap_note": exercise_gap_note,
+        "exercise_stale": exercise_gap_note is not None,
+        "gap_note": gap_note,
         "plan": {
             "title": plan_title,
             "window": plan_window,
@@ -683,20 +832,54 @@ def build_health_context(profile, records: list, plan=None,
         "note": (
             "以上数字由系统从打卡记录统计，回答客户关于自己数据的问题时"
             "只能引用这里出现的数字；没有的指标就说尚未记录，禁止编造。"
-            "recent_diet 与 recent_timeline 都按时间新到旧排列，第一条是最近一餐或最近一条记录。同一条打卡里的多道菜已合成一餐，不会把最后一道汤单独当成「这顿」。"
-            "diet_by_day 按日期新到旧，一天一行，写当天餐数、未吃的餐和每餐食材"
+            "last_diet_on、days_since_last_diet、last_exercise_on、days_since_last_exercise"
+            "按北京日历日用 as_of 减去最后记录日。从未有记录时日期和天数都是 null，不要用纪元凑数。"
+            "days_since_last_diet 或 days_since_last_exercise 达到 7 天时，对应的 gap 说明写明空窗，"
+            "diet_list_label 不再把这份列表称作近期。有空窗先说空窗，不要把停记多日的列表说成最近很丰富。"
+            "不要把「最近」做成禁词：天数小于 7 且没有空窗说明时，仍可说近期饮食。"
+            "checkin_days_7 和 checkin_days_30 是任何打卡的天数，不能单独当成饮食空窗。"
+            "recent_diet 与 recent_timeline 都按时间新到旧排列，第一条是最近一餐或最近一条记录。"
+            "recent_diet 每条带日期。同一条打卡里的多道菜已合成一餐，不会把最后一道汤单独当成「这顿」。"
+            "diet_by_day 是有餐的最近若干天，不是近若干个日历日；按日期新到旧，一天一行，"
+            "写当天餐数、未吃的餐和每餐食材"
             "（有菜名清单用清单，只有识图长描述时用短标签）。这是事实，不是建议。"
+            "说某一段日期有几餐，只把 diet_day_meals 里落在这段的 meals 相加。"
+            "diet_span.meals 是 recent_diet 这份列表的条数，要说必须连同 from～to；"
+            "capped 为 true 时它不是另一段日历窗口的总餐数。"
+            "exercise_month_counts 是 recent_exercise 里已经出现的月份各有几次，说某月几次就引用 count，不要自己重数。"
             "open_meal 只在最近一餐仍处于短窗口内时给出（record_id、foods、meal、age_minutes）；"
             "为 null 表示没有可补的那一餐，不要编一餐出来，也不要自己判断窗口过没过。"
             "recent_exercise 是近窗运动，新到旧，每条有日期、本月或上个月、活动，"
             "有距离或时长才写。问最近运动或某月有没有骑行时引用这些行并点明时间范围；"
             "列表里已有更早记录时，不要说暂无其他运动记录、没有其他记录、"
             "没有别的记录或只有这一次。没写出的功率、爬升不要编。"
-            "plan.title 是正在执行的补充方案名，不是已经完成的目标。"
+            "plan.title 是正在执行的补充方案名，不是已经完成的目标，也不等于持续执行中。"
+            "last_adherence_on 是最近一次已吃的日期。方案仍启用只表示还开着；"
+            "最后已吃已隔多日时不要说持续执行中。"
             "today_adherence 只表示今天方案吃没吃（yes 已吃 / no 未吃 / unknown 还不清楚），不等于目标完成。"
+            + (gap_note or "")
         ),
     }
     return health
+
+
+def _gap_sentence(as_of: str, last_on: str | None, days: int | None, kind: str) -> str | None:
+    """空窗说明。不足 7 个北京日历日，或从未记录，都不编一句空窗。"""
+    if not last_on or days is None or days < _STALE_GAP_DAYS:
+        return None
+    return f"{last_on}之后无{kind}记录，截至{as_of}已空窗{days}天。"
+
+
+def _adherence_note(as_of: str, last_on: str | None, days: int | None) -> str:
+    """方案仍开着不是持续在吃。问到方案时才把这句话放进终审卡片。"""
+    hold = "方案仍启用只表示还开着，不是持续在吃，不要说持续执行中。"
+    if not last_on or days is None:
+        return "还没有已吃打卡。" + hold
+    if days >= _STALE_GAP_DAYS:
+        return f"最近一次已吃是{last_on}，截至{as_of}已隔{days}天。" + hold
+    if days == 0:
+        return f"最近一次已吃是{last_on}（今天）。" + hold
+    return f"最近一次已吃是{last_on}，距今{days}天。" + hold
 
 
 def _open_meal_fact(recs: list, now: datetime) -> Optional[dict]:

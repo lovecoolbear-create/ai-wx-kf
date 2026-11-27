@@ -550,6 +550,12 @@ def latest_assistant_meal_ack(history: list) -> tuple[str, datetime | None]:
     return "", None
 
 
+def _diet_line_body(line: str) -> str:
+    """recent_diet 现在带日期。追问这顿时只要菜名。"""
+    from shared.utils.health_context import diet_line_body
+    return diet_line_body(line)
+
+
 def followup_meal_hint(history: list, health: dict | None = None) -> str:
     """无新图追问时，要点评的那一餐。
 
@@ -572,7 +578,7 @@ def followup_meal_hint(history: list, health: dict | None = None) -> str:
         session_text, session_at = critique, critique_at
 
     meals = [str(x).strip() for x in (health.get("recent_diet") or []) if str(x).strip()]
-    diet = meals[0] if meals else ""
+    diet = _diet_line_body(meals[0]) if meals else ""
     diet_at = _parse_time(health.get("recent_diet_at"))
     diet_fresh = bool(diet) and _is_fresh(diet_at)
     if diet and diet_at is not None and not diet_fresh:

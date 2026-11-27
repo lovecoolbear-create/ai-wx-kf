@@ -259,6 +259,7 @@ class ReplyGenerator:
                     client, health,
                     service_mode=getattr(client, "service_mode", None),
                     consented=getattr(client, "consented", None),
+                    user_text=user_text,
                 ),
                 reference_draft=reference_draft or "",
                 gate_verdict={
@@ -288,6 +289,9 @@ class ReplyGenerator:
         from shared.constants import redlines as _rl
         text = _rl.strip_unwarranted_supplement_disclaimer(text, user_text)
         text = composer_mod.strip_daily_life_plan_pivot(user_text, text)
+        plan = (health or {}).get("plan") if isinstance(health, dict) else None
+        plan_title = plan.get("title") if isinstance(plan, dict) else None
+        text = composer_mod.strip_unasked_plan_name(user_text, text, plan_title)
         return text or None
 
     @staticmethod

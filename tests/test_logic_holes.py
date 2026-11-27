@@ -30,7 +30,7 @@ from shared.utils.clarify_followup import (
     followup_meal_hint, is_fact_correction, meal_slot_correction,
 )
 from shared.utils.correction import detect_correction
-from shared.utils.health_context import build_health_context
+from shared.utils.health_context import build_health_context, diet_line_body
 from shared.utils.meal_critique import rule_fallback_critique
 from shared.utils.selfquery import parse_query
 from shared.utils.send_policy import decide_client_send
@@ -284,7 +284,7 @@ def test_recent_timeline_keeps_newest():
     assert len(h["recent_timeline"]) == 18
     assert h["recent_timeline"][0].endswith("餐00")
     assert "餐29" not in " ".join(h["recent_timeline"])
-    assert h["recent_diet"][0] == "餐00"
+    assert diet_line_body(h["recent_diet"][0]) == "餐00"
 
 
 # ---------- A19 / R3 ----------
@@ -304,7 +304,7 @@ def test_revoked_diet_and_exercise_dropped_from_context():
         ),
     ]
     h = build_health_context(SimpleNamespace(), records)
-    assert h["recent_diet"] == ["燕麦"]
+    assert [diet_line_body(x) for x in h["recent_diet"]] == ["燕麦"]
     assert all("火锅" not in line and "跑步" not in line for line in h["recent_timeline"])
 
 
