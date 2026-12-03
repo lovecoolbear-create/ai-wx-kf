@@ -161,8 +161,9 @@ class ReplyGenerator:
                 and action == GateAction.ALLOW):
             return gate_result.reply
 
-        # 闲聊：问候固定短回；症状叙述保留模型原文（自用直出，挂顾问的由发送策略进草稿）。
-        # 其他闲聊灰度期可走终审合成（否则沿用跑题挡回）。
+        # 闲聊：问候仍用产品介绍。症状叙述保留模型原文。
+        # 其他闲聊用闸门放行过的草稿，不再整段换成一句挡回。
+        # 终审开着时仍可先合成。草稿空了，或只剩未问的方案名，才用挡回。
         if intent == "chat" and action == GateAction.ALLOW:
             if any(re.search(p, user_text or "", re.I) for p in _GREETING_PATTERNS):
                 return sm.CHAT_GREETING_REPLY
@@ -181,7 +182,9 @@ class ReplyGenerator:
             if (understanding_output is not None
                     and getattr(understanding_output, "needs_human", False)):
                 return gate_result.reply or ""
-            return sm.CHAT_OFFTOPIC_REPLY
+            return _dedup_encouragement(
+                self._chat_from_draft(user_text, gate_result.reply or "", health),
+                history)
 
         # 打卡回执：基于档案事实补一句情绪价值（不另调 LLM）
         if intent == "input" and action == GateAction.ALLOW:
@@ -240,6 +243,23 @@ class ReplyGenerator:
             return _dedup_encouragement(reference, history)
         # 兜底：其他意图/裁决组合原样透传闸门回复（与重构前一致）
         return gate_result.reply
+
+    @staticmethod
+    def _chat_from_draft(user_text: str, draft: str, health) -> str:
+        """闲聊用闸门放行过的草稿。
+
+        未问的方案名、日常摩擦收尾到补剂，仍按已有规则剥掉。
+        剥完没有正文，或草稿本来就是空的，才用固定挡回。
+        """
+        from ai_platform.generate import composer as composer_mod
+        text = (draft or "").strip()
+        if not text:
+            return sm.CHAT_OFFTOPIC_REPLY
+        text = composer_mod.strip_daily_life_plan_pivot(user_text, text)
+        plan = (health or {}).get("plan") if isinstance(health, dict) else None
+        plan_title = plan.get("title") if isinstance(plan, dict) else None
+        text = composer_mod.strip_unasked_plan_name(user_text, text, plan_title)
+        return (text or "").strip() or sm.CHAT_OFFTOPIC_REPLY
 
     def _try_compose(self, *, user_text: str, history, client,
                      health: dict | None, reference_draft: str,
