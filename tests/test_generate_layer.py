@@ -67,17 +67,25 @@ def test_chat_needs_human_is_not_offtopic():
     assert res != sm.CHAT_OFFTOPIC_REPLY
 
 
-def test_chat_offtopic_redirect():
+def test_chat_keeps_natural_draft_and_empty_falls_back():
+    """闲聊不再整段换成一句挡回。空草稿才用挡回。"""
     from shared.constants import service_messages as sm
     g = ReplyGenerator()
-    gr = _gres("allow", "英雄联盟节奏快很好玩…")
+    draft = "英雄联盟和 DOTA 差挺多的，一个偏团战，一个偏运营。我这边更常帮你看吃喝和运动。"
     res = g.generate(
         user_text="英雄联盟和DOTA哪个好玩",
-        gate_result=gr,
+        gate_result=_gres("allow", draft),
         understanding_output=_out("chat"),
     )
-    assert res == sm.CHAT_OFFTOPIC_REPLY
-    assert "英雄联盟" not in res or "不展开" in res
+    assert res == draft
+    assert res != sm.CHAT_OFFTOPIC_REPLY
+    assert "团战" in res and "吃喝和运动" in res
+    empty = g.generate(
+        user_text="英雄联盟和DOTA哪个好玩",
+        gate_result=_gres("allow", ""),
+        understanding_output=_out("chat"),
+    )
+    assert empty == sm.CHAT_OFFTOPIC_REPLY
 
 
 def test_chat_greeting_redirect():

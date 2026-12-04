@@ -97,30 +97,46 @@ def test_qa_without_subtype_sends_as_general():
     assert "鱼油" in d.client_reply
 
 
-def test_lifestyle_truncates_long_reply():
-    """自用截短不能把客户指向一个不存在的顾问。"""
-    long = "甲" * 400
+def test_lifestyle_keeps_reply_past_old_280_cap():
+    """旧的 280 字口吻上限不再截断。草稿仍整段留下。"""
+    text = "晚饭可以先把主食换成粗粮，蛋白质和蔬菜分开看。" * 16
+    assert len(text) > 280
+    assert len(text.encode("utf-8")) < 2048
+    d = decide_client_send(
+        gate_action="allow", intent="qa", qa_subtype="lifestyle",
+        alerts=[], reply=text)
+    assert d.mode == "send"
+    assert d.client_reply == text
+    assert "想细聊可以接着问我" not in d.client_reply
+    assert d.draft_text == text
+
+
+def test_lifestyle_truncates_only_past_wecom_bytes():
+    """自用截短只为企微 2048 字节。不能把客户指向一个不存在的顾问。"""
+    long = "甲" * 800
+    assert len(long.encode("utf-8")) > 2048
     d = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="lifestyle",
         alerts=[], reply=long)
     assert d.mode == "send"
-    assert len(d.client_reply) < 320
+    assert len(d.client_reply.encode("utf-8")) <= 2048
     assert "想细聊可以接着问我" in d.client_reply
     assert "顾问" not in d.client_reply
     assert "可再问顾问" not in d.client_reply
-    assert len(d.draft_text) == 400
+    assert len(d.draft_text) == 800
 
 
 def test_lifestyle_truncates_long_reply_for_bound_advisor():
-    long = "甲" * 400
+    long = "甲" * 800
     d = decide_client_send(
         gate_action="allow", intent="qa", qa_subtype="lifestyle",
         alerts=[], reply=long, service_mode="advisor_bound",
         advisor_userid="adv_1")
     assert d.mode == "send"
+    assert len(d.client_reply.encode("utf-8")) <= 2048
     assert "可再问顾问" in d.client_reply
     assert "想细聊可以接着问我" not in d.client_reply
-    assert len(d.draft_text) == 400
+    assert len(d.draft_text) == 800
 
 
 def test_input_sends_ack():

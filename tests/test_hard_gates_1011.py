@@ -697,7 +697,7 @@ def test_bound_palpitation_and_stomachache_hold(monkeypatch):
 
 def test_no_forced_goal_question():
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.23" in prompt.splitlines()[0]
+    assert "v1.1.24" in prompt.splitlines()[0]
     assert "改正在执行的方案" in prompt
     assert "读数持续变差" in prompt
     assert "坚持不下去了" in prompt

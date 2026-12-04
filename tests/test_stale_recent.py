@@ -337,7 +337,9 @@ def test_t5_asked_plan_includes_last_adherence_not_continuous_claim():
 
 
 def test_t6_composer_off_keeps_previous_chat_path(monkeypatch):
-    """关终审时仍走原来的闲聊挡回。空窗事实在健康上下文里，不靠关开关来修。"""
+    """关终审时不调用终审。只点了未问方案名的草稿不会发出去。
+    空窗天数在健康上下文里，不靠开关来修。
+    """
     monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
 
     def _boom(payload):
