@@ -81,6 +81,46 @@ def test_friend_compare_utterance_is_lab_overall_not_body_comp():
     assert lab_compare_intent_in_lines(["不用了", "对比这两份体检报告"])
 
 
+def test_degree_adverb_bijiao_is_not_lab_compare():
+    """比较深/比较高是程度副词，不是体检对照。"""
+    skin = "如果法令纹比较深有什么好的方法处理吗？不要医美"
+    assert not is_sticky_lab_compare_ask(skin)
+    assert not is_lab_report_compare_ask(skin)
+    assert not is_lab_report_compare_ask(skin, report_context=True)
+    assert not is_lab_report_overall_ask(skin)
+    assert not is_lab_report_overall_ask(skin, report_context=True)
+
+    glucose = "血糖比较高"
+    assert not is_sticky_lab_compare_ask(glucose)
+    assert not is_lab_report_compare_ask(glucose)
+    assert not is_lab_report_compare_ask(glucose, report_context=True)
+    assert not is_lab_report_overall_ask(glucose)
+    assert not is_lab_report_overall_ask(glucose, report_context=True)
+
+    for adverb in ("比较深", "比较高", "比较多", "比较明显", "比较好"):
+        assert not is_sticky_lab_compare_ask(adverb)
+        assert not is_lab_report_compare_ask(adverb)
+        assert not is_lab_report_compare_ask(adverb, report_context=True)
+        assert not is_lab_report_overall_ask(adverb, report_context=True)
+
+    assert is_lab_report_compare_ask("比较一下这两份体检报告")
+    assert is_lab_report_overall_ask("比较一下这两份体检报告")
+    assert is_sticky_lab_compare_ask("比较一下这两份体检报告")
+    assert is_lab_report_compare_ask("对比这两份体检报告")
+    assert is_lab_report_overall_ask("对比这两份体检报告")
+    assert is_lab_report_compare_ask("帮我比较这两份报告")
+    assert is_sticky_lab_compare_ask("帮我比较这两份报告")
+    assert is_sticky_lab_compare_ask("比较一下")
+    assert is_sticky_lab_compare_ask("比较下")
+    assert is_sticky_lab_compare_ask("比较这两份")
+    assert is_sticky_lab_compare_ask("做个比较")
+    assert is_lab_report_compare_ask("两份报告比较一下")
+    assert not is_sticky_lab_compare_ask("比较好")
+    assert not is_sticky_lab_compare_ask("对比曲线")
+    assert not is_lab_report_compare_ask("对比曲线", report_context=True)
+    assert not is_lab_report_overall_ask("对比曲线", report_context=True)
+
+
 def test_one_period_states_the_date_and_does_not_invent_another():
     body = format_lab_period_compare([{
         "exam_date": "2026-10-12",
@@ -417,3 +457,48 @@ def test_full_slots_friend_choice_is_full_not_never_supported(monkeypatch):
         assert word not in compared, word
     assert (kf, user) in pipe._pending_report_identity
     assert _outs(user)[-1].gate_action == "lab_report_overall"
+
+
+def test_skincare_degree_adverb_does_not_ask_which_relative(monkeypatch):
+    """2026-12-07：法令纹比较深。名下已有两位亲属的体检，仍走问答，不问对照哪一位。"""
+    from persistence import db
+    from persistence.repositories import DraftRepository
+    from shared.constants import service_messages as sm
+
+    workdir = _setup(monkeypatch, "t_skin_bijiao_")
+    user, kf = "u_skin", "kf1"
+    _consent(user, kf)
+    glucose = {
+        "name": "葡萄糖", "type": "blood_glucose", "value": 5.6,
+        "unit": "mmol/L", "flag": "", "ref_range": "3.9-6.1",
+    }
+    _file_relative_report(
+        user, kf, name="张斌", exam_date="2026-09-01", metrics=[glucose])
+    _file_relative_report(
+        user, kf, name="李华", exam_date="2026-10-12", metrics=[glucose])
+    skin = "如果法令纹比较深有什么好的方法处理吗？不要医美"
+    canned = "您名下有不止一位亲属"
+    pipe = _pipe(workdir)
+
+    # 草稿还在：有报告上下文。程度副词也不能进整体分析。
+    with_draft = pipe._reply([skin], kf, user, "skin-ctx")
+    assert canned not in with_draft
+    assert "要对照哪一位" not in with_draft
+    assert with_draft == sm.LLM_TEMP_UNAVAILABLE
+    assert _outs(user)[-1].gate_action == "llm_unavailable"
+
+    session = db.get_session()
+    try:
+        DraftRepository(session).clear_draft(user)
+    finally:
+        session.close()
+
+    # 与线上一致：挂起为空、没有图、没有报告上下文。库里两位亲属也不拦这句话。
+    bare = pipe._reply([skin], kf, user, "skin-bare")
+    assert canned not in bare
+    assert "要对照哪一位" not in bare
+    assert bare == sm.LLM_TEMP_UNAVAILABLE
+    outs = _outs(user)
+    assert [row.gate_action for row in outs] == [
+        "llm_unavailable", "llm_unavailable"]
+    assert "lab_report_overall" not in [row.gate_action for row in outs]
