@@ -203,7 +203,7 @@ def test_similar_clear_meals_and_non_meals():
 
 def test_prompt_treats_clear_meal_as_diet_input():
     prompt = Path("ai_platform/understand/prompt_v1.1.md").read_text(encoding="utf-8")
-    assert "v1.1.24" in prompt.splitlines()[0]
+    assert "v1.1.25" in prompt.splitlines()[0]
     assert UTTERANCE in prompt
     assert "不要问是记饮食、运动还是身体指标" in prompt
 

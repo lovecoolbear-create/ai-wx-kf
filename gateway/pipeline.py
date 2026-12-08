@@ -38,7 +38,7 @@ from shared.utils.adherence import (
     PENDING_NAMESPACE, PENDING_TTL_SECONDS,
     adherence_for_plan_context, adherence_receipt, adherence_record_at,
     adherence_span_receipt, adherence_subject_name,
-    dated_checkin_plan, food_diet_item,
+    dated_checkin_plan, food_diet_item, plan_checkin_reply_only,
     infer_skipped_meal, is_adherence_topic_change, is_meal_history,
     is_meal_skip_report, pending_checkin, reply_covers_day_facts,
     statement_checkin, window_day_checkins,
@@ -2807,6 +2807,32 @@ class KfPipeline:
             wrote = True
         return wrote
 
+    def _drop_invented_meal_for_plan_reply(
+            self, result, src: str, names, title: str, *,
+            window_open: bool) -> None:
+        """整句是方案打卡时，丢掉模型编出来的一餐。
+
+        「我昨天没吃」没有餐次，模型仍可能写成未吃晚餐。用药句不动。
+        """
+        from shared.constants.redlines import (
+            asks_about_drug, is_medication_checkin,
+        )
+        if result is None or getattr(result, "output", None) is None:
+            return
+        if asks_about_drug(src) or is_medication_checkin(src):
+            return
+        if not plan_checkin_reply_only(
+                src, names, title, window_open=window_open):
+            return
+        output = result.output
+        ex = output.extracted_data
+        if ex is not None and ex.diet:
+            logger.info("方案打卡答复不记饮食")
+            ex.diet = []
+        output.meal_action = None
+        if getattr(output, "reply_lock", None) == "meal_critique":
+            output.reply_lock = None
+
     def _apply_adherence_window(
             self, result, src: str, open_kfid: str, external_userid: str,
             plan, plan_names, redline_now: str | None) -> str:
@@ -2843,6 +2869,10 @@ class KfPipeline:
         if not subject_is_self(src):
             ex.adherence = None
             return ""
+        # 整句是方案打卡（含「我昨天没吃」、点名鱼油的更正）时，模型编的一餐丢掉。
+        # 并餐若已经写进库，这里清不掉，所以 _reply 在并餐之前也会调一次。
+        self._drop_invented_meal_for_plan_reply(
+            result, src, names, title, window_open=pending_open)
         # 说清的一餐已在 _fill_stated_meal 拆成多条食物。这里再抽会把
         # 「一个苹果和一瓶酸奶」整段再记一条。
         from shared.utils.meal_utterance import infer_stated_meal
@@ -2867,41 +2897,61 @@ class KfPipeline:
                 self._pending_plan_adherence.pop(key, None)
             return ""
 
+        def _bind_checkin_days(days) -> bool:
+            """短确认落成依从。写了昨天/前天的，记到对应日历日。"""
+            if not days:
+                return False
+            todayish = [item for item in days if item.offset in (None, 0)]
+            ex.adherence = (
+                todayish[-1].status if todayish else days[-1].status)
+            day_plan = dated_checkin_plan(days)
+            if day_plan:
+                self._adh_dated_plan = day_plan
+                logger.info(
+                    "跨日打卡 %s -> %s",
+                    [(item.offset, item.status.value) for item in day_plan],
+                    external_userid[:8])
+            # 模型常把短确认当成含糊闲聊并标澄清；已经认定是打卡，
+            # 清掉澄清标记，避免闸门再问「记饮食还是运动」。
+            result.output.clarification_needed = False
+            result.output.clarification_question = None
+            if result.output.intent in (Intent.CHAT, Intent.QA):
+                result.output.intent = Intent.INPUT
+                result.output.qa_subtype = None
+            return True
+
         checkin = False
         if pending_open:
-            # 窗开着才认「昨天的没吃 / 今天的吃了」。同一句里的两天都要留下，
+            # 窗开着才认没点补剂名的「昨天没吃 / 今天吃了」。同一句里的两天都要留下，
             # 不能因为后半句对上了「今天吃了」就丢掉「昨天没吃」。
             days = window_day_checkins(src, names, title)
-            day_plan = dated_checkin_plan(days)
             if days:
-                todayish = [item for item in days if item.offset in (None, 0)]
-                ex.adherence = (
-                    todayish[-1].status if todayish else days[-1].status)
-                checkin = True
-                if day_plan:
-                    self._adh_dated_plan = day_plan
-                    logger.info(
-                        "跨日打卡 %s -> %s",
-                        [(item.offset, item.status.value) for item in day_plan],
-                        external_userid[:8])
+                checkin = _bind_checkin_days(days)
             else:
                 signal = pending_checkin(src, names, title)
                 ex.adherence = signal
                 checkin = signal is not None
-            if checkin:
-                # 模型常把短确认当成含糊闲聊并标澄清；窗内已经认定，
-                # 清掉澄清标记，避免闸门再问「记饮食还是运动」。
-                result.output.clarification_needed = False
-                result.output.clarification_question = None
-                if result.output.intent in (Intent.CHAT, Intent.QA):
-                    result.output.intent = Intent.INPUT
-                    result.output.qa_subtype = None
+                if checkin:
+                    result.output.clarification_needed = False
+                    result.output.clarification_question = None
+                    if result.output.intent in (Intent.CHAT, Intent.QA):
+                        result.output.intent = Intent.INPUT
+                        result.output.qa_subtype = None
         elif adherence_for_plan_context(src, names, title) is not None:
-            guessed = adherence_for_plan_context(src, names, title)
-            ex.adherence = guessed
-            checkin = guessed is not None
-            if guessed is not None and result.output.intent == Intent.CHAT:
-                result.output.intent = Intent.INPUT
+            # 窗已关，但句里点了补剂并写了哪一天：「我是说昨天没吃鱼油」记昨天，不记今天。
+            days = window_day_checkins(src, names, title)
+            if dated_checkin_plan(days):
+                checkin = _bind_checkin_days(days)
+            else:
+                guessed = adherence_for_plan_context(src, names, title)
+                ex.adherence = guessed
+                checkin = guessed is not None
+                if checkin:
+                    result.output.clarification_needed = False
+                    result.output.clarification_question = None
+                    if result.output.intent in (Intent.CHAT, Intent.QA):
+                        result.output.intent = Intent.INPUT
+                        result.output.qa_subtype = None
         elif plan is None and statement_checkin(src) is not None and food is None:
             # 无方案的短确认仍走 NO_PLAN，不在这里写成打卡
             if ex.adherence is None:
@@ -3442,6 +3492,14 @@ class KfPipeline:
                            gate_action="photo_diet_third_party")
                 logger.info("他人餐食只点评不记账 -> %s", external_userid[:8])
                 return reply
+            # 方案打卡的短答复先丢掉模型编的一餐，避免并进 open_meal 或另开晚餐。
+            # 跳餐、说清吃了什么、没有打卡上下文时不在这里改。
+            if not redline_now:
+                self._drop_invented_meal_for_plan_reply(
+                    result, user_text_only(texts) or text, plan_names,
+                    (getattr(_pl, "title", None) or "") if _pl else "",
+                    window_open=self._pending_plan_adherence.get(key) is not None,
+                )
             # 模型没抽出饮食时，说清「吃了什么」仍是一餐。问句和「再加」不在这里硬改。
             # 能并进 open_meal 才标 append，窗口和记录仍由后面的代码复核。
             self._fill_stated_meal(
