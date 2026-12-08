@@ -53,7 +53,7 @@ def _deliver(user_text: str, output: UnderstandingOutput, *, health=None) -> str
 
 
 def test_prompt_drops_expression_locks_and_keeps_redlines():
-    assert "v1.1.24" in PROMPT.splitlines()[0]
+    assert "v1.1.25" in PROMPT.splitlines()[0]
     for gone in (
         "草拟一句",
         "想让人继续聊下去",

@@ -5,6 +5,7 @@
 自由叙述的「今天没吃晚饭/早饭」是饮食事实。只有短确认（吃了/没吃）
 或明确补剂/方案语境，才推断 adherence。
 打卡窗开着时，短确认可以带「的」，也可以带昨天/前天/今天。
+点名补剂的更正（「我是说昨天没吃鱼油」）即使窗已关，也按说出的那一天记依从。
 同一句里点了两天就各记各的日历日，不能只留今天或只留催办日。
 """
 from __future__ import annotations
@@ -252,6 +253,10 @@ _SHORT_NO_WINDOW = re.compile(
     r"没有吃|忘了吃|还没吃|没吃过|没按时吃|没按时|未吃|没吃)"
     r"(?:了|啦|啊|呀|哦|噢)?[!！。.~…\s]*$"
 )
+# 更正口气。整句或子句开头，后面仍是短确认才算打卡。
+_CLARIFY_PREFIX = re.compile(
+    r"^(?:我是说|我说的是|我的意思是|意思是|就是说)"
+)
 _DAY_OFFSET = {
     "前天": -2,
     "昨天": -1,
@@ -488,10 +493,42 @@ def _collapse_day_checkins(found: list[DayCheckin]) -> list[DayCheckin]:
     return [by_offset[key] for key in order]
 
 
-def window_day_checkins(text: str, plan_names=(), plan_title: str = "") -> list[DayCheckin]:
-    """打卡窗内按子句拆短确认。带不带「的」都认，昨天和今天各算各的。
+def _normalize_checkin_clause(clause: str, names: list[str]) -> str:
+    """去掉更正前缀、方案名和补剂词，留下「昨天没吃」这种短确认。"""
+    text = (clause or "").strip()
+    text = _CLARIFY_PREFIX.sub("", text, count=1).strip()
+    text = _strip_plan_names(text, names).strip()
+    text = _SUPPLEMENT_WORD.sub("", text).strip()
+    return text.strip(" ，,、的。.!！~～…")
 
-    窗外不要用这个结果落库。没开窗时「昨天的没吃」仍可能是在说吃饭。
+
+def _clause_checkin(clause: str, names: list[str]) -> Optional[DayCheckin]:
+    """一个子句是不是短确认。更正前缀和补剂名先剥掉。吃了别的食物不算。"""
+    text = (clause or "").strip()
+    if not text or _ate_object(text):
+        return None
+    hit = _match_window_clause(text)
+    if hit is not None:
+        return hit
+    normalized = _normalize_checkin_clause(text, names)
+    if not normalized or normalized == text or _ate_object(normalized):
+        return None
+    return _match_window_clause(normalized)
+
+
+def _clarify_lead_only(clause: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:我是说|我说的是|我的意思是|意思是|就是说)[!！。.~…\s]*",
+        (clause or "").strip(),
+    ))
+
+
+def window_day_checkins(text: str, plan_names=(), plan_title: str = "") -> list[DayCheckin]:
+    """按子句拆短确认。带不带「的」都认，昨天和今天各算各的。
+
+    「我是说昨天没吃鱼油」先去掉更正前缀和补剂名，再认昨天没吃。
+    没开打卡窗时，调用方只能在句里点了补剂或方案名时用这个结果落库。
+    「昨天的没吃」单独出现仍可能是在说吃饭。
     """
     if not text or not str(text).strip():
         return []
@@ -500,13 +537,7 @@ def window_day_checkins(text: str, plan_names=(), plan_title: str = "") -> list[
     names = _context_names(plan_names, plan_title)
     found: list[DayCheckin] = []
     for clause in _split_clauses(text):
-        if _ate_object(clause):
-            continue
-        hit = _match_window_clause(clause)
-        if hit is None and names:
-            stripped = _strip_plan_names(clause, names)
-            if stripped and stripped != clause.strip() and not _ate_object(stripped):
-                hit = _match_window_clause(stripped)
+        hit = _clause_checkin(clause, names)
         if hit is not None:
             found.append(hit)
     return _collapse_day_checkins(found)
@@ -636,6 +667,46 @@ def adherence_for_plan_context(
     if ate_food_item(text, plan_names, plan_title):
         return None
     return _infer_markers(text.strip())
+
+
+def _only_checkin_clauses(text: str, plan_names=(), plan_title: str = "") -> bool:
+    """每个子句都是短确认，或只是「我是说」这种更正前缀。多出来的话不算。"""
+    names = _context_names(plan_names, plan_title)
+    saw = False
+    for clause in _split_clauses(text):
+        if _clarify_lead_only(clause):
+            continue
+        if _clause_checkin(clause, names) is None:
+            return False
+        saw = True
+    return saw
+
+
+def plan_checkin_reply_only(
+        text: str, plan_names=(), plan_title: str = "", *,
+        window_open: bool = False) -> bool:
+    """整句是在答方案打卡，不是在报一餐。
+
+    窗开着：短确认（没吃 / 未吃 / 我昨天没吃）算。
+    窗关着：必须点了补剂或方案名，并且能看出吃了还是没吃。
+    点了餐次、说了食物、跳了某一餐、带了指标，都不算。模型据此编出的饮食要丢掉。
+    """
+    if not text or not str(text).strip():
+        return False
+    if is_meal_history(text) or is_meal_skip_report(text):
+        return False
+    if ate_food_item(text, plan_names, plan_title):
+        return False
+    if re.search(_MEAL_NOUN, text) or _METRIC_TOPIC.search(text):
+        return False
+    from shared.utils.meal_utterance import infer_stated_meal
+    if infer_stated_meal(text) is not None:
+        return False
+    if not _only_checkin_clauses(text, plan_names, plan_title):
+        return False
+    if window_open:
+        return True
+    return has_supplement_or_plan_context(text, plan_names, plan_title)
 
 
 def is_adherence_topic_change(

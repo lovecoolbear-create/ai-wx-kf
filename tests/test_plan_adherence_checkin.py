@@ -26,15 +26,17 @@ from persistence.repositories import (
 )
 from shared.constants import service_messages as sm
 from shared.schemas.understanding import (
-    AdherenceStatus, ExtractedData, Intent, UnderstandingOutput,
+    AdherenceStatus, DietItem, ExtractedData, Intent, Meal, UnderstandingOutput,
 )
 from shared.utils.adherence import (
     ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY,
     PENDING_NAMESPACE, PENDING_TTL_SECONDS, WINDOW_CUE,
     adherence_menu_clicks, adherence_menu_head, adherence_receipt,
     adherence_span_receipt, adherence_subject_name, ate_food_item,
-    infer_adherence, pending_checkin, statement_checkin, window_day_checkins,
+    infer_adherence, pending_checkin, plan_checkin_reply_only,
+    statement_checkin, window_day_checkins,
 )
+from shared.utils.clarify_followup import is_meal_annotation
 from workbench.routes import create_workbench_router
 
 KF = "kf_adh_menu"
@@ -778,4 +780,149 @@ def test_skip_meal_and_diet_history_not_checkin_inside_window(monkeypatch):
     assert _adh(_records()) == []
     assert "鱼油未吃" not in reply
     assert sm.NO_PLAN_GUIDE not in reply
+
+
+def _invented_dinner():
+    """线上：模型把没点餐次的「没吃」写成未吃晚餐。"""
+    return UnderstandingOutput(
+        intent=Intent.INPUT,
+        extracted_data=ExtractedData(diet=[DietItem(
+            item="未吃晚餐", amount_text="未吃", meal=Meal.DINNER)]),
+        draft_reply="记下了您昨天没吃晚餐。",
+    )
+
+
+def _age_open_window(hours_ago: int = 16):
+    """打卡窗仍开着，但已经过了一夜（仍在 24h 内）。"""
+    s = db.get_session()
+    try:
+        row = s.get(PendingState, (PENDING_NAMESPACE, KF, USER))
+        assert row is not None
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        row.updated_at = now - timedelta(hours=hours_ago)
+        row.expires_at = now + timedelta(hours=24 - hours_ago)
+        s.commit()
+    finally:
+        s.close()
+
+
+def _diet_rows(rows):
+    return [row for row in rows if row.diet]
+
+
+def test_clarify_prefix_and_named_supplement_keep_the_day():
+    """「我是说昨天没吃鱼油」是昨天的未吃，不是这餐备注。"""
+    text = "我是说昨天没吃鱼油……"
+    assert is_meal_annotation(text) is False
+    assert is_meal_annotation("加了蛋白粉") is True
+    assert is_meal_annotation("鱼油") is True
+    assert window_day_checkins(text, ["鱼油"])[0].offset == -1
+    assert window_day_checkins(text, ["鱼油"])[0].status == AdherenceStatus.NO
+    assert window_day_checkins("没吃")[0].offset is None
+    assert window_day_checkins("未吃")[0].status == AdherenceStatus.NO
+    assert plan_checkin_reply_only("我昨天没吃", window_open=True)
+    assert not plan_checkin_reply_only("我昨天没吃", window_open=False)
+    assert plan_checkin_reply_only(text, ["鱼油"], window_open=False)
+    assert not plan_checkin_reply_only("我昨天没吃晚饭", window_open=True)
+    assert not plan_checkin_reply_only("中午吃了牛肉面", window_open=True)
+
+
+def test_late_yesterday_miss_is_plan_not_invented_dinner(monkeypatch):
+    """次日仍在 24h 窗内：「我昨天没吃」记昨天鱼油未吃，不记晚餐。"""
+    pipe, _stub, _kf = _setup(monkeypatch, _invented_dinner())
+    _open_window(pipe)
+    _age_open_window(16)
+    reply = _reply(pipe, "我昨天没吃", "late-yesterday")
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    rows = _records()
+    assert _adh_by_day(rows) == {today - timedelta(days=1): "no"}
+    assert _diet_rows(rows) == []
+    assert reply == "已记下：昨天鱼油未吃"
+    assert "晚餐" not in reply
+    assert pipe._pending_plan_adherence.get((KF, USER)) is None
+
+
+def test_bare_miss_inside_window_is_not_dinner(monkeypatch):
+    """窗内「没吃 / 未吃」即使用模型写成没吃晚餐，也只记今天的方案未吃。"""
+    for text, msgid in (("没吃", "bare-no"), ("未吃", "bare-not")):
+        pipe, _stub, _kf = _setup(monkeypatch, _invented_dinner())
+        _open_window(pipe)
+        reply = _reply(pipe, text, msgid)
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        rows = _records()
+        assert _adh_by_day(rows) == {today: "no"}, text
+        assert _diet_rows(rows) == [], text
+        assert reply == "已记下：今天鱼油未吃", text
+        assert "晚餐" not in reply
+
+
+def test_fish_oil_clarification_after_wrong_meal_is_plan(monkeypatch):
+    """错记成晚餐之后，点名鱼油的更正改记方案，不走 meal_annotation。"""
+    pipe, stub, _kf = _setup(monkeypatch, _invented_dinner())
+    s = db.get_session()
+    try:
+        profile = ClientRepository(s).get_or_create(USER, KF)
+        RecordRepository(s).save_input(
+            client_id=profile.id,
+            raw_text="我昨天没吃",
+            extracted=ExtractedData(diet=[DietItem(
+                item="未吃晚餐", amount_text="未吃", meal=Meal.DINNER)]),
+            normalized_metrics=[],
+            confidence=0.9,
+            msgid="wrong-dinner",
+        )
+        from persistence.repositories import MessageLogRepository
+        MessageLogRepository(s).log(
+            KF, USER, "out", "记下了您昨天没吃晚餐。", gate_action="allow")
+    finally:
+        s.close()
+    reply = _reply(pipe, "我是说昨天没吃鱼油……", "clarify-oil")
+    assert stub.calls == 1
+    assert "不另开一条" not in reply
+    assert "这餐按" not in reply
+    assert reply == "已记下：昨天鱼油未吃"
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    rows = _records()
+    assert _adh_by_day(rows) == {today - timedelta(days=1): "no"}
+    diets = _diet_rows(rows)
+    assert len(diets) == 1
+    assert diets[0].diet[0].get("amount_text") == "未吃"
+    assert "鱼油" not in (diets[0].diet[0].get("amount_text") or "")
+
+
+def test_genuine_meal_without_checkin_window_still_logs(monkeypatch):
+    """没有打卡窗时，跳餐和说清的一餐仍记饮食，不改成鱼油依从。"""
+    skip = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="晚饭空着的话，可以先垫一点。",
+    )
+    pipe, _stub, _kf = _setup(monkeypatch, skip)
+    reply = _reply(pipe, "我今天没吃晚饭……", "real-skip")
+    assert _adh(_records()) == []
+    assert any(
+        "未吃" in (item.get("item") or "")
+        for row in _records() for item in (row.diet or []))
+    assert "鱼油未吃" not in reply
+
+    stated = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="",
+    )
+    pipe, _stub, _kf = _setup(monkeypatch, stated)
+    reply = _reply(pipe, "中午吃了牛肉面", "real-lunch")
+    assert _adh(_records()) == []
+    assert any(
+        "牛肉面" in (item.get("item") or "")
+        for row in _records() for item in (row.diet or []))
+    assert "鱼油" not in reply
+
+
+def test_bare_yesterday_without_window_is_not_forced_to_plan(monkeypatch):
+    """窗外、又没点补剂名：「我昨天没吃」不按鱼油落库。"""
+    pipe, _stub, _kf = _setup(monkeypatch, _invented_dinner())
+    reply = _reply(pipe, "我昨天没吃", "no-window-yesterday")
+    assert _adh(_records()) == []
+    assert "鱼油" not in reply
 

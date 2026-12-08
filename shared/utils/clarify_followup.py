@@ -196,7 +196,10 @@ def is_meal_portion_note(user_text: str) -> bool:
 
 
 def is_meal_annotation(user_text: str) -> bool:
-    """分量或补剂备注。应写回最近一餐，不能再开一条饮食把统计翻倍。"""
+    """分量或补剂备注。应写回最近一餐，不能再开一条饮食把统计翻倍。
+
+    点名补剂并说吃了/没吃（「我是说昨天没吃鱼油」）是方案依从，不是这餐的备注。
+    """
     if is_meal_portion_note(user_text):
         return True
     t = (user_text or "").strip()
@@ -204,7 +207,12 @@ def is_meal_annotation(user_text: str) -> bool:
         return False
     if re.search(r"(怎么样|为什么|怎么办|吗|？|\?|分析|不是|其实)", t):
         return False
-    return bool(_SUPPLEMENT_NOTE.search(t))
+    if not _SUPPLEMENT_NOTE.search(t):
+        return False
+    from shared.utils.adherence import adherence_for_plan_context
+    if adherence_for_plan_context(t) is not None:
+        return False
+    return True
 
 
 _MEAL_DEIXIS = re.compile(
