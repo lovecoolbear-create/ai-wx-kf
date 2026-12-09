@@ -462,13 +462,15 @@ def test_full_slots_friend_choice_is_full_not_never_supported(monkeypatch):
     assert (kf, user) in pipe._pending_report_identity
 
     compared = pipe._reply(["帮我做下对比"], kf, user, "full-compare")
-    assert "目前只识别到一份" in compared
-    assert "2026-10-12" in compared
-    assert "9.09" in compared
+    assert "这份报告上的信息" in compared
+    assert "对不上" in compared
+    assert "目前只识别到一份" not in compared
+    assert "9.09" not in compared
+    assert "按同名项目对照" not in compared
     for word in _BANNED:
         assert word not in compared, word
     assert (kf, user) in pipe._pending_report_identity
-    assert _outs(user)[-1].gate_action == "lab_report_overall"
+    assert _outs(user)[-1].gate_action == "report_identity_hold"
 
 
 def test_skincare_degree_adverb_does_not_ask_which_relative(monkeypatch):

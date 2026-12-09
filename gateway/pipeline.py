@@ -3191,7 +3191,8 @@ class KfPipeline:
         """客户这一轮的回复。
 
         顺序：危急/模糊读数/家人读数 → 看不懂的化验图 → 已经问出去的确认
-        （身份、体成分是谁、记不记、覆盖还是新增、曲线续接、取消对照）
+        （身份是/不是与三选一、身份还没选定就说对照、空身份对照、体成分是谁、
+        记不记、覆盖还是新增、曲线续接、取消对照）
         → 理解层 → 模型意图对得上时才用代码事实（对照、查记录、曲线、方案、餐注）
         → 安全闸门 → 落库。
         """
@@ -3328,9 +3329,16 @@ class KfPipeline:
                         open_kfid, external_userid, "out", reply,
                         gate_action="report_identity_soft_no")
                     return reply
+                # 身份还没选定就说对照：先认人，不进模型。
+                # 模型把这句标成闲聊、问答或解析失败，也不能拿别人的化验出表。
+                # 无关短句仍进理解层，不在这里重问身份。空身份走上面那一支。
+                if choice is None and is_lab_report_compare_ask(
+                        user_line or text, report_context=True):
+                    return self._hold_identity_instead_of_compare(
+                        session, open_kfid, external_userid, pending_ri,
+                        user_text=user_line or text)
                 if choice is None:
                     # 没选身份：挂起留着，续期，先交给理解层。
-                    # 对照、整体分析、短句都不再在模型之前截走。
                     self._pending_report_identity[key] = pending_ri
                     logger.info(
                         "报告身份挂起保留(先理解) -> %s", external_userid[:8])

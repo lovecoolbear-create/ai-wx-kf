@@ -247,6 +247,115 @@ def test_pending_identity_no_still_answers_before_the_model(monkeypatch):
     assert (KF, USER) in pipe._pending_report_identity
 
 
+def _mismatch_pending(pipe):
+    pipe._pending_report_identity[(KF, USER)] = {
+        "payload": {
+            "doc_kind": "lab_report",
+            "patient_name": "张斌",
+            "age": 70,
+            "gender": "男",
+            "exam_date": "2026-10-12",
+            "metrics": [{
+                "name": "葡萄糖", "type": "blood_glucose",
+                "value": 9.09, "unit": "mmol/L",
+            }],
+            "summary": "生化",
+        },
+        "mismatch": {
+            "profile_age": 45,
+            "profile_gender": "男",
+            "report_age": 70,
+            "report_gender": "男",
+            "report_name": "张斌",
+            "reasons": ["年龄不符"],
+        },
+    }
+
+
+def test_mismatch_pending_compare_asks_who_before_chat_model(monkeypatch):
+    """身份还没选定，下一句是对照。闲聊模型也不得把报告说成本人的。"""
+    out = UnderstandingOutput(
+        intent=Intent.CHAT, extracted_data=ExtractedData(),
+        draft_reply="不该进模型，这是您本人的报告。",
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    _mismatch_pending(pipe)
+    reply = pipe._reply(["帮我比较这两份体检报告"], KF, USER, "cmp-chat")
+    assert stub.calls == 0
+    assert "不该进模型" not in reply
+    assert "本人的报告" not in reply
+    assert "这份报告上的信息" in reply
+    assert "对不上" in reply
+    assert "目前只识别到一份" not in reply
+    assert "按同名项目对照" not in reply
+    assert "9.09" not in reply
+    assert (KF, USER) in pipe._pending_report_identity
+
+
+def test_mismatch_pending_bare_compare_asks_who_before_qa_model(monkeypatch):
+    """「对比」同样先认人。问答模型的草稿不能发出去。"""
+    out = UnderstandingOutput(
+        intent=Intent.QA, qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="理解层先看过。已按您本人整理两期。",
+        risk_flags=["NONE"],
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    _mismatch_pending(pipe)
+    reply = pipe._reply(["对比"], KF, USER, "cmp-qa")
+    assert stub.calls == 0
+    assert "理解层先看过" not in reply
+    assert "已按您本人" not in reply
+    assert "这份报告上的信息" in reply
+    assert "对不上" in reply
+    assert "目前只识别到一份" not in reply
+    assert "按同名项目对照" not in reply
+    assert (KF, USER) in pipe._pending_report_identity
+
+
+def test_mismatch_pending_short_chat_still_reaches_understanding(monkeypatch):
+    """身份挂着时，无关短句不重问身份。"""
+    draft = "在的，你说。"
+    out = UnderstandingOutput(
+        intent=Intent.CHAT, extracted_data=ExtractedData(),
+        draft_reply=draft, risk_flags=["NONE"],
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    _mismatch_pending(pipe)
+    reply = pipe._reply(["哈哈"], KF, USER, "hi")
+    assert stub.calls == 1
+    assert reply == draft
+    assert "对不上" not in reply
+    assert (KF, USER) in pipe._pending_report_identity
+
+
+def test_empty_identity_compare_still_asks_who_before_the_model(monkeypatch):
+    out = UnderstandingOutput(
+        intent=Intent.QA, qa_subtype="lifestyle",
+        extracted_data=ExtractedData(),
+        draft_reply="理解层先看过。这是您本人的。",
+        risk_flags=["NONE"],
+    )
+    pipe, stub = _pipe(monkeypatch, out)
+    pipe._pending_report_identity[(KF, USER)] = {
+        "reason": "empty_identity",
+        "mode": "ask",
+        "who": "",
+        "payload": {
+            "doc_kind": "lab_report", "exam_date": "2026-10-12",
+            "metrics": [{"name": "葡萄糖", "value": 5.1}],
+        },
+        "mismatch": {"reasons": ["化验单没有姓名、年龄和性别"]},
+    }
+    reply = pipe._reply(["对比"], KF, USER, "empty-cmp")
+    assert stub.calls == 0
+    assert reply == sm.LAB_EMPTY_WHO_RETRY
+    assert "理解层先看过" not in reply
+    assert "本人" not in reply
+    assert "目前只识别到一份" not in reply
+    assert pipe._pending_report_identity[(KF, USER)]["reason"] == "empty_identity"
+
+
 def test_pending_diet_confirm_still_logs_without_the_model(monkeypatch):
     out = UnderstandingOutput(
         intent=Intent.CHAT, extracted_data=ExtractedData(),
