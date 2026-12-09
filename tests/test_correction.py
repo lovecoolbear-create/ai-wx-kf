@@ -61,9 +61,13 @@ class FakeKf:
 
 
 class ChatUnderstander:
+    """理解层先看。模型把改数认成记录后，代码再改库。"""
+
     def understand(self, message_batch, client_context, session_summary=""):
         return UnderstandResult(
-            output=UnderstandingOutput(intent="chat", extracted_data=ExtractedData()),
+            output=UnderstandingOutput(
+                intent="input", extracted_data=ExtractedData(),
+                draft_reply="", risk_flags=["NONE"]),
             parse_error=False, model="stub", raw="")
 
 

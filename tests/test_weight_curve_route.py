@@ -34,10 +34,19 @@ CST = timezone(timedelta(hours=8))
 
 
 class BoomUnderstander:
-    """曲线和化验短路都不该进理解层。"""
+    """曲线先经过理解层。模型认成问答后，链接和点数仍由代码出。"""
 
     def understand(self, message_batch, client_context, session_summary=""):
-        raise AssertionError("这条不该进模型")
+        from ai_platform.understand.understander import UnderstandResult
+        from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+        return UnderstandResult(
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+                risk_flags=["NONE"],
+            ),
+            parse_error=False, model="stub", raw="")
 
 
 class FakeKf:

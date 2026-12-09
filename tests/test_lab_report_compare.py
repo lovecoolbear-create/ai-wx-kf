@@ -183,8 +183,20 @@ def _setup(monkeypatch, prefix: str):
 
 
 def _pipe(workdir):
-    from ai_platform.understand.understander import Understander
+    from ai_platform.understand.understander import UnderstandResult
     from gateway.pipeline import CursorStore, KfPipeline
+    from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+
+    class _Qa:
+        def understand(self, *args, **kwargs):
+            return UnderstandResult(
+                output=UnderstandingOutput(
+                    intent="qa", qa_subtype="lifestyle",
+                    extracted_data=ExtractedData(),
+                    draft_reply="理解层先看过。法令纹可以从护肤习惯上看。",
+                    risk_flags=["NONE"],
+                ),
+                parse_error=False, model="stub", raw="")
 
     class _Kf:
         def __init__(self):
@@ -198,7 +210,7 @@ def _pipe(workdir):
             return {"errcode": 0}
 
     pipe = KfPipeline(
-        kf=_Kf(), understander=Understander(api_key=""),
+        kf=_Kf(), understander=_Qa(),
         cursor_store=CursorStore(Path(workdir) / "c.json"))
     return pipe
 
@@ -484,8 +496,8 @@ def test_skincare_degree_adverb_does_not_ask_which_relative(monkeypatch):
     with_draft = pipe._reply([skin], kf, user, "skin-ctx")
     assert canned not in with_draft
     assert "要对照哪一位" not in with_draft
-    assert with_draft == sm.LLM_TEMP_UNAVAILABLE
-    assert _outs(user)[-1].gate_action == "llm_unavailable"
+    assert "法令纹" in with_draft
+    assert _outs(user)[-1].gate_action == "allow"
 
     session = db.get_session()
     try:
@@ -497,8 +509,7 @@ def test_skincare_degree_adverb_does_not_ask_which_relative(monkeypatch):
     bare = pipe._reply([skin], kf, user, "skin-bare")
     assert canned not in bare
     assert "要对照哪一位" not in bare
-    assert bare == sm.LLM_TEMP_UNAVAILABLE
+    assert "法令纹" in bare
     outs = _outs(user)
-    assert [row.gate_action for row in outs] == [
-        "llm_unavailable", "llm_unavailable"]
+    assert [row.gate_action for row in outs] == ["allow", "allow"]
     assert "lab_report_overall" not in [row.gate_action for row in outs]

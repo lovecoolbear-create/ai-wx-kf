@@ -4,6 +4,20 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+class _QaFirst:
+    def understand(self, *args, **kwargs):
+        from ai_platform.understand.understander import UnderstandResult
+        from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+        return UnderstandResult(
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+                risk_flags=["NONE"],
+            ),
+            parse_error=False, model="stub", raw="")
+
+
 from shared.utils.report_text import (
     format_lab_report_brief, is_lab_report_overall_ask,
     lab_report_overall_subject, looks_like_body_comp_compare,
@@ -162,7 +176,7 @@ def test_pipeline_overall_structured(monkeypatch):
             return {"errcode": 0}
 
     pipe = KfPipeline(
-        kf=_FakeKf(), understander=Understander(api_key=""),
+        kf=_FakeKf(), understander=_QaFirst(),
         cursor_store=CursorStore(Path(workdir) / "c.json"))
     reply = pipe._reply([ask], open_kf, user, "fmt1")
     assert "BMI" not in reply
@@ -208,7 +222,7 @@ def test_composer_fallback_to_template(monkeypatch):
             return {"errcode": 0}
 
     pipe = KfPipeline(
-        kf=_FakeKf(), understander=Understander(api_key=""),
+        kf=_FakeKf(), understander=_QaFirst(),
         cursor_store=CursorStore(Path(workdir) / "c.json"))
     reply = pipe._reply([ask], open_kf, user, "fmt2")
     assert "【血糖血脂】" in reply
@@ -256,7 +270,7 @@ def test_composer_redline_falls_back_to_template(monkeypatch):
             return {"errcode": 0}
 
     pipe = KfPipeline(
-        kf=_FakeKf(), understander=Understander(api_key=""),
+        kf=_FakeKf(), understander=_QaFirst(),
         cursor_store=CursorStore(Path(workdir) / "c.json"))
     reply = pipe._reply([ask], open_kf, user, "fmt-red")
     assert "【血糖血脂】" in reply
@@ -353,7 +367,7 @@ def test_overall_falls_back_to_relative_archive(monkeypatch):
             return {"errcode": 0}
 
     pipe = KfPipeline(
-        kf=_FakeKf(), understander=Understander(api_key=""),
+        kf=_FakeKf(), understander=_QaFirst(),
         cursor_store=CursorStore(Path(workdir) / "c.json"))
 
     reply = pipe._reply(["整体分析下张华斌的体检报告"], open_kf, user, "rel1")
@@ -423,7 +437,7 @@ def test_overall_unique_relative_without_name(monkeypatch):
             return {"errcode": 0}
 
     pipe = KfPipeline(
-        kf=_FakeKf(), understander=Understander(api_key=""),
+        kf=_FakeKf(), understander=_QaFirst(),
         cursor_store=CursorStore(Path(workdir) / "c.json"))
     reply = pipe._reply(["整体分析下这份体检报告"], open_kf, user, "rel2")
     assert "8.2" in reply

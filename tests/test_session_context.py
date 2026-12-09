@@ -46,7 +46,11 @@ class CapturingUnderstander:
     def understand(self, message_batch, client_context, session_summary=""):
         self.calls.append({"batch": message_batch, "summary": session_summary})
         return UnderstandResult(
-            output=UnderstandingOutput(intent="chat", extracted_data=ExtractedData()),
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+            ),
             parse_error=False, model="stub", raw="")
 
 
@@ -211,7 +215,7 @@ def test_meal_correction_rewrites_diet_record(env):
         assert RecordRepository(s).latest(profile.id).id == rec.id
     finally:
         s.close()
-    assert not u.calls
+    assert u.calls
     # 「表面橙色的是肉松」是补充配料，只记备注；回执不得声称已改菜名
     assert any("加上备注" in m and "肉松" in m for m in kf.sent)
 

@@ -206,7 +206,7 @@ def test_explicit_form_ask_sends_profile_link(env, text):
     pipe, kf, understander = env
     _fill(True)
     _say(pipe, text, "m-form-" + text[:2])
-    assert understander.calls == []
+    assert len(understander.calls) == 1
     reply = kf.sent[-1]
     assert "已经填好" in reply
     assert "45 岁" in reply
@@ -218,7 +218,7 @@ def test_incomplete_form_ask_uses_please_fill_copy(env):
     """完整度只选文案：没填完仍给链接，但是「请填写」而不是「已经填好」。"""
     pipe, kf, understander = env
     _say(pipe, "完善健康档案", "m-fill")
-    assert understander.calls == []
+    assert len(understander.calls) == 1
     reply = kf.sent[-1]
     assert "请先完善健康档案" in reply
     assert "/h5/profile" in reply

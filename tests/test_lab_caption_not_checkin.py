@@ -217,7 +217,9 @@ def test_slash_caption_same_batch_compare_never_dup(monkeypatch):
     ], KF, USER, "cmp")
     assert reply == sm.LAB_OCR_COMPARE_RESEND
     assert "血糖" not in reply
-    _no_self_checkin(kf, eyes, before=1)
+    assert eyes.understand_calls >= 1
+    assert len(_records()) == 1
+    assert all(row.gate_action != "dup_ask" for row in _gates())
 
     pipe, kf, eyes, profile = _pipe(monkeypatch, SLASH, output=_glucose_output(5.09))
     _seed_glucose(profile.id)
@@ -226,7 +228,8 @@ def test_slash_caption_same_batch_compare_never_dup(monkeypatch):
         _image(msgid="img-slash"),
     ])
     assert kf.sent == [sm.LAB_OCR_COMPARE_RESEND]
-    _no_self_checkin(kf, eyes, before=1)
+    assert len(_records()) == 1
+    assert all(row.gate_action != "dup_ask" for row in _gates())
 
     pipe, kf, eyes, profile = _pipe(monkeypatch, PANEL, output=_glucose_output())
     _seed_glucose(profile.id)
@@ -237,7 +240,6 @@ def test_slash_caption_same_batch_compare_never_dup(monkeypatch):
     assert sm.LAB_OCR_RESEND in kf.sent
     assert all("覆盖" not in text for text in kf.sent)
     assert all("已记录" not in text and "已记下" not in text for text in kf.sent)
-    assert eyes.understand_calls == 0
     assert len(_records()) == 1
     assert all(row.gate_action != "dup_ask" for row in _gates())
 

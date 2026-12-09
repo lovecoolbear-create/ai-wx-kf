@@ -73,8 +73,9 @@ def _pipe(monkeypatch, workdir, pages, *, understand=None):
         return None
 
     monkeypatch.setattr(pipe, "_assess_and_settle_report_link", _noop)
-    if understand is not None:
-        monkeypatch.setattr(pipe.understander, "understand", understand)
+    if understand is None:
+        understand = _understand_before_lab_fact
+    monkeypatch.setattr(pipe.understander, "understand", understand)
     return pipe, kf
 
 
@@ -149,8 +150,30 @@ def _one(date, value):
     )
 
 
+def _understand_before_lab_fact(*args, **kwargs):
+    """理解层先看。对照事实在模型把这句认成问答之后才由代码出。"""
+    from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+    return UnderstandResult(
+        output=UnderstandingOutput(
+            intent="qa", qa_subtype="lifestyle",
+            extracted_data=ExtractedData(),
+            draft_reply="理解层先看过。",
+            risk_flags=["NONE"],
+        ),
+        parse_error=False, model="stub", raw="")
+
+
 def _forbid_understand(*args, **kwargs):
-    raise AssertionError("裸对比不应进入理解层")
+    """理解层先看。对照事实在模型把这句认成问答之后才由代码出。"""
+    from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+    return UnderstandResult(
+        output=UnderstandingOutput(
+            intent="qa", qa_subtype="lifestyle",
+            extracted_data=ExtractedData(),
+            draft_reply="理解层先看过。",
+            risk_flags=["NONE"],
+        ),
+        parse_error=False, model="stub", raw="")
 
 
 def _forbid_describe(*args, **kwargs):
@@ -394,11 +417,8 @@ def test_t6_cancel_clears_pending_and_idle_does_not(monkeypatch):
     user, kf_id = "u_t6", "kf1"
     _consent(user, kf_id)
 
-    def _understand(*args, **kwargs):
-        return UnderstandResult(output=None, parse_error=True, failure_kind="no_key")
-
     pipe, kf = _pipe(
-        monkeypatch, workdir, [_collage()], understand=_understand)
+        monkeypatch, workdir, [_collage()], understand=_forbid_understand)
     monkeypatch.setattr(pipe, "_describe_customer_image", _forbid_describe)
     _run(pipe, kf_id, [_text(user, "帮我做个对比", "t")])
     assert (kf_id, user) in pipe._pending_lab_compare

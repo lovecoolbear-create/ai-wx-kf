@@ -32,7 +32,7 @@ from persistence.repositories import (
 )
 from shared.config.settings import InMemoryConfigStore
 from shared.constants import service_messages as sm
-from shared.schemas.understanding import AdherenceStatus, Intent
+from shared.schemas.understanding import AdherenceStatus, Intent, QaSubtype
 from shared.utils.adherence import (
     ADH_MENU_NO, ADH_MENU_YES, ADH_RECEIPT_ALREADY,
     PENDING_NAMESPACE, PENDING_TTL_SECONDS,
@@ -2414,6 +2414,8 @@ class KfPipeline:
                       msgid: str = "") -> bool:
         """返回 True = 本条已处理完，不进理解层。
 
+        只留必须先于模型的红线与授权：危急值、批量删除、身份披露、同意。
+        关键词意图（对照、查记录、曲线、方案、画像入口）不在这里回复。
         合规约束：未授权前不落任何客户数据（message_log 也不记入站内容），
         仅授权动作本身（同意 + 系统确认）作为合规凭证留痕。
         """
@@ -2425,7 +2427,7 @@ class KfPipeline:
             clients = ClientRepository(session)
             msglog = MessageLogRepository(session)
             profile = clients.get_or_create(external_userid, open_kfid)
-            # 已授权：危急先于身份、批量删除、纠错等一切短路。
+            # 已授权：危急值和批量删除先于身份，也不进模型。
             if profile.consented_at is not None:
                 gated = self._apply_code_hard_gate(
                     session, profile, open_kfid, external_userid, text, msgid)
@@ -2467,228 +2469,9 @@ class KfPipeline:
                                sm.ALREADY_CONSENTED, gate_action="already_consented")
                     self._send(open_kfid, external_userid, sm.ALREADY_CONSENTED)
                     return True
-                # 成长曲线：看方案进度 / 成长曲线 / 我的曲线
-                if re.search(r"(成长曲线|我的曲线|方案进度|健康曲线|看看曲线)", text):
-                    from persistence.repositories import PlanRepository
-                    plan = PlanRepository(session).get_active(profile.id)
-                    range_key = "plan" if plan else "30d"
-                    label = "方案执行期" if plan else "近 30 天"
-                    url = growth_url(external_userid, range_key)
-                    reply = sm.GROWTH_PROMPT.format(label=label, url=url)
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out",
-                               reply, gate_action="growth")
-                    self._send(open_kfid, external_userid, reply)
-                    return True
-                # 问目前计划有没有 / 内容是什么（纯代码，保证不编）
-                from shared.utils.plan_status import (
-                    is_plan_status_query, render_plan_status)
-                if is_plan_status_query(text):
-                    from persistence.repositories import PlanRepository
-                    plan = PlanRepository(session).get_active(profile.id)
-                    today_adh = RecordRepository(session).today_adherence(
-                        profile.id)
-                    reply = render_plan_status(plan, today_adh=today_adh)
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out",
-                               reply, gate_action="plan_status")
-                    self._send(open_kfid, external_userid, reply)
-                    logger.info("方案状态回复 -> %s has_plan=%s",
-                                external_userid[:8], plan is not None)
-                    return True
-                noted = self._apply_plan_reminder(
-                    session, profile, open_kfid, external_userid, text)
-                if noted is not None:
-                    reply, action = noted
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out", reply,
-                               gate_action=action)
-                    self._send(open_kfid, external_userid, reply)
-                    logger.info("定时提醒 -> %s action=%s",
-                                external_userid[:8], action)
-                    return True
-                # 产品入库：口令 / 文字录入 → 待确认草稿（顾问账号或任何说出口令的人）
-                from ai_platform.understand.product_ocr import (
-                    is_product_ingest_text, parse_product_text)
-                if is_product_ingest_text(text):
-                    from persistence.repositories import ProductDraftRepository
-                    parsed = parse_product_text(text)
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    if parsed is not None and (parsed.name or "").strip():
-                        ProductDraftRepository(session).add(
-                            name=parsed.name,
-                            default_dose=parsed.default_dose,
-                            default_timing=parsed.default_timing,
-                            note=parsed.note,
-                            summary=parsed.summary,
-                            source_text=text,
-                            external_userid=external_userid,
-                            open_kfid=open_kfid)
-                        bits = []
-                        if parsed.default_dose:
-                            bits.append(f"剂量 {parsed.default_dose}")
-                        if parsed.default_timing:
-                            bits.append(f"时段 {parsed.default_timing}")
-                        extra = ("，" + "，".join(bits)) if bits else ""
-                        reply = sm.PRODUCT_INGEST_DONE.format(
-                            name=parsed.name, extra=extra)
-                        msglog.log(open_kfid, external_userid, "out", reply,
-                                   gate_action="product_ingest")
-                        self._send(open_kfid, external_userid, reply)
-                        self._product_ingest_wait.pop(
-                            (open_kfid, external_userid), None)
-                    else:
-                        # 仅口令：等下一张照片（10 分钟）
-                        self._product_ingest_wait[
-                            (open_kfid, external_userid)] = time.time() + 600
-                        msglog.log(open_kfid, external_userid, "out",
-                                   sm.PRODUCT_INGEST_HINT,
-                                   gate_action="product_ingest")
-                        self._send(open_kfid, external_userid,
-                                   sm.PRODUCT_INGEST_HINT)
-                    return True
-                # S10 曲线：签名趋势链接或老实说没有数据。不过模型，不挂化验身份。
-                curved = self._metric_curve_reply(
-                    session, profile, open_kfid, external_userid, text)
-                if curved is not None:
-                    reply, action = curved
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out", reply,
-                               gate_action=action)
-                    self._send(open_kfid, external_userid, reply)
-                    logger.info("趋势曲线 -> %s action=%s",
-                                external_userid[:8], action)
-                    return True
-                # S14 对话式自查：查数纯代码统计（数值计算永不过 LLM）
-                from shared.utils.selfquery import parse_query, render_answer
-                spec = parse_query(text)
-                if spec is not None:
-                    records = RecordRepository(session).list_since(
-                        profile.id, spec.since)
-                    answer = render_answer(spec, records)
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out",
-                               answer, gate_action="self_query")
-                    self._send(open_kfid, external_userid, answer)
-                    logger.info("自查回复 -> %s: %s %s",
-                                external_userid[:8], spec.time_label, spec.metric)
-                    return True
-                looked = self._record_lookup_reply(
-                    session, profile, open_kfid, external_userid, text)
-                if looked:
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out",
-                               looked, gate_action="self_query")
-                    self._send(open_kfid, external_userid, looked)
-                    logger.info("记录自查 -> %s", external_userid[:8])
-                    return True
-                # S15 纠错撤销：纯代码识别，命中即短路（不进 LLM、不落新记录）
-                from shared.utils.correction import detect_correction
-                cspec = detect_correction(text)
-                if cspec is not None:
-                    c_rec = RecordRepository(session).latest(profile.id, since_days=1)
-                    if c_rec is None:
-                        reply = sm.CORRECT_NO_RECORD
-                        msglog.log(open_kfid, external_userid, "in", text)
-                        msglog.log(open_kfid, external_userid, "out",
-                                   reply, gate_action="correct")
-                        self._send(open_kfid, external_userid, reply)
-                        return True
-                    if cspec.action == "delete":
-                        from ai_platform.generate.composer import composer_enabled
-                        from shared.utils.correction import is_bulk_delete
-                        records_now = RecordRepository(session)
-                        if is_bulk_delete(text):
-                            reply = sm.BULK_DELETE_REPLY
-                        elif (composer_enabled() and not cspec.metric_hint
-                              and len(self._recent_record_kinds(
-                                  records_now, profile.id)) > 1):
-                            reply = sm.UNTYPED_DELETE_REPLY
-                        else:
-                            records_now.soft_delete_record(c_rec)
-                            reply = sm.CORRECT_DELETED
-                    else:  # modify
-                        target, dia_target = _pick_metric_targets(
-                            c_rec.metrics, cspec.metric_hint)
-                        if target is None and not cspec.metric_hint:
-                            if len(c_rec.metrics or []) == 1:
-                                target = (c_rec.metrics or [])[0]
-                            else:
-                                # 多条记录且未指明类型 → 让客户说清楚
-                                names = "、".join(
-                                    _METRIC_LABEL_CN.get(m.get("type", ""), m.get("type", ""))
-                                    for m in (c_rec.metrics or []))
-                                msglog.log(open_kfid, external_userid, "in", text)
-                                msglog.log(open_kfid, external_userid, "out",
-                                           sm.CORRECT_AMBIGUOUS.format(names=names),
-                                           gate_action="correct")
-                                self._send(open_kfid, external_userid,
-                                           sm.CORRECT_AMBIGUOUS.format(names=names))
-                                return True
-                        if target is None:
-                            label = _METRIC_LABEL_CN.get(
-                                cspec.metric_hint, cspec.metric_hint)
-                            reply = sm.CORRECT_NO_MATCH.format(label=label)
-                        elif cspec.value is None:
-                            reply = sm.CORRECT_NEED_VALUE
-                        else:
-                            old = target.get("value")
-                            label = _METRIC_LABEL_CN.get(
-                                target.get("type", ""), target.get("type", ""))
-                            unit = target.get("unit", "")
-                            updates = [(target, cspec.value)]
-                            if dia_target is not None and cspec.value_dia is not None:
-                                old_dia = dia_target.get("value")
-                                updates.append((dia_target, cspec.value_dia))
-                            else:
-                                old_dia = None
-                            RecordRepository(session).correct_metric_values(
-                                c_rec, updates)
-                            if old_dia is not None:
-                                reply = (
-                                    "已为你更正：血压 从 "
-                                    f"{_fmt_num(old)}/{_fmt_num(old_dia)} 改为 "
-                                    f"{_fmt_num(cspec.value)}/{_fmt_num(cspec.value_dia)}。"
-                                )
-                            else:
-                                reply = sm.CORRECT_DONE.format(
-                                    label=label,
-                                    old=f"{_fmt_num(old)}{unit}",
-                                    new=f"{_fmt_num(cspec.value)}{unit}")
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out",
-                               reply, gate_action="correct")
-                    self._send(open_kfid, external_userid, reply)
-                    logger.info("纠错处理 -> %s action=%s", external_userid[:8], cspec.action)
-                    return True
-                # S9 画像自填入口（已授权客户）：只有明确要打开/修改表单才短路。
-                # 完整度只选文案（已填好 vs 请填写），不决定是否进入本入口。
-                # 带建议/适不适合/根据/结合/看看等问答线索时落入四步问答。
-                if (hit(sm.PROFILE_ASK_PATTERNS)
-                        and not hit(sm.PROFILE_QA_CUE_PATTERNS)):
-                    url = profile_url(external_userid)
-                    if profile.profile_completeness >= 1.0:
-                        prompt = sm.PROFILE_ALREADY_COMPLETE.format(
-                            summary=_profile_summary(profile), url=url)
-                    else:
-                        prompt = sm.PROFILE_LINK_PROMPT.format(url=url)
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out",
-                               prompt, gate_action="profile_link")
-                    self._send(open_kfid, external_userid, prompt)
-                    logger.info("画像入口 -> %s (completeness=%.2f)",
-                                external_userid[:8], profile.profile_completeness)
-                    return True
-                # 健康本入口（自用回看）
-                if hit(sm.ME_BOOK_ASK_PATTERNS):
-                    prompt = sm.ME_BOOK_LINK_PROMPT.format(
-                        url=me_url(external_userid))
-                    msglog.log(open_kfid, external_userid, "in", text)
-                    msglog.log(open_kfid, external_userid, "out",
-                               prompt, gate_action="me_book_link")
-                    self._send(open_kfid, external_userid, prompt)
-                    return True
-                return False  # 已授权，走正常链路
+                # 其余已授权的话不在这里猜意图。
+                # 对照、查记录、曲线、方案、餐注等代码事实在理解层之后。
+                return False
 
             # S8 授权门
             if re.fullmatch(sm.CONSENT_AGREE_PATTERN, text):
@@ -2987,8 +2770,431 @@ class KfPipeline:
             self._pending_plan_adherence.pop(key, None)
         return subject
 
+    def _intent_allows_code_fact(
+            self, result, kind: str, *, user_text: str = "",
+            plan_names=None, plan_title: str = "", window_open: bool = False,
+    ) -> bool:
+        """理解层先看过这一轮，代码事实才接得上。
+
+        闲聊不改去方案、对照、查记录或餐注。危急升级和医疗问答交给安全闸门。
+        理解失败时不拿关键词猜意图。方案打卡不贴成餐注。
+        """
+        output = getattr(result, "output", None) if result is not None else None
+        if output is None or getattr(result, "parse_error", False):
+            return False
+        intent = output.intent
+        if intent in (Intent.CHAT, Intent.ESCALATE):
+            return False
+        if (intent == Intent.QA
+                and getattr(output, "qa_subtype", None) == QaSubtype.MEDICAL):
+            return False
+        if kind in ("meal_annotation", "meal_slot", "fact_correction"):
+            if plan_checkin_reply_only(
+                    user_text or "", plan_names or [], plan_title or "",
+                    window_open=window_open):
+                return False
+            ex = getattr(output, "extracted_data", None)
+            if (kind == "meal_annotation" and ex is not None
+                    and getattr(ex, "adherence", None) is not None):
+                return False
+        allowed = {
+            "lab_compare": (Intent.QA, Intent.INPUT),
+            "lab_overall": (Intent.QA, Intent.INPUT),
+            "body_comp": (Intent.QA, Intent.INPUT),
+            "record_lookup": (Intent.QA,),
+            "self_query": (Intent.QA,),
+            "metric_curve": (Intent.QA,),
+            "growth": (Intent.QA,),
+            "plan_status": (Intent.QA,),
+            "plan_reminder": (Intent.QA, Intent.INPUT),
+            "product_ingest": (Intent.QA, Intent.INPUT),
+            "profile_link": (Intent.QA, Intent.INPUT),
+            "me_book": (Intent.QA, Intent.INPUT),
+            "correction": (Intent.QA, Intent.INPUT),
+            "meal_annotation": (Intent.INPUT,),
+            "meal_slot": (Intent.INPUT, Intent.QA),
+            "fact_correction": (Intent.INPUT, Intent.QA),
+            "exercise_archive": (Intent.INPUT, Intent.QA),
+        }
+        return intent in allowed.get(kind, ())
+
+    def _apply_record_correction(
+            self, session, profile, open_kfid: str, external_userid: str,
+            text: str,
+    ) -> str | None:
+        """改一条已经记下的指标。理解层认定是记录或问答之后才走。"""
+        from shared.utils.correction import detect_correction, is_bulk_delete
+
+        cspec = detect_correction(text)
+        if cspec is None:
+            return None
+        msglog = MessageLogRepository(session)
+        c_rec = RecordRepository(session).latest(profile.id, since_days=1)
+        if c_rec is None:
+            reply = sm.CORRECT_NO_RECORD
+            msglog.log(open_kfid, external_userid, "out",
+                       reply, gate_action="correct")
+            return reply
+        if cspec.action == "delete":
+            from ai_platform.generate.composer import composer_enabled
+            records_now = RecordRepository(session)
+            if is_bulk_delete(text):
+                reply = sm.BULK_DELETE_REPLY
+            elif (composer_enabled() and not cspec.metric_hint
+                  and len(self._recent_record_kinds(
+                      records_now, profile.id)) > 1):
+                reply = sm.UNTYPED_DELETE_REPLY
+            else:
+                records_now.soft_delete_record(c_rec)
+                reply = sm.CORRECT_DELETED
+        else:
+            target, dia_target = _pick_metric_targets(
+                c_rec.metrics, cspec.metric_hint)
+            if target is None and not cspec.metric_hint:
+                if len(c_rec.metrics or []) == 1:
+                    target = (c_rec.metrics or [])[0]
+                else:
+                    names = "、".join(
+                        _METRIC_LABEL_CN.get(m.get("type", ""), m.get("type", ""))
+                        for m in (c_rec.metrics or []))
+                    reply = sm.CORRECT_AMBIGUOUS.format(names=names)
+                    msglog.log(open_kfid, external_userid, "out",
+                               reply, gate_action="correct")
+                    return reply
+            if target is None:
+                label = _METRIC_LABEL_CN.get(cspec.metric_hint, cspec.metric_hint)
+                reply = sm.CORRECT_NO_MATCH.format(label=label)
+            elif cspec.value is None:
+                reply = sm.CORRECT_NEED_VALUE
+            else:
+                old = target.get("value")
+                label = _METRIC_LABEL_CN.get(
+                    target.get("type", ""), target.get("type", ""))
+                unit = target.get("unit", "")
+                updates = [(target, cspec.value)]
+                if dia_target is not None and cspec.value_dia is not None:
+                    old_dia = dia_target.get("value")
+                    updates.append((dia_target, cspec.value_dia))
+                else:
+                    old_dia = None
+                RecordRepository(session).correct_metric_values(c_rec, updates)
+                if old_dia is not None:
+                    reply = (
+                        "已为你更正：血压 从 "
+                        f"{_fmt_num(old)}/{_fmt_num(old_dia)} 改为 "
+                        f"{_fmt_num(cspec.value)}/{_fmt_num(cspec.value_dia)}。"
+                    )
+                else:
+                    reply = sm.CORRECT_DONE.format(
+                        label=label,
+                        old=f"{_fmt_num(old)}{unit}",
+                        new=f"{_fmt_num(cspec.value)}{unit}")
+        msglog.log(open_kfid, external_userid, "out",
+                   reply, gate_action="correct")
+        logger.info("纠错处理 -> %s action=%s", external_userid[:8], cspec.action)
+        return reply
+
+    def _apply_product_ingest_text(
+            self, session, open_kfid: str, external_userid: str, text: str,
+    ) -> str | None:
+        """产品入库口令。理解层看过之后才落草稿。"""
+        from ai_platform.understand.product_ocr import (
+            is_product_ingest_text, parse_product_text,
+        )
+        if not is_product_ingest_text(text):
+            return None
+        from persistence.repositories import ProductDraftRepository
+        parsed = parse_product_text(text)
+        msglog = MessageLogRepository(session)
+        if parsed is not None and (parsed.name or "").strip():
+            ProductDraftRepository(session).add(
+                name=parsed.name,
+                default_dose=parsed.default_dose,
+                default_timing=parsed.default_timing,
+                note=parsed.note,
+                summary=parsed.summary,
+                source_text=text,
+                external_userid=external_userid,
+                open_kfid=open_kfid)
+            bits = []
+            if parsed.default_dose:
+                bits.append(f"剂量 {parsed.default_dose}")
+            if parsed.default_timing:
+                bits.append(f"时段 {parsed.default_timing}")
+            extra = ("，" + "，".join(bits)) if bits else ""
+            reply = sm.PRODUCT_INGEST_DONE.format(name=parsed.name, extra=extra)
+            msglog.log(open_kfid, external_userid, "out", reply,
+                       gate_action="product_ingest")
+            self._product_ingest_wait.pop((open_kfid, external_userid), None)
+            return reply
+        self._product_ingest_wait[(open_kfid, external_userid)] = time.time() + 600
+        msglog.log(open_kfid, external_userid, "out",
+                   sm.PRODUCT_INGEST_HINT, gate_action="product_ingest")
+        return sm.PRODUCT_INGEST_HINT
+
+    def _identity_pending_lab_after_understand(
+            self, session, profile, clients, msglog,
+            open_kfid: str, external_userid: str,
+            text: str, user_line: str, lab_ctx: bool, pending_ri: dict, key,
+    ) -> str | None:
+        """身份还没选定。理解层已经看过，才按对照或整体分析处理。
+
+        不拿库里别人的旧行冒充这一张。明确的三选一仍在理解前落地。
+        """
+        from shared.utils.report_identity import report_identity_choice
+        if report_identity_choice(text) is not None:
+            return None
+        wants_compare = is_lab_report_compare_ask(text, report_context=lab_ctx)
+        wants_dates = mentions_two_lab_dates(user_line or text)
+        if wants_compare or wants_dates:
+            dates = self._pending_normal_dates(pending_ri)
+            pending_payload = pending_ri.get("payload")
+            if not isinstance(pending_payload, dict):
+                pending_payload = {}
+            has_body = bool(
+                pending_payload.get("metrics") or pending_payload.get("findings"))
+            single_unfiled = (
+                wants_compare and not wants_dates and len(dates) < 2
+                and has_body
+                and self._payload_is_unfiled_lab(pending_payload)
+            )
+            if single_unfiled:
+                overall = self._lab_report_overall_reply(
+                    session, profile, open_kfid, external_userid, text,
+                    pending_ri=pending_ri)
+                if overall:
+                    return overall
+            return self._hold_identity_instead_of_compare(
+                session, open_kfid, external_userid, pending_ri,
+                user_text=user_line or text)
+        if is_lab_report_overall_ask(text, report_context=lab_ctx):
+            reply = self._resolve_report_identity(
+                open_kfid, external_userid, profile, clients,
+                pending_ri, "analyze_only")
+            if reply:
+                if reply != sm.REPORT_RELATIVE_FULL:
+                    self._pending_report_identity.pop(key, None)
+                msglog.log(
+                    open_kfid, external_userid, "out", reply,
+                    gate_action="report_identity_analyze_only")
+                return reply
+        return None
+
+    def _apply_understood_shortcuts(
+            self, *,
+            session, profile, clients, records, msglog,
+            open_kfid: str, external_userid: str,
+            texts, text: str, user_line: str, msgid: str,
+            result, history, lab_ctx: bool, key,
+            plan_names, plan_title: str, window_open: bool,
+    ) -> str | None:
+        """理解之后的代码事实。关键词只在模型意图对得上时才决定回哪一种事实。"""
+        src = (user_line or text or "").strip()
+
+        def allows(kind: str) -> bool:
+            return self._intent_allows_code_fact(
+                result, kind, user_text=src,
+                plan_names=plan_names, plan_title=plan_title,
+                window_open=window_open)
+
+        def hit(patterns) -> bool:
+            return any(re.search(p, src, re.IGNORECASE) for p in patterns)
+
+        if profile.consented_at is None:
+            return None
+
+        if allows("growth") and re.search(
+                r"(成长曲线|我的曲线|方案进度|健康曲线|看看曲线)", src):
+            from persistence.repositories import PlanRepository
+            plan = PlanRepository(session).get_active(profile.id)
+            range_key = "plan" if plan else "30d"
+            label = "方案执行期" if plan else "近 30 天"
+            url = growth_url(external_userid, range_key)
+            reply = sm.GROWTH_PROMPT.format(label=label, url=url)
+            msglog.log(open_kfid, external_userid, "out",
+                       reply, gate_action="growth")
+            return reply
+
+        if allows("plan_status"):
+            from shared.utils.plan_status import (
+                is_plan_status_query, render_plan_status,
+            )
+            if is_plan_status_query(src):
+                from persistence.repositories import PlanRepository
+                plan = PlanRepository(session).get_active(profile.id)
+                today_adh = records.today_adherence(profile.id)
+                reply = render_plan_status(plan, today_adh=today_adh)
+                msglog.log(open_kfid, external_userid, "out",
+                           reply, gate_action="plan_status")
+                logger.info("方案状态回复 -> %s has_plan=%s",
+                            external_userid[:8], plan is not None)
+                return reply
+
+        if allows("plan_reminder"):
+            noted = self._apply_plan_reminder(
+                session, profile, open_kfid, external_userid, src)
+            if noted is not None:
+                reply, action = noted
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action=action)
+                logger.info("定时提醒 -> %s action=%s",
+                            external_userid[:8], action)
+                return reply
+
+        if allows("product_ingest"):
+            ingested = self._apply_product_ingest_text(
+                session, open_kfid, external_userid, src)
+            if ingested is not None:
+                return ingested
+
+        if allows("metric_curve"):
+            curved = self._metric_curve_reply(
+                session, profile, open_kfid, external_userid, src)
+            if curved is not None:
+                reply, action = curved
+                msglog.log(open_kfid, external_userid, "out", reply,
+                           gate_action=action)
+                logger.info("趋势曲线 -> %s action=%s",
+                            external_userid[:8], action)
+                return reply
+
+        if allows("self_query"):
+            from shared.utils.selfquery import parse_query, render_answer
+            spec = parse_query(src)
+            if spec is not None:
+                rows = records.list_since(profile.id, spec.since)
+                answer = render_answer(spec, rows)
+                msglog.log(open_kfid, external_userid, "out",
+                           answer, gate_action="self_query")
+                logger.info("自查回复 -> %s: %s %s",
+                            external_userid[:8], spec.time_label, spec.metric)
+                return answer
+
+        if allows("record_lookup"):
+            looked = self._record_lookup_reply(
+                session, profile, open_kfid, external_userid, src)
+            if looked:
+                msglog.log(open_kfid, external_userid, "out",
+                           looked, gate_action="self_query")
+                logger.info("记录自查 -> %s", external_userid[:8])
+                return looked
+
+        if allows("correction"):
+            fixed = self._apply_record_correction(
+                session, profile, open_kfid, external_userid, src)
+            if fixed is not None:
+                return fixed
+
+        if (allows("profile_link") and hit(sm.PROFILE_ASK_PATTERNS)
+                and not hit(sm.PROFILE_QA_CUE_PATTERNS)):
+            url = profile_url(external_userid)
+            if profile.profile_completeness >= 1.0:
+                prompt = sm.PROFILE_ALREADY_COMPLETE.format(
+                    summary=_profile_summary(profile), url=url)
+            else:
+                prompt = sm.PROFILE_LINK_PROMPT.format(url=url)
+            msglog.log(open_kfid, external_userid, "out",
+                       prompt, gate_action="profile_link")
+            logger.info("画像入口 -> %s (completeness=%.2f)",
+                        external_userid[:8], profile.profile_completeness)
+            return prompt
+
+        if allows("me_book") and hit(sm.ME_BOOK_ASK_PATTERNS):
+            prompt = sm.ME_BOOK_LINK_PROMPT.format(url=me_url(external_userid))
+            msglog.log(open_kfid, external_userid, "out",
+                       prompt, gate_action="me_book_link")
+            return prompt
+
+        pending_ri = self._pending_report_identity.get(key)
+        empty_identity_open = (
+            isinstance(pending_ri, dict)
+            and pending_ri.get("reason") == "empty_identity"
+        )
+        if (isinstance(pending_ri, dict) and not empty_identity_open
+                and (allows("lab_compare") or allows("lab_overall"))):
+            held_id = self._identity_pending_lab_after_understand(
+                session, profile, clients, msglog,
+                open_kfid, external_userid, text, user_line, lab_ctx,
+                pending_ri, key)
+            if held_id is not None:
+                return held_id
+
+        if allows("lab_compare") and self._batch_failed_lab_compare(texts):
+            asked = self._compare_ask_text(texts)
+            self._remember_lab_compare_hold(open_kfid, external_userid, asked)
+            reply = sm.LAB_OCR_COMPARE_RESEND
+            msglog.log(open_kfid, external_userid, "out", reply,
+                       gate_action="lab_ocr_resend")
+            logger.info("化验图未识别且同批要对照，不记打卡 -> %s",
+                        external_userid[:8])
+            return reply
+
+        if allows("lab_compare"):
+            held = self._maybe_hold_lab_compare(
+                session, profile, open_kfid, external_userid,
+                texts, text, lab_ctx)
+            if held is not None:
+                return held
+
+        if (not empty_identity_open and allows("lab_overall")
+                and is_lab_report_overall_ask(text, report_context=lab_ctx)):
+            overall = self._lab_report_overall_reply(
+                session, profile, open_kfid, external_userid, text,
+                pending_ri=pending_ri)
+            if overall:
+                return overall
+
+        if allows("body_comp") and looks_like_body_comp_compare(text):
+            return self._report_compare_reply(
+                session, profile, open_kfid, external_userid, text)
+        if allows("body_comp") and looks_like_body_comp_organize(src):
+            corpus = self._body_comp_organize_corpus(
+                session, external_userid, src)
+            if corpus and has_body_comp_reading(corpus):
+                return self._report_compare_reply(
+                    session, profile, open_kfid, external_userid, corpus)
+
+        if allows("meal_slot"):
+            slot_ack = self._apply_meal_slot_correction(
+                history, src, profile, records)
+            if slot_ack:
+                msglog.log(open_kfid, external_userid, "out", slot_ack,
+                           gate_action="meal_slot")
+                return slot_ack
+        if allows("meal_annotation"):
+            portion_ack = self._attach_meal_annotation(
+                history, src, profile, records)
+            if portion_ack:
+                msglog.log(open_kfid, external_userid, "out", portion_ack,
+                           gate_action="meal_annotation")
+                return portion_ack
+        if allows("fact_correction"):
+            corr_ack = self._remember_record_correction(
+                history, src, profile, records)
+            if corr_ack:
+                msglog.log(open_kfid, external_userid, "out", corr_ack,
+                           gate_action="fact_correction")
+                logger.info("事实更正短回执 -> %s", external_userid[:8])
+                return corr_ack
+        if allows("exercise_archive"):
+            archived = self._archive_prior_exercise(
+                history, src, profile, records, msgid, texts)
+            if archived:
+                msglog.log(open_kfid, external_userid, "out", archived,
+                           gate_action="exercise_archive")
+                logger.info("运动档案补记 -> %s", external_userid[:8])
+                return archived
+        return None
+
     def _reply(self, texts: list[str], open_kfid: str, external_userid: str,
                msgid: str = "") -> str:
+        """客户这一轮的回复。
+
+        顺序：危急/模糊读数/家人读数 → 看不懂的化验图 → 已经问出去的确认
+        （身份、体成分是谁、记不记、覆盖还是新增、曲线续接、取消对照）
+        → 理解层 → 模型意图对得上时才用代码事实（对照、查记录、曲线、方案、餐注）
+        → 安全闸门 → 落库。
+        """
         text = "\n".join(texts)  # 合并原文（闸门输入红线复核 / 落库 raw_text 用）
         lab_image_unconfirmed = _unconfirmed_lab_describe(texts)
         session = get_session()
@@ -3022,24 +3228,15 @@ class KfPipeline:
                 logger.info(
                     "化验图描述不记本人打卡 -> %s", external_userid[:8])
                 return reply
-            if not redline_now and profile.consented_at is not None:
-                noted = self._apply_plan_reminder(
-                    session, profile, open_kfid, external_userid, user_line)
-                if noted is not None:
-                    reply, action = noted
-                    msglog.log(open_kfid, external_userid, "out", reply,
-                               gate_action=action)
-                    logger.info("定时提醒 -> %s action=%s",
-                                external_userid[:8], action)
-                    return reply
-            if not redline_now and profile.consented_at is not None:
-                looked = self._record_lookup_reply(
-                    session, profile, open_kfid, external_userid, user_line)
-                if looked:
-                    msglog.log(open_kfid, external_userid, "out",
-                               looked, gate_action="self_query")
-                    logger.info("记录自查 -> %s", external_userid[:8])
-                    return looked
+
+            # 已经在等对照图时说取消：这是在收掉那次等待，不是新的意图猜测。
+            if (not redline_now and is_lab_compare_cancel(user_line or text)
+                    and self._pending_lab_compare.get(key) is not None):
+                held = self._maybe_hold_lab_compare(
+                    session, profile, open_kfid, external_userid,
+                    texts, text, False)
+                if held is not None:
+                    return held
 
             # 无姓名体成分/体检：上一张图只问过是谁。点头或说出是谁才写，否认不写。
             if not redline_now and profile.consented_at is not None:
@@ -3053,19 +3250,21 @@ class KfPipeline:
                                 external_userid[:8], action)
                     return reply
 
-            # 体重/血糖曲线优先于化验身份和裸对比。短句「熊文的」在曲线语境里接着画，
-            # 不把人名收成报告身份，也不新开亲属档。
+            # 上一张曲线已经问过是谁。短称呼是在答那一问，不是新的意图猜测。
             if not redline_now and profile.consented_at is not None:
-                curved = self._metric_curve_reply(
-                    session, profile, open_kfid, external_userid,
-                    user_line or text)
-                if curved is not None:
-                    reply, action = curved
-                    msglog.log(open_kfid, external_userid, "out", reply,
-                               gate_action=action)
-                    logger.info("趋势曲线 -> %s action=%s",
-                                external_userid[:8], action)
-                    return reply
+                from shared.utils.selfquery import is_bare_curve_followup
+                if (is_bare_curve_followup(user_line or text)
+                        and self._recent_metric_curve.get(key)):
+                    curved = self._metric_curve_reply(
+                        session, profile, open_kfid, external_userid,
+                        user_line or text)
+                    if curved is not None:
+                        reply, action = curved
+                        msglog.log(open_kfid, external_userid, "out", reply,
+                                   gate_action=action)
+                        logger.info("趋势曲线续接 -> %s action=%s",
+                                    external_userid[:8], action)
+                        return reply
 
             # 体检报告身份不符三选一（须在体成分对比闸之前，避免「整体分析」被 BMI 空回执截走）
             # 空身份挂起用另一套确认（本人 / 称呼），不进三选一，也不出对照表。
@@ -3129,60 +3328,12 @@ class KfPipeline:
                         open_kfid, external_userid, "out", reply,
                         gate_action="report_identity_soft_no")
                     return reply
-                # 身份还没确认：不得拿库里别人的旧行冒充这一张图。
-                # 挂起包自己有指标、且只认出一个体检日时，仍只整理这一份。
-                # 认出两个日期，或这份还没有指标：重申身份 / 软确认，挂起留着。
-                wants_compare = is_lab_report_compare_ask(
-                    text, report_context=lab_ctx)
-                wants_dates = mentions_two_lab_dates(user_line or text)
-                if choice is None and (wants_compare or wants_dates):
-                    dates = self._pending_normal_dates(pending_ri)
-                    pending_payload = pending_ri.get("payload")
-                    if not isinstance(pending_payload, dict):
-                        pending_payload = {}
-                    # 只有一份、而且真有指标：整理这一份。没指标或认不出日期，重申身份。
-                    has_body = bool(
-                        pending_payload.get("metrics") or pending_payload.get("findings"))
-                    single_unfiled = (
-                        wants_compare and not wants_dates and len(dates) < 2
-                        and has_body
-                        and self._payload_is_unfiled_lab(pending_payload)
-                    )
-                    if single_unfiled:
-                        overall = self._lab_report_overall_reply(
-                            session, profile, open_kfid, external_userid, text,
-                            pending_ri=pending_ri)
-                        if overall:
-                            return overall
-                    reply = self._hold_identity_instead_of_compare(
-                        session, open_kfid, external_userid, pending_ri,
-                        user_text=user_line or text)
-                    return reply
-                # 「整体分析这份体检报告」在挂起态视作只解读
-                if choice is None and is_lab_report_overall_ask(
-                        text, report_context=lab_ctx):
-                    choice = "analyze_only"
                 if choice is None:
-                    # 未选：保留挂起，轻提示；当前句若像普通闲聊则继续链路
-                    # 短句回写 = 续期（PendingStore.__setitem__ 重置 expires_at）
-                    if len((text or "").strip()) <= 20:
-                        self._refresh_pending_soft(
-                            session, profile, external_userid, pending_ri)
-                        shown = pending_ri.get("ask_shown")
-                        sig = self._identity_ask_signature(
-                            pending_ri, two_dates=False)
-                        if (self._soft_candidate_label(pending_ri)
-                                and self._ask_refresh_is_meaningful(shown, sig)):
-                            reply = self._restate_report_identity_ask(pending_ri)
-                            self._note_identity_ask(pending_ri, two_dates=False)
-                        else:
-                            reply = sm.REPORT_IDENTITY_HINT
-                        self._pending_report_identity[key] = pending_ri
-                        msglog.log(open_kfid, external_userid, "out", reply,
-                                   gate_action="report_identity_hint")
-                        return reply
-                    # 较长接话茬：保留挂起，继续理解（不丢报告）
-                    logger.info("报告身份挂起保留(接话茬) -> %s", external_userid[:8])
+                    # 没选身份：挂起留着，续期，先交给理解层。
+                    # 对照、整体分析、短句都不再在模型之前截走。
+                    self._pending_report_identity[key] = pending_ri
+                    logger.info(
+                        "报告身份挂起保留(先理解) -> %s", external_userid[:8])
                 else:
                     # 只在选择真正落地后丢掉报告包。亲属档已满只是改选提示，
                     # 提前 pop 会让随后的「只解读」接不上，客户只能重发图片。
@@ -3195,54 +3346,6 @@ class KfPipeline:
                         msglog.log(open_kfid, external_userid, "out", reply,
                                    gate_action=f"report_identity_{choice}")
                         return reply
-
-            # 同批：识图失败的化验描述 + 对照句。先拦住，禁止掉进打卡/重复确认。
-            # 先图后文若已经合成一批（描述被标成 [报告] 或仍是 [图片]）也走这里。
-            if not redline_now and self._batch_failed_lab_compare(texts):
-                asked = self._compare_ask_text(texts)
-                self._remember_lab_compare_hold(
-                    open_kfid, external_userid, asked)
-                reply = sm.LAB_OCR_COMPARE_RESEND
-                msglog.log(
-                    open_kfid, external_userid, "out", reply,
-                    gate_action="lab_ocr_resend")
-                logger.info(
-                    "化验图未识别且同批要对照，不记打卡 -> %s", external_userid[:8])
-                return reply
-
-            # 裸「对比」没有报告上下文：挂起等图，不要冲成生活方式问答。
-            # 已有报告上下文或库里够两期：仍走下面的立刻对照，不挂起。
-            if not redline_now:
-                held = self._maybe_hold_lab_compare(
-                    session, profile, open_kfid, external_userid,
-                    texts, text, lab_ctx)
-                if held is not None:
-                    return held
-
-            # 化验/体检整体分析：用挂起包或草稿指标，绝不走体成分空 BMI 模板。
-            # 有报告上下文时，裸「分析下 / 分析一下 / 整体分析 / 帮我看看」也走这里。
-            # 空身份还没确认：不出对照表，lab_compare 挂起留着。
-            if (not empty_identity_open
-                    and is_lab_report_overall_ask(text, report_context=lab_ctx)
-                    and not redline_now):
-                overall = self._lab_report_overall_reply(
-                    session, profile, open_kfid, external_userid, text,
-                    pending_ri=self._pending_report_identity.get(key))
-                if overall:
-                    return overall
-
-            # 体成分数字对比（须有体重/BMI/体脂读数或体成分强词）；不含化验单整体解读
-            if looks_like_body_comp_compare(text):
-                return self._report_compare_reply(
-                    session, profile, open_kfid, external_userid, text)
-
-            # 整理/对照：当前句往往不带数字。只拼近文里已经有的读数，不走模型，不写档案。
-            if not redline_now and looks_like_body_comp_organize(user_line or text):
-                corpus = self._body_comp_organize_corpus(
-                    session, external_userid, user_line or text)
-                if corpus and has_body_comp_reading(corpus):
-                    return self._report_compare_reply(
-                        session, profile, open_kfid, external_userid, corpus)
 
             # 情绪 / 生活场景轻量标签 → 影子档案（不挡主链路）
             try:
@@ -3421,29 +3524,9 @@ class KfPipeline:
                 f"{dialog_excerpt(m.content, direction=m.direction)}"
                 for m in history if m.content not in current
             )
-            # 用药/诊断/急救不走餐次更正、分量并入或澄清续接，留给闸门
+            # 系统刚问过澄清时，下一句是在答那一问，不是新的意图猜测。
+            # 餐注、餐次、事实更正、运动补记改到理解之后，按模型意图决定。
             if not redline_now:
-                slot_ack = self._apply_meal_slot_correction(
-                    history, user_line, profile, records)
-                if slot_ack:
-                    msglog.log(open_kfid, external_userid, "out", slot_ack,
-                               gate_action="meal_slot")
-                    return slot_ack
-                # 分量/补剂先于事实更正：否则短句会被写成「客户更正」备注
-                portion_ack = self._attach_meal_annotation(
-                    history, user_line, profile, records)
-                if portion_ack:
-                    msglog.log(open_kfid, external_userid, "out", portion_ack,
-                               gate_action="meal_annotation")
-                    return portion_ack
-                corr_ack = self._remember_record_correction(
-                    history, user_line, profile, records)
-                if corr_ack:
-                    msglog.log(open_kfid, external_userid, "out", corr_ack,
-                               gate_action="fact_correction")
-                    logger.info("事实更正短回执 -> %s", external_userid[:8])
-                    return corr_ack
-                # 澄清的下一句：接回刚才那餐，避免「记录/前一个」被当成空记账再问一遍
                 follow = self._resolve_clarify_followup(
                     history, user_line, profile, records, msgid)
                 if follow:
@@ -3451,13 +3534,6 @@ class KfPipeline:
                                gate_action="clarify_followup")
                     logger.info("澄清续接不打转 -> %s", external_userid[:8])
                     return follow
-                archived = self._archive_prior_exercise(
-                    history, user_line, profile, records, msgid, texts)
-                if archived:
-                    msglog.log(open_kfid, external_userid, "out", archived,
-                               gate_action="exercise_archive")
-                    logger.info("运动档案补记 -> %s", external_userid[:8])
-                    return archived
             from shared.utils.portrait import build_portrait_facts
             portrait = build_portrait_facts(
                 client, health,
@@ -3495,11 +3571,24 @@ class KfPipeline:
             # 方案打卡的短答复先丢掉模型编的一餐，避免并进 open_meal 或另开晚餐。
             # 跳餐、说清吃了什么、没有打卡上下文时不在这里改。
             if not redline_now:
+                plan_title = (getattr(_pl, "title", None) or "") if _pl else ""
+                window_open = self._pending_plan_adherence.get(key) is not None
                 self._drop_invented_meal_for_plan_reply(
                     result, user_text_only(texts) or text, plan_names,
-                    (getattr(_pl, "title", None) or "") if _pl else "",
-                    window_open=self._pending_plan_adherence.get(key) is not None,
+                    plan_title, window_open=window_open,
                 )
+                # 关键词事实（对照、查记录、餐注、曲线、方案入口）只在模型意图对得上时才回复。
+                fact_reply = self._apply_understood_shortcuts(
+                    session=session, profile=profile, clients=clients,
+                    records=records, msglog=msglog,
+                    open_kfid=open_kfid, external_userid=external_userid,
+                    texts=texts, text=text, user_line=user_line or text,
+                    msgid=msgid, result=result, history=history,
+                    lab_ctx=lab_ctx, key=key, plan_names=plan_names,
+                    plan_title=plan_title, window_open=window_open,
+                )
+                if fact_reply is not None:
+                    return fact_reply
             # 模型没抽出饮食时，说清「吃了什么」仍是一餐。问句和「再加」不在这里硬改。
             # 能并进 open_meal 才标 append，窗口和记录仍由后面的代码复核。
             self._fill_stated_meal(
@@ -4617,14 +4706,10 @@ class KfPipeline:
         from shared.schemas.understanding import DietItem, ExtractedData
 
         last_out = last_assistant_text(history)
-        note = recent_portion_note(history, user_text)
-        # 分量/补剂备注写回最近一餐，不另开饮食记录
-        if is_meal_annotation(user_text) and meal_already_acked(history):
-            self._attach_meal_annotation(history, user_text, profile, records)
-            return f"记下了，这餐按「{user_text.strip()}」。"
-
+        # 没在答澄清时，餐注交给理解之后的代码事实，不在这里猜。
         if not is_clarify_prompt(last_out):
             return None
+        note = recent_portion_note(history, user_text)
         kind = followup_kind(user_text)
         if kind != "diet":
             return None
@@ -5060,6 +5145,19 @@ class KfPipeline:
         }
         self._arm_lab_compare_timeout(open_kfid, external_userid)
 
+    def _buffer_is_lab_compare(self, open_kfid: str, external_userid: str) -> bool:
+        """防抖里是否已经有对照句。只看，不取走。"""
+        lines = []
+        for msg in self._buffered_lines(open_kfid, external_userid):
+            content = (getattr(msg, "content", "") or "").strip()
+            if not content:
+                continue
+            if not (is_lab_report_compare_ask(content, report_context=False)
+                    or is_sticky_lab_compare_ask(content)):
+                return False
+            lines.append(content)
+        return bool(lines)
+
     def _buffered_lines(self, open_kfid: str, external_userid: str) -> list:
         key = Debouncer.make_key(open_kfid, external_userid)
         backend = getattr(self.debouncer, "backend", None)
@@ -5256,6 +5354,10 @@ class KfPipeline:
         if not text:
             return False
         if not (looks_like_health_report(text) or looks_like_lab_report_caption(text)):
+            return False
+        # 缓冲里已经有对照句：不在识图失败时猜意图。描述跟那句一起进理解层。
+        if ((looks_like_lab_sheet(text) or looks_like_lab_report_caption(text))
+                and self._buffer_is_lab_compare(open_kfid, external_userid)):
             return False
         content = f"[报告] {text}"
         self._log_incoming(open_kfid, external_userid, content, "image")

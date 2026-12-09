@@ -70,7 +70,7 @@ class _Stub:
 
     def understand(self, *a, **k):
         self.calls += 1
-        raise AssertionError("体成分整理不得走模型")
+        raise AssertionError("体成分确认不该靠模型猜是谁")
 
 
 def _pipe(monkeypatch, page):
@@ -340,13 +340,29 @@ def test_compare_keeps_visceral_fat_label_and_current_value_delta():
 
 
 def test_organize_uses_code_numbers_not_model(monkeypatch):
+    from ai_platform.understand.understander import UnderstandResult
+    from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+
     pipe, _kf, stub = _pipe(monkeypatch, _image())
+
+    def _qa(*args, **kwargs):
+        stub.calls += 1
+        return UnderstandResult(
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+                risk_flags=["NONE"],
+            ),
+            parse_error=False, model="stub", raw="")
+
+    pipe.understander.understand = _qa
     _log_in(_PRIOR)
     _log_in("[报告] 2026-10-26 体重 72.85 BMI 27.4 体脂率 31.3 骨骼肌 44.3")
     reply = pipe._reply(
         ["按图片和上面的对话整理成今天的数据，括号里的内容不变"],
         KF, USER, "org-1")
-    assert stub.calls == 0
+    assert stub.calls == 1
     assert "内脂 10（11）" in reply
     assert "基础代谢 1456（1400）" in reply
     assert "水分 55.2（54.8）" in reply
