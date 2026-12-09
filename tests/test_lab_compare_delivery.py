@@ -249,7 +249,7 @@ def test_d2_counted_reports_without_context_compare_or_hold(monkeypatch):
     user, kf_id = "u_d2", "kf1"
     profile = _consent(user, kf_id)
     reply = pipe._reply(["这2份报告帮我做下对比"], kf_id, user, "d2")
-    assert eyes.understand_calls == 0
+    assert eyes.understand_calls == 1
     assert reply == sm.LAB_COMPARE_WAIT_IMAGE
     assert (kf_id, user) in pipe._pending_lab_compare
     assert "饮食" not in reply
@@ -260,7 +260,7 @@ def test_d2_counted_reports_without_context_compare_or_hold(monkeypatch):
     assert "目前只识别到一份" in reply
     assert "2026-10-12" in reply
     assert "/h5/lab-compare" not in reply
-    assert eyes.understand_calls == 0
+    assert eyes.understand_calls == 2
 
 
 def test_d3_same_batch_fail_and_compare_never_dup(monkeypatch):
@@ -277,7 +277,7 @@ def test_d3_same_batch_fail_and_compare_never_dup(monkeypatch):
     ], kf_id, user, "d3")
     assert reply == sm.LAB_OCR_COMPARE_RESEND
     assert "血糖" not in reply and "覆盖" not in reply
-    assert eyes.understand_calls == 0
+    assert eyes.understand_calls == 1
     assert len(_records()) == 1
     assert (kf_id, user) in pipe._pending_lab_compare
     assert _gates(user)[-1].gate_action == "lab_ocr_resend"
@@ -290,7 +290,7 @@ def test_d3_same_batch_fail_and_compare_never_dup(monkeypatch):
         _image(user, "img1"),
     ])
     assert kf.sent == [sm.LAB_OCR_COMPARE_RESEND]
-    assert eyes.understand_calls == 0
+    assert eyes.understand_calls == 1
     assert len(_records()) == 1
     assert all(row.gate_action != "dup_ask" for row in _gates(user))
     assert not any("覆盖" in text for text in kf.sent)
@@ -303,7 +303,7 @@ def test_d3_same_batch_fail_and_compare_never_dup(monkeypatch):
         _text(user, "这2份报告帮我做下对比", "t2"),
     ])
     assert sm.LAB_OCR_RESEND in kf.sent or sm.LAB_OCR_COMPARE_RESEND in kf.sent
-    assert eyes.understand_calls == 0
+    assert eyes.understand_calls >= 1
     assert len(_records()) == 1
     assert all(row.gate_action != "dup_ask" for row in _gates(user))
     blob = "\n".join(kf.sent)

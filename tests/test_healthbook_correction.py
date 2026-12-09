@@ -60,7 +60,7 @@ class _FakeKf:
 
 
 class _Stub:
-    """理解层桩：更正短路径不应调用它；点评返回 None 走规则兜底。"""
+    """理解层先看更正。模型认成问答后，代码再核验写入。点评返回 None 走规则兜底。"""
 
     def __init__(self):
         self.calls = 0
@@ -69,8 +69,11 @@ class _Stub:
     def understand(self, message_batch, client_context, session_summary=""):
         self.calls += 1
         return UnderstandResult(
-            output=UnderstandingOutput(intent="chat", extracted_data=ExtractedData(),
-                                       draft_reply="不该走到模型"),
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+            ),
             parse_error=False, model="stub", raw="")
 
     def critique_photo(self, desc, **kwargs):
@@ -199,8 +202,8 @@ def test_white_is_yam_correction_updates_items_and_claim_matches(monkeypatch):
     # 回执与库一致，且不再是旧的含糊「更正记下」
     assert "已把这餐里的「肠粉或米皮卷」改成「铁棍山药（已经去皮）」" in reply
     assert "更正记下" not in reply
-    # 重算点评：按更正后的菜名、追问口吻；理解层未调用
-    assert stub.calls == 0
+    # 重算点评：按更正后的菜名、追问口吻。理解层先看过，再由代码核验。
+    assert stub.calls == 1
     assert stub.critiques and "铁棍山药" in stub.critiques[-1][0]
     assert stub.critiques[-1][1].get("followup") is True
     assert "肠粉" not in reply.split("改成", 1)[1]
@@ -285,7 +288,7 @@ def test_split_meal_records_update_together_and_book_shows_one_line(monkeypatch)
     assert [m["text"] for m in book["meals"]] == ["米饭、卤牛肉"]
     assert "已把这餐里的「红烧肉」改成「卤牛肉」" in reply
     assert "没改到" not in reply
-    assert stub.calls == 0
+    assert stub.calls == 1
 
 
 def test_do_not_borrow_previous_meal_dish_list(monkeypatch):
@@ -398,7 +401,7 @@ def test_brown_rice_substring_verifies_and_drops_old_calorie_line(monkeypatch):
     bad = [ln for ln in reply.splitlines()
            if "大卡" in ln and "米饭" in ln and "糙米饭" not in ln]
     assert bad == []
-    assert stub.calls == 0
+    assert stub.calls == 1
 
 
 def test_note_only_correction_says_note_not_corrected(monkeypatch):

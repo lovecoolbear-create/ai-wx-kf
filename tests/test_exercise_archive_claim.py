@@ -188,7 +188,7 @@ def test_followup_archives_the_prior_ride_when_the_first_turn_did_not(monkeypatc
     finally:
         s.close()
     reply = pipe._reply([ARCHIVE], KF, USER, "m-archive")
-    assert stub.calls == 0
+    assert stub.calls == 1
     assert "已记下" in reply
     assert "45.20" in reply
     assert "前天" in reply
@@ -217,7 +217,7 @@ def test_caption_then_archive_writes_once_and_does_not_claim_again(monkeypatch):
     assert "已记下" in first
     calls_after_photo = stub.calls
     second = pipe._reply([ARCHIVE], KF, USER, "m-archive")
-    assert stub.calls == calls_after_photo
+    assert stub.calls == calls_after_photo + 1
     assert second == ALREADY_IN_ARCHIVE
     assert "已记下" not in second
     assert "已经记下" not in second

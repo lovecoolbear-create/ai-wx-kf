@@ -569,7 +569,16 @@ def test_t_timeout_total_failure_keeps_ocr_retry_copy(monkeypatch):
         raise AssertionError("识别全失败且对比还挂着，不应走图片描述")
 
     def _forbid_understand(*args, **kwargs):
-        raise AssertionError("裸对比不应进入理解层")
+        from ai_platform.understand.understander import UnderstandResult
+        from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+        return UnderstandResult(
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+                risk_flags=["NONE"],
+            ),
+            parse_error=False, model="stub", raw="")
 
     monkeypatch.setattr(pipe, "_describe_customer_image", _forbid_describe)
     monkeypatch.setattr(pipe.understander, "understand", _forbid_understand)

@@ -22,6 +22,22 @@ class _P:
         self.gender = gender
 
 
+class _QaFirst:
+    """整体分析先经过理解层，指标仍由代码从草稿里读。"""
+
+    def understand(self, *args, **kwargs):
+        from ai_platform.understand.understander import UnderstandResult
+        from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+        return UnderstandResult(
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+                risk_flags=["NONE"],
+            ),
+            parse_error=False, model="stub", raw="")
+
+
 def test_mismatch_gender():
     m = identity_mismatch(_P(66, "女"), SimpleNamespace(age=70, gender="男", patient_name="张三"))
     assert m is not None
@@ -546,7 +562,7 @@ def test_overall_analysis_uses_draft_not_bmi(monkeypatch):
 
     kf = _FakeKf()
     pipe = KfPipeline(
-        kf=kf, understander=Understander(api_key=""),
+        kf=kf, understander=_QaFirst(),
         cursor_store=CursorStore(Path(workdir) / "c.json"))
     reply = pipe._reply([ask], open_kf, user, "ov1")
     assert "BMI" not in reply and "体脂" not in reply
@@ -579,7 +595,7 @@ def test_overall_ask_while_pending_is_analyze_only(monkeypatch):
 
     kf = _FakeKf()
     pipe = KfPipeline(
-        kf=kf, understander=Understander(api_key=""),
+        kf=kf, understander=_QaFirst(),
         cursor_store=CursorStore(Path(workdir) / "c.json"))
     pipe._pending_report_identity[(open_kf, user)] = {
         "payload": {

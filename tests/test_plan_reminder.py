@@ -165,11 +165,11 @@ def test_ack_confirms_the_send_and_names_the_script():
     assert CLARIFICATION_FALLBACK not in text
 
 
-def test_utterance_creates_reminder_and_skips_the_model(monkeypatch):
+def test_utterance_creates_reminder_after_understanding(monkeypatch):
     pipe, stub = _pipe(monkeypatch)
-    assert pipe._pre_dispatch(KF, USER, "上午9点你发消息提醒我吧") is True
-    assert stub.calls == 0
-    sent = pipe.kf.sent[-1]
+    assert pipe._pre_dispatch(KF, USER, "上午9点你发消息提醒我吧") is False
+    sent = pipe._reply(["上午9点你发消息提醒我吧"], KF, USER, "set")
+    assert stub.calls == 1
     assert "设好了" in sent
     assert "上午9点" in sent
     assert "今天鱼油按时吃了吗？" in sent
@@ -190,10 +190,10 @@ def test_utterance_creates_reminder_and_skips_the_model(monkeypatch):
 
 def test_cancel_stops_the_reminder(monkeypatch):
     pipe, stub = _pipe(monkeypatch)
-    assert pipe._pre_dispatch(KF, USER, "上午9点你发消息提醒我吧") is True
-    assert pipe._pre_dispatch(KF, USER, "不用提醒了") is True
-    assert stub.calls == 0
-    assert "已取消" in pipe.kf.sent[-1]
+    pipe._reply(["上午9点你发消息提醒我吧"], KF, USER, "set")
+    cancelled = pipe._reply(["不用提醒了"], KF, USER, "off")
+    assert stub.calls == 2
+    assert "已取消" in cancelled
     s = db.get_session()
     try:
         profile = ClientRepository(s).get_or_create(USER, KF)
@@ -242,13 +242,14 @@ def test_meeting_and_generic_reminders_do_not_set_plan_reminder(monkeypatch):
 
 def test_plan_checkin_phrases_set_reminder(monkeypatch):
     pipe, stub = _pipe(monkeypatch)
-    assert pipe._pre_dispatch(KF, USER, "每天9点提醒我吃方案") is True
-    assert stub.calls == 0
+    set_reply = pipe._reply(["每天9点提醒我吃方案"], KF, USER, "set")
+    assert stub.calls == 1
     row = _active_reminder()
     assert row is not None and row.hour == 9 and row.status == "active"
-    assert "设好了" in pipe.kf.sent[-1]
-    assert pipe._pre_dispatch(KF, USER, "不用提醒了") is True
-    assert pipe._pre_dispatch(KF, USER, "每天9点提醒我打卡") is True
+    assert "设好了" in set_reply
+    pipe._reply(["不用提醒了"], KF, USER, "off")
+    pipe._reply(["每天9点提醒我打卡"], KF, USER, "again")
+    assert stub.calls == 3
     row = _active_reminder()
     assert row is not None and row.hour == 9
 
@@ -430,7 +431,7 @@ def test_make_kf_sender_sends_menu_without_live_wecom():
 
 def test_change_after_today_send_waits_until_tomorrow(monkeypatch):
     pipe, _stub = _pipe(monkeypatch)
-    assert pipe._pre_dispatch(KF, USER, "上午9点你发消息提醒我吧") is True
+    pipe._reply(["上午9点你发消息提醒我吧"], KF, USER, "set")
     s = db.get_session()
     try:
         profile = ClientRepository(s).get_or_create(USER, KF)
@@ -443,10 +444,10 @@ def test_change_after_today_send_waits_until_tomorrow(monkeypatch):
         assert fired["sent"] == 1 and sent
     finally:
         s.close()
-    assert pipe._pre_dispatch(KF, USER, "改成下午3点提醒我") is True
-    assert "已经改成" in pipe.kf.sent[-1]
-    assert "下午3点" in pipe.kf.sent[-1]
-    assert "今天已经提醒过了" in pipe.kf.sent[-1]
+    changed = pipe._reply(["改成下午3点提醒我"], KF, USER, "move")
+    assert "已经改成" in changed
+    assert "下午3点" in changed
+    assert "今天已经提醒过了" in changed
     s = db.get_session()
     try:
         profile = ClientRepository(s).get_or_create(USER, KF)

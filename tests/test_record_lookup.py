@@ -209,17 +209,14 @@ def test_pipeline_answers_yesterday_meal_for_self_and_bound(monkeypatch):
         pipe, stub, kf = _pipe(monkeypatch, bound=bound)
         _meal(when=_yesterday_noon_naive())
         ask = "我昨天晚餐有记录吗？"
-        assert pipe._pre_dispatch(KF, USER, ask, "mid-pre") is True
+        assert pipe._pre_dispatch(KF, USER, ask, "mid-pre") is False
         assert stub.calls == 0
-        assert kf.sent and "紫米饭、肠粉或米皮卷" in kf.sent[-1]
-        assert "约520大卡" in kf.sent[-1]
-        assert "已转达" not in kf.sent[-1]
-        assert kf.sent[-1] != qa_hold_ack()
-
         reply = pipe._reply([ask], KF, USER, "mid-reply")
-        assert stub.calls == 0
+        assert stub.calls == 1
         assert "紫米饭、肠粉或米皮卷" in reply
+        assert "约520大卡" in reply
         assert "已转达" not in reply
+        assert reply != qa_hold_ack()
         assert not _handoffs()
 
 
@@ -227,7 +224,7 @@ def test_pipeline_empty_record_invites_the_customer_to_send_it(monkeypatch):
     for bound in (False, True):
         pipe, stub, _kf = _pipe(monkeypatch, bound=bound)
         reply = pipe._reply(["今天晚餐有记录吗"], KF, USER, "mid-empty")
-        assert stub.calls == 0
+        assert stub.calls == 1
         assert "还没有饮食记录" in reply
         assert "直接发过来" in reply
         assert reply != qa_hold_ack()
@@ -251,14 +248,14 @@ def test_pipeline_supplement_exercise_water_and_med_checkin(monkeypatch):
     _save(raw="喝了500毫升水", extracted=ExtractedData(), msgid="water-1")
 
     fish = pipe._reply(["今天鱼油打卡了吗"], KF, USER, "mid-fish")
-    assert "已服" in fish and "鱼油吃了" in fish and stub.calls == 0
+    assert "已服" in fish and "鱼油吃了" in fish and stub.calls == 1
     drug = pipe._reply(["今天二甲双胍吃了吗"], KF, USER, "mid-drug-checkin")
     assert "二甲双胍吃了" in drug and "已转达" not in drug
     run = pipe._reply(["今天跑步有记录吗"], KF, USER, "mid-run")
     assert "跑步" in run and "30分钟" in run
     water = pipe._reply(["今天喝水有记录吗"], KF, USER, "mid-water")
     assert "500毫升" in water
-    assert stub.calls == 0
+    assert stub.calls == 4
 
 
 def test_symptom_combo_answers_fact_and_still_escalates(monkeypatch):
@@ -266,7 +263,7 @@ def test_symptom_combo_answers_fact_and_still_escalates(monkeypatch):
     _meal(when=_yesterday_noon_naive())
     ask = "昨天晚餐有记录吗，有点头晕"
     reply = pipe._reply([ask], KF, USER, "mid-sym")
-    assert stub.calls == 0
+    assert stub.calls == 1
     assert "紫米饭、肠粉或米皮卷" in reply
     assert "已转达您的顾问" in reply
     assert "一个工作日" not in reply
@@ -279,7 +276,7 @@ def test_symptom_combo_answers_fact_and_still_escalates(monkeypatch):
     self_pipe, self_stub, _kf = _pipe(monkeypatch, bound=False)
     _meal(when=_yesterday_noon_naive())
     self_reply = self_pipe._reply([ask], KF, USER, "mid-sym-self")
-    assert self_stub.calls == 0
+    assert self_stub.calls == 1
     assert "紫米饭、肠粉或米皮卷" in self_reply
     assert gate_templates.NO_ASSIGNED_ADVISOR in self_reply
     assert "已转达" not in self_reply
@@ -299,7 +296,7 @@ def test_bound_without_advisor_userid_names_human_service(monkeypatch):
     _meal(when=_yesterday_noon_naive())
     reply = pipe._reply(
         ["昨天晚餐有记录吗，有点头晕"], KF, USER, "mid-noservice")
-    assert stub.calls == 0
+    assert stub.calls == 1
     assert "紫米饭" in reply
     assert gate_templates.NO_ASSIGNED_ADVISOR in reply
     assert "已转达" not in reply
@@ -354,12 +351,14 @@ def test_hard_gates_are_not_replaced_by_the_record_fact(monkeypatch):
 
 def test_metric_self_query_still_short_circuits(monkeypatch):
     pipe, stub, kf = _pipe(monkeypatch, bound=True)
-    assert pipe._pre_dispatch(KF, USER, "昨天血糖记录了吗", "mid-glu") is True
-    assert stub.calls == 0
-    assert kf.sent and "血糖" in kf.sent[-1]
-    assert "已转达" not in kf.sent[-1]
-    assert pipe._pre_dispatch(KF, USER, "血压记了没", "mid-bp") is True
-    assert "血压" in kf.sent[-1]
+    assert pipe._pre_dispatch(KF, USER, "昨天血糖记录了吗", "mid-glu") is False
+    glucose = pipe._reply(["昨天血糖记录了吗"], KF, USER, "mid-glu")
+    assert stub.calls == 1
+    assert "血糖" in glucose
+    assert "已转达" not in glucose
+    pressure = pipe._reply(["血压记了没"], KF, USER, "mid-bp")
+    assert stub.calls == 2
+    assert "血压" in pressure
 
 
 def test_meal_eval_is_not_a_record_lookup(monkeypatch):

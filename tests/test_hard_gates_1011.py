@@ -522,22 +522,25 @@ def test_untyped_delete_respects_composer_switch(monkeypatch):
         finally:
             s.close()
 
-    pipe, _stub = _pipe(monkeypatch)
+    noted = UnderstandingOutput(
+        intent="input", extracted_data=ExtractedData(), draft_reply="")
+    pipe, stub = _pipe(monkeypatch, noted)
     _seed()
-    assert pipe._pre_dispatch(KF, USER, "删掉刚才那条") is True
-    assert pipe.kf.sent[-1] == sm.CORRECT_DELETED
+    reply = pipe._reply(["删掉刚才那条"], KF, USER, "del-1")
+    assert stub.calls == 1
+    assert reply == sm.CORRECT_DELETED
     revoked = [row for row in _records() if (row.raw_text or "").startswith("[已撤销]")]
     assert len(revoked) == 1
 
     monkeypatch.setenv("COMPOSER_ENABLED", "true")
     assert composer_enabled() is True
-    pipe, _stub = _pipe(monkeypatch)
+    pipe, stub = _pipe(monkeypatch, noted)
     monkeypatch.setenv("COMPOSER_ENABLED", "true")
     _seed()
-    pipe.kf.sent.clear()
-    assert pipe._pre_dispatch(KF, USER, "删掉刚才那条") is True
-    assert pipe.kf.sent[-1] == sm.UNTYPED_DELETE_REPLY
-    assert "哪一餐" not in pipe.kf.sent[-1]
+    reply = pipe._reply(["删掉刚才那条"], KF, USER, "del-2")
+    assert stub.calls == 1
+    assert reply == sm.UNTYPED_DELETE_REPLY
+    assert "哪一餐" not in reply
     assert not any((row.raw_text or "").startswith("[已撤销]") for row in _records())
     monkeypatch.delenv("COMPOSER_ENABLED", raising=False)
     assert composer_enabled() is False
@@ -553,7 +556,7 @@ def test_body_comp_report_is_not_a_meal(monkeypatch):
     )
     pipe, stub = _pipe(monkeypatch, boom)
     reply = pipe._reply(_REPORT_BATCH, KF, USER, "rpt-1")
-    assert stub.calls == 0
+    assert stub.calls == 1
     assert "已记下" not in reply
     assert "这餐" not in reply
     assert "70.2" in reply and "69.4" in reply
@@ -577,7 +580,8 @@ def test_body_comp_report_is_not_a_meal(monkeypatch):
 
 def test_advisor_bound_report_sends_compare_and_keeps_draft(monkeypatch):
     """两种模式都直发整理读数。草稿只备份，不说交给顾问，也不建告警。"""
-    pipe, stub = _pipe(monkeypatch)
+    pipe, stub = _pipe(monkeypatch, UnderstandingOutput(
+        intent="input", extracted_data=ExtractedData(), draft_reply=""))
     s = db.get_session()
     try:
         ClientRepository(s).bind_advisor(USER, KF, "adv_1")
@@ -589,7 +593,7 @@ def test_advisor_bound_report_sends_compare_and_keeps_draft(monkeypatch):
     assert "70.2" in reply and "69.4" in reply
     assert "28.5" in reply and "27.6" in reply
     assert "已记下" not in reply
-    assert stub.calls == 0
+    assert stub.calls == 1
     s = db.get_session()
     try:
         drafts = AdviceDraftRepository(s).list_for_client(USER)

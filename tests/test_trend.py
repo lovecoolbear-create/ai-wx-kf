@@ -45,7 +45,11 @@ class ChatUnderstander:
         from ai_platform.understand.understander import UnderstandResult
         from shared.schemas.understanding import UnderstandingOutput
         return UnderstandResult(
-            output=UnderstandingOutput(intent="chat", extracted_data=ExtractedData()),
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+            ),
             parse_error=False, model="stub", raw="")
 
 

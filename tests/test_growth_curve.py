@@ -113,14 +113,31 @@ def test_growth_url_sign():
 
 
 def test_wechat_growth_keyword(env, monkeypatch):
+    from ai_platform.understand.understander import UnderstandResult
+    from shared.schemas.understanding import UnderstandingOutput
+
+    class _Qa:
+        def understand(self, *args, **kwargs):
+            return UnderstandResult(
+                output=UnderstandingOutput(
+                    intent="qa", qa_subtype="lifestyle",
+                    extracted_data=ExtractedData(),
+                    draft_reply="理解层先看过。",
+                    risk_flags=["NONE"],
+                ),
+                parse_error=False, model="stub", raw="")
+
     kf = FakeKf()
-    understander = Understander(api_key="x")
-    understander.api_key = ""
-    pipe = KfPipeline(kf=kf, understander=understander,
+    pipe = KfPipeline(kf=kf, understander=_Qa(),
                       cursor_store=CursorStore(Path(env) / "c.json"))
     msg = {"msgtype": "text", "origin": 3, "external_userid": USER,
            "msgid": "g1", "text": {"content": "看看我的成长曲线"}}
-    asyncio.run(pipe._process_msg(KF, msg))
+
+    async def _go():
+        await pipe._process_msg(KF, msg)
+        await pipe.debouncer.flush_all()
+
+    asyncio.run(_go())
     assert len(kf.sent) == 1
     assert "h5/growth" in kf.sent[0]
     assert "成长曲线" in kf.sent[0]

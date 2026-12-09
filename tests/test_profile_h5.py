@@ -122,19 +122,36 @@ def test_keyword_sends_signed_link(env_db, monkeypatch):
         def get_media(self, m):
             raise NotImplementedError
 
+    from ai_platform.understand.understander import UnderstandResult
+    from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+
+    class _Qa:
+        def understand(self, *args, **kwargs):
+            return UnderstandResult(
+                output=UnderstandingOutput(
+                    intent="qa", qa_subtype="lifestyle",
+                    extracted_data=ExtractedData(),
+                    draft_reply="理解层先看过。",
+                    risk_flags=["NONE"],
+                ),
+                parse_error=False, model="stub", raw="")
+
     kf = FakeKf()
-    understander = Understander(api_key="x")
-    understander.api_key = ""
-    pipe = KfPipeline(kf=kf, understander=understander,
+    pipe = KfPipeline(kf=kf, understander=_Qa(),
                       cursor_store=CursorStore(Path(env_db) / "c.json"))
 
     n = {"i": 0}
 
     def say(text: str) -> None:
         n["i"] += 1
-        asyncio.run(pipe._process_msg(KF, {
-            "msgtype": "text", "origin": 3, "external_userid": USER,
-            "msgid": f"m{n['i']}", "text": {"content": text}}))
+
+        async def _go():
+            await pipe._process_msg(KF, {
+                "msgtype": "text", "origin": 3, "external_userid": USER,
+                "msgid": f"m{n['i']}", "text": {"content": text}})
+            await pipe.debouncer.flush_all()
+
+        asyncio.run(_go())
 
     say("完善资料")  # 未授权：只提示授权，不给链接
     assert "/h5/profile" not in kf.sent[-1]

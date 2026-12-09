@@ -442,7 +442,7 @@ def test_meal_followup_does_not_override_metrics_or_diagnosis(monkeypatch):
 
 
 def test_portion_note_does_not_open_second_diet_record(monkeypatch):
-    chat = UnderstandingOutput(intent="chat", extracted_data=ExtractedData(),
+    chat = UnderstandingOutput(intent="input", extracted_data=ExtractedData(),
                                draft_reply="好")
     pipe, _stub = _pipe(monkeypatch, chat)
     s = db.get_session()
@@ -471,8 +471,9 @@ def test_portion_note_does_not_open_second_diet_record(monkeypatch):
 
 
 def test_fact_correction_short_ack_and_meal_slot(monkeypatch):
-    chat = UnderstandingOutput(intent="chat", extracted_data=ExtractedData(),
-                               draft_reply="模型不该再点评")
+    chat = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle", extracted_data=ExtractedData(),
+        draft_reply="模型不该再点评")
     pipe, stub = _pipe(monkeypatch, chat)
     s = db.get_session()
     try:
@@ -490,7 +491,7 @@ def test_fact_correction_short_ack_and_meal_slot(monkeypatch):
     finally:
         s.close()
     _say(pipe, "营养粉不是奶粉", "m-fix")
-    assert stub.calls == 0
+    assert stub.calls == 1
     assert any("加上备注" in m and "营养粉" in m for m in pipe.kf.sent)
     _say(pipe, "改成晚餐", "m-slot")
     s = db.get_session()
@@ -569,13 +570,14 @@ def test_glucose_checkin_after_meal_is_not_a_correction(monkeypatch):
 
 
 def test_real_corrections_still_rewrite_the_meal(monkeypatch):
-    chat = UnderstandingOutput(intent="chat", extracted_data=ExtractedData(),
-                               draft_reply="模型不该再点评")
+    chat = UnderstandingOutput(
+        intent="qa", qa_subtype="lifestyle", extracted_data=ExtractedData(),
+        draft_reply="模型不该再点评")
     pipe, stub = _pipe(monkeypatch, chat)
     pid = _seed_acked_meal()
     _say(pipe, "那盘其实是鸡胸", "m-chicken")
     _say(pipe, "营养粉不是奶粉", "m-powder")
-    assert stub.calls == 0
+    assert stub.calls == 2
     # 单菜「那盘其实是鸡胸」：按项替换并核验；「营养粉不是奶粉」只是备注
     assert any("已把这餐里的「菠萝炒饭」改成「鸡胸」" in m for m in pipe.kf.sent)
     assert any("加上备注" in m and "营养粉" in m for m in pipe.kf.sent)
@@ -592,8 +594,9 @@ def test_real_corrections_still_rewrite_the_meal(monkeypatch):
 
 
 def test_bp_correction_updates_sys_and_dia(monkeypatch):
-    chat = UnderstandingOutput(intent="chat", extracted_data=ExtractedData(),
-                               draft_reply="不该走模型")
+    chat = UnderstandingOutput(
+        intent="input", extracted_data=ExtractedData(),
+        draft_reply="不该走模型")
     pipe, stub = _pipe(monkeypatch, chat)
     s = db.get_session()
     try:
@@ -609,7 +612,7 @@ def test_bp_correction_updates_sys_and_dia(monkeypatch):
     finally:
         s.close()
     _say(pipe, "血压记错了，其实是128/82", "m-bp")
-    assert stub.calls == 0
+    assert stub.calls == 1
     assert any("128/82" in m for m in pipe.kf.sent)
     s = db.get_session()
     try:

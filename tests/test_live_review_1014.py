@@ -208,9 +208,24 @@ def test_image_only_after_friend_caption_does_not_ask_to_log(monkeypatch):
 
 def test_bare_fenxi_with_report_batch_is_overall(monkeypatch):
     """裸「分析下」旁边有 [体检报告]，走整体分析并写入 message_log。"""
+    from ai_platform.understand.understander import UnderstandResult
+    from shared.schemas.understanding import ExtractedData, UnderstandingOutput
+
     user, kf = "u_bare", "kf1"
     workdir = _setup(monkeypatch, "t_bare_overall_")
     pipe, _kf = _pipe(workdir)
+
+    def _qa(*args, **kwargs):
+        return UnderstandResult(
+            output=UnderstandingOutput(
+                intent="qa", qa_subtype="lifestyle",
+                extracted_data=ExtractedData(),
+                draft_reply="理解层先看过。",
+                risk_flags=["NONE"],
+            ),
+            parse_error=False, model="stub", raw="")
+
+    pipe.understander.understand = _qa
     _consent(user, kf)
     s = db.get_session()
     try:
