@@ -56,9 +56,8 @@ def test_dashboard_renders(env):
     resp = env.get(f"/workbench/dashboard?t={TOKEN}")
     assert resp.status_code == 200
     assert "今日任务" in resp.text or "每日一屏" in resp.text
-    assert "例行催办" in resp.text
-    assert "例外 / 红线" in resp.text
-    assert "不可批量" in resp.text
+    assert "晨报" in resp.text
+    assert 'data-no-defer="1"' in resp.text
 
 
 def test_dashboard_broken_detection(env):
@@ -74,8 +73,8 @@ def test_dashboard_broken_detection(env):
 
 def test_dashboard_separates_routine_and_critical(env):
     resp = env.get(f"/workbench/dashboard?t={TOKEN}")
-    assert "须本人处理" in resp.text
-    assert "发送所选催办" in resp.text
+    assert "低血糖" in resp.text
+    assert 'data-no-defer="1"' in resp.text
     s = db.get_session()
     assert AlertRepository(s).count_by_status().get("open", 0) >= 2
     s.close()
