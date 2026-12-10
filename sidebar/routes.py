@@ -24,6 +24,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 import html
 import secrets
 from urllib.parse import quote, urlencode
@@ -44,6 +46,8 @@ from shared.utils.advisor_scope import client_in_advisor_scope
 from shared.utils.safety_conflict import find_safety_conflicts
 from shared.utils.shadow_trend import LABELS, render_shadow_trend_charts
 import os
+
+logger = logging.getLogger("sidebar")
 
 
 def _allowed_advisors() -> list[str]:
@@ -145,6 +149,14 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
                 pending=pending,
                 extra_texts=recent,
             )
+            from shared.solar.apply import copilot_offer, render_copilot_card
+            solar_html = ""
+            try:
+                offer = copilot_offer(
+                    session, external_userid=u, client_id=client.id)
+                solar_html = render_copilot_card(t, u, adv, offer)
+            except Exception:
+                logger.exception("节气草稿卡未生成")
             followup_html = _followup_section(
                 session, t, u, adv,
                 nudge_u=(nudge_u or "").strip(),
@@ -167,6 +179,7 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
                 bound_advisor=getattr(client, "bound_advisor_userid", None),
                 advisor=adv,
                 followup_html=followup_html,
+                solar_html=solar_html,
             )
         finally:
             session.close()
@@ -242,6 +255,41 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
         return RedirectResponse(
             url=_back_url(t, u, adv, ok="草稿已生成"),
             status_code=303)
+
+    @router.post("/solar-tip")
+    def solar_tip_choice(
+        request: Request,
+        t: str = Form(...),
+        u: str = Form(...),
+        choice: str = Form(...),
+        template_id: str = Form(""),
+        term: str = Form(""),
+        theme: str = Form(""),
+        sentence: str = Form(""),
+        advisor: str = Query(""),
+    ):
+        """副驾驶点「带上」或「不用」。不向客户发送。"""
+        _auth(t)
+        adv = _require_advisor(request, advisor)
+        init_db()
+        session = get_session()
+        message = "未记录"
+        try:
+            client = _owned_client_or_none(session, u, adv)
+            from shared.solar.apply import copilot_choose
+            if client is None:
+                message = "客户不存在"
+            else:
+                result = copilot_choose(
+                    session, external_userid=u, client_id=client.id,
+                    open_kfid=client.open_kfid or "", choice=choice,
+                    template_id=template_id, term=term, theme=theme,
+                    sentence=sentence)
+                message = result.get("message") or message
+        finally:
+            session.close()
+        return RedirectResponse(
+            url=_back_url(t, u, adv, ok=message), status_code=303)
 
     @router.post("/bind")
     def sidebar_bind(
@@ -674,7 +722,8 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
                    service_mode: str | None = None,
                    bound_advisor: str | None = None,
                    advisor: str = "",
-                   followup_html: str = "") -> str:
+                   followup_html: str = "",
+                   solar_html: str = "") -> str:
     """有数据才出板块；禁忌置顶红条；冲突仅顾问可见；体征优先曲线。"""
     vitals = shadow.get("vitals") or []
     meals = shadow.get("meals") or []
@@ -856,6 +905,8 @@ def _render_panels(t: str, u: str, shadow: dict, pending: list,
     parts.append(
         f"<section id='howami-section'><h2>回复草稿</h2>{draft_html}</section>"
     )
+    if solar_html:
+        parts.append(solar_html)
 
     # 7) 服务模式收到底部（不挡禁忌/档案一屏）
     me = me_url(u)

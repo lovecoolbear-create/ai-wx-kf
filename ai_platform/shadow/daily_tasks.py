@@ -37,6 +37,7 @@ KIND_PRIORITY = {
     "safety_pending": 50,
     "draft_review": 60,
     "reengage": 70,
+    "solar_yellow": 25,
 }
 
 KIND_LABEL = {
@@ -47,6 +48,7 @@ KIND_LABEL = {
     "safety_pending": "安全待确认",
     "draft_review": "草稿待审",
     "reengage": "复联建议",
+    "solar_yellow": "节气层跟进",
 }
 
 # 告警 flag → 给人看的标题（禁止直接甩英文码）

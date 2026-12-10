@@ -2131,6 +2131,11 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                     routine.append((a, c, script, eligible, reason))
                 else:
                     exceptions.append((a, c, eligible, reason))
+            try:
+                from shared.solar.apply import green_digest
+                solar_digest = green_digest(session, task_date)
+            except Exception:
+                solar_digest = {"date": task_date, "green": 0, "appended": 0}
         finally:
             session.close()
         body = _render_today_tasks(
@@ -2141,7 +2146,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             msg=msg, err=err,
             now_task=now_task, now_why=now_why,
             queue=today_queue,
-            followup_uid=fu_uid, followup_outcome=fu_outcome)
+            followup_uid=fu_uid, followup_outcome=fu_outcome,
+            solar_digest=solar_digest)
         return _html(body, adv, set_cookie=bool(advisor and adv))
 
     @router.post("/dashboard/refresh")
@@ -5047,7 +5053,8 @@ def _render_today_tasks(t, rows, stats, kind_label,
                         msg: str = "", err: str = "",
                         now_task=None, now_why: str = "",
                         queue=None, followup_uid: str = "",
-                        followup_outcome=None) -> str:
+                        followup_outcome=None,
+                        solar_digest=None) -> str:
     esc = html.escape
     msg_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
                 f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(msg)}</div>'
@@ -5190,8 +5197,17 @@ def _render_today_tasks(t, rows, stats, kind_label,
 
     follow_html = _render_today_followup(
         t, queue, followup_uid=followup_uid, followup_outcome=followup_outcome)
+    solar_block = ""
+    if solar_digest:
+        solar_block = (
+            "<div class=\"card\"><h2>节气留痕（绿）</h2>"
+            f"<div class=\"meta\">今日 {int(solar_digest.get('green') or 0)} 条，"
+            f"其中带贴士 {int(solar_digest.get('appended') or 0)} 条。"
+            "只汇总，不逐条进待办。</div></div>"
+        )
     content = f"""
     {msg_html}{err_html}
+    {solar_block}
     {follow_html}
     <div class="scard" style="margin-bottom:12px">
       <div class="shead"><b>今日任务</b> <span class="badge">{open_n}</span>

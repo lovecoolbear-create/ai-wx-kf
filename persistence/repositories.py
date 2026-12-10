@@ -1049,7 +1049,8 @@ class AlertRepository:
         self.s = session
 
     def raise_alerts(self, open_kfid: str, external_userid: str,
-                     flags: list[str], reasons: list[str], raw_text: str) -> None:
+                     flags: list[str], reasons: list[str], raw_text: str,
+                     reply_text: str | None = None) -> None:
         """同类 open 告警去重：刷新原条（次数+1、内容/时间更新），不刷屏工作台"""
         from datetime import datetime
         for flag in flags:
@@ -1063,10 +1064,13 @@ class AlertRepository:
                 existing.detail = "; ".join(reasons)
                 existing.raw_text = raw_text[:500]
                 existing.created_at = datetime.utcnow()  # 置顶提醒：最新触发
+                if reply_text is not None:
+                    existing.reply_text = reply_text
             else:
                 self.s.add(AlertLog(
                     open_kfid=open_kfid, external_userid=external_userid,
-                    flag=flag, detail="; ".join(reasons), raw_text=raw_text[:500]))
+                    flag=flag, detail="; ".join(reasons), raw_text=raw_text[:500],
+                    reply_text=reply_text or ""))
         self.s.commit()
 
     def list_alerts(self, status: Optional[str] = None,

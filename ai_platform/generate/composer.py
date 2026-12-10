@@ -465,6 +465,17 @@ def reply_text(result) -> str | None:
     return text or None
 
 
+def append_locked_tip(reply: str, sentence: str) -> str:
+    """把已经选定的一句贴在回复末尾。不改写 sentence，也不另写一句。"""
+    body = (reply or "").rstrip()
+    line = (sentence or "").strip()
+    if not body or not line:
+        return body
+    if body.endswith(line):
+        return body
+    return body + "\n" + line
+
+
 # 堵车、累、分心：接住这件事。不是在问方案/打卡。
 _DAILY_LIFE_RE = re.compile(
     r"堵车|好堵|塞车|堵死|大堵|分心|走神|耗神|犯困|加班|心情|"
