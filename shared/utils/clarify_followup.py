@@ -278,14 +278,93 @@ def should_recritique_recent_meal(text: str) -> bool:
 _HOLD_STOMACH = re.compile(r"胃疼|胃痛")
 
 
-def symptom_for_advisor_hold(text: str, output=None) -> bool:
-    """要不要按症状交给顾问：症状词、胃疼，或模型抽出的症状/危急读数。"""
+def _symptom_strings(output) -> list:
+    if output is None:
+        return []
+    ex = getattr(output, "extracted_data", None)
+    if ex is None:
+        return []
+    return list(getattr(ex, "symptoms", None) or [])
+
+
+def _critical_metric_labels(output) -> list[str]:
+    if output is None:
+        return []
+    ex = getattr(output, "extracted_data", None)
+    if ex is None:
+        return []
+    labels: list[str] = []
+    for item in (getattr(ex, "metrics", None) or []):
+        if not _extracted_metric_is_critical(item):
+            continue
+        kind = str(getattr(item, "type", "") or "")
+        value = getattr(item, "value", "")
+        labels.append(f"{kind}={value}")
+    return labels
+
+
+def symptom_hold_cause(text: str, output=None) -> str:
+    """症状暂缓的原因。空串表示不暂缓。
+
+    text：原文里的症状词、胃疼，或睡眠同时带的求医/用药/困扰。
+    extracted：词表没中，是理解层抽出的症状或危急读数单独触发的。
+    单说睡眠时，抽出的睡眠说法本身不算。
+    """
+    from shared.solar.policy import (
+        counted_symptoms, sleep_extra_concern, sleep_talk_only,
+    )
     from shared.utils.utterance_safety import symptom_topic
-    if symptom_topic(text or ""):
-        return True
-    if _HOLD_STOMACH.search(text or ""):
-        return True
-    return extracted_symptom_or_critical(output)
+
+    blob = text or ""
+    if sleep_talk_only(blob):
+        if counted_symptoms(blob, _symptom_strings(output)) or _critical_metric_labels(output):
+            return "extracted"
+        return ""
+    if symptom_topic(blob) or _HOLD_STOMACH.search(blob) or sleep_extra_concern(blob):
+        return "text"
+    if extracted_symptom_or_critical(output):
+        return "extracted"
+    return ""
+
+
+def symptom_for_advisor_hold(text: str, output=None) -> bool:
+    """要不要按症状交给顾问：症状词、胃疼，或模型抽出的症状/危急读数。
+
+    单说睡眠不算。同句带求医、用药、其他症状或明显困扰求助时，仍算。
+    """
+    return bool(symptom_hold_cause(text, output))
+
+
+def symptom_hold_detail(text: str, output=None) -> str:
+    """转交告警的 detail。抽取单独触发时注明字段和抽出的值。"""
+    if symptom_hold_cause(text, output) != "extracted":
+        return "symptom_hold"
+    from shared.solar.policy import counted_symptoms, sleep_talk_only
+
+    blob = text or ""
+    symptoms = _symptom_strings(output)
+    if sleep_talk_only(blob):
+        symptoms = counted_symptoms(blob, symptoms)
+    else:
+        symptoms = [item for item in symptoms if str(item).strip()]
+    fields: list[str] = []
+    values: list[str] = []
+    if symptoms:
+        fields.append("extracted_data.symptoms")
+        values.extend(str(item).strip() for item in symptoms if str(item).strip())
+    metrics = _critical_metric_labels(output)
+    if metrics:
+        fields.append("extracted_data.metrics")
+        values.extend(metrics)
+    if not fields:
+        return "symptom_hold"
+    shown = "|".join(values)[:200]
+    return (
+        "symptom_hold;trigger_field="
+        + ",".join(fields)
+        + ";values="
+        + shown
+    )
 
 
 def extracted_symptom_or_critical(output) -> bool:

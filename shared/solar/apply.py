@@ -11,7 +11,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from persistence.models import AlertLog, MessageLog, SolarTipEvent, SolarTipState
-from persistence.repositories import AdvisorTaskRepository, AlertRepository
+from persistence.repositories import (
+    SESSION_SUMMARY_MINUTES, AdvisorTaskRepository, AlertRepository,
+)
 from shared.solar.policy import CustomerTipState, decide_tip, register_removal
 from shared.solar.table import load_table
 
@@ -117,12 +119,47 @@ def prior_mood_texts(session: Session, external_userid: str, now: datetime,
 
 
 def latest_inbound(session: Session, external_userid: str) -> str:
-    row = session.scalar(
-        select(MessageLog.content).where(
+    row = _latest_inbound_row(session, external_userid)
+    return str(row.content or "") if row is not None else ""
+
+
+def _latest_inbound_row(session: Session, external_userid: str) -> MessageLog | None:
+    return session.scalar(
+        select(MessageLog).where(
             MessageLog.external_userid == external_userid,
             MessageLog.direction == "in")
         .order_by(MessageLog.id.desc()).limit(1))
-    return str(row or "")
+
+
+def previous_customer_text(session: Session, external_userid: str, *,
+                           open_kfid: str, current_text: str,
+                           now: datetime) -> str:
+    """同一会话里紧邻的上一句客户原话。没有就返回空串。
+
+    会话指同一客户、同一客服号，且该句落在理解层 session_summary 的时间窗内
+    （SESSION_SUMMARY_MINUTES，默认 4 小时）。只读 direction=in。
+    出站回复不取，也不把上一句客户原话隔断。当前句若已经入库，只跳过最新一条相同原文。
+    再早的客户原话不看。窗口外的那一条算上一会话，不取。
+    """
+    moment = _as_utc(now)
+    start = moment - timedelta(minutes=SESSION_SUMMARY_MINUTES)
+    rows = session.scalars(
+        select(MessageLog).where(
+            MessageLog.external_userid == external_userid,
+            MessageLog.open_kfid == open_kfid,
+            MessageLog.direction == "in",
+        ).order_by(MessageLog.id.desc()).limit(6)).all()
+    skip = (current_text or "").strip()
+    for row in rows:
+        content = (row.content or "").strip()
+        if skip and content == skip:
+            skip = ""
+            continue
+        created = _as_utc(row.created_at) if row.created_at is not None else None
+        if created is None or created < start:
+            return ""
+        return row.content or ""
+    return ""
 
 
 def _alert_bundle(reason: str, customer_text: str, reply: str) -> str:
@@ -202,9 +239,13 @@ def apply_kf_turn(session: Session, *, external_userid: str, open_kfid: str,
         session, external_userid, client_id)
     moods = prior_mood_texts(
         session, external_userid, moment, book.low_mood_window_days, user_text)
+    previous = previous_customer_text(
+        session, external_userid, open_kfid=open_kfid or "",
+        current_text=user_text, now=moment)
     flags = list(alerts or [])
     plan = decide_tip(
         user_text=user_text, reply=reply, now=moment,
+        previous_customer_text=previous,
         gate_action=gate_action, alerts=flags,
         extracted_symptoms=extracted_symptoms,
         extracted_metrics=extracted_metrics,
@@ -238,6 +279,7 @@ def apply_kf_turn(session: Session, *, external_userid: str, open_kfid: str,
     if persisted != alerts_persisted:
         plan = decide_tip(
             user_text=user_text, reply=reply, now=moment,
+            previous_customer_text=previous,
             gate_action=gate_action, alerts=flags,
             extracted_symptoms=extracted_symptoms,
             extracted_metrics=extracted_metrics,
@@ -275,9 +317,14 @@ def copilot_offer(session: Session, *, external_userid: str,
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     state = _state_of(_load_row(session, external_userid), book.cooldown_days)
-    text = user_text or latest_inbound(session, external_userid)
+    row = _latest_inbound_row(session, external_userid)
+    text = user_text or (str(row.content or "") if row is not None else "")
+    kf = (row.open_kfid if row is not None else "") or ""
+    previous = previous_customer_text(
+        session, external_userid, open_kfid=kf, current_text=text, now=moment)
     plan = decide_tip(
         user_text=text, reply="（顾问草稿，不自动发送）", now=moment,
+        previous_customer_text=previous,
         prior_inbound_count=99, state=state, customer_initiated=True,
         alerts_persisted=False, advisor_bound=False,
         self_reports=self_reports(session, external_userid, client_id),
