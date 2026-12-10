@@ -237,10 +237,102 @@ def test_defer_needs_duration_and_reason_and_leaves_a_trace(env):
     finally:
         session.close()
     page = env.get(f"/workbench/dashboard?t={TOKEN}")
-    assert "客户正在开会" in page.text or "延期" in page.text
+    assert "客户正在开会" in page.text
 
 
-def test_outreach_send_unchanged_import():
-    """发送校验仍是原来的 48 小时函数，不在本文件改它。"""
+def test_defer_extends_from_the_existing_deadline_not_from_now(env):
+    session = db.get_session()
+    client = ClientRepository(session).get_or_create("wmPhase2Defer0001", "kf1")
+    client.nickname = "吴女士"
+    session.add(MessageLog(
+        open_kfid="kf1", external_userid=client.external_userid, direction="in",
+        content="在", created_at=datetime.now(timezone.utc)))
+    session.add(AlertLog(
+        external_userid=client.external_userid, open_kfid="kf1",
+        flag="MISSING_CHECKIN", detail="未记", status="open"))
+    session.commit()
+    session.close()
+    before = datetime.now(timezone.utc)
+    env.get(f"/workbench/dashboard?t={TOKEN}")
+    tid = _task_id("vital_gap", "wmPhase2Defer0001")
+    env.post(
+        f"/workbench/dashboard/task-later?t={TOKEN}",
+        data={"rid": str(tid), "defer_hours": "2", "defer_reason": "会后联系"},
+        follow_redirects=False)
+    session = db.get_session()
+    try:
+        task = AdvisorTaskRepository(session).get(tid)
+        end = task.defer_until
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        # 打卡类原截止是当天 23:59（北京），顺延 2 小时，不是从点击时刻加 2 小时。
+        assert end - before > timedelta(hours=3)
+    finally:
+        session.close()
+
+
+def test_dynamics_groups_are_mutually_exclusive():
+    from shared.utils.workbench_phase2 import classify_dynamics
+    from types import SimpleNamespace
+    client = SimpleNamespace(shadow_data={})
+
+    def fact(missed, glucose=None):
+        metrics = []
+        if glucose is not None:
+            metrics.append({
+                "code": "blood_glucose", "delta_vs_last_week": glucose,
+                "latest_value": 6,
+            })
+        return {"consecutive_missed_days": missed, "metrics": metrics}
+
+    assert classify_dynamics(client, fact(3, glucose=-1)) == "dropoff"
+    assert classify_dynamics(client, fact(9)) == "dropoff"
+    assert classify_dynamics(client, fact(1, glucose=0.1)) == "stalled"
+    assert classify_dynamics(client, fact(1, glucose=-0.4)) == "improving"
+    assert classify_dynamics(client, fact(1, glucose=0.4)) is None
+
+
+def test_page_has_no_internal_ruling_words_or_score_ruler(env):
+    _seed_pair()
+    dash = env.get(f"/workbench/dashboard?t={TOKEN}")
+    alerts = env.get(f"/workbench/alerts?t={TOKEN}")
+    assert "口径待裁定" not in dash.text
+    assert "口径待裁定" not in alerts.text
+    assert "标尺" not in alerts.text
+    assert ">100<" not in alerts.text
+
+
+def test_transfer_trace_does_not_claim_it_already_happened(env):
+    _seed_pair()
+    env.get(f"/workbench/dashboard?t={TOKEN}")
+    alert_id = _open_alert_id()
+    first = env.post(
+        f"/workbench/alerts/{alert_id}/transfer?t={TOKEN}",
+        follow_redirects=False)
+    assert first.status_code == 303
+    assert "已转交" not in first.headers["location"]
+    page = env.get(f"/workbench/alerts?t={TOKEN}&sel={alert_id}")
+    assert "已建议转交" in page.text
+    assert "已转交。" not in page.text
+    assert ">已转交<" not in page.text
+    session = db.get_session()
+    try:
+        row = session.scalar(select(AdviceDraft).where(
+            AdviceDraft.kind == "transfer_note"))
+        assert row is not None
+        assert row.draft_text.startswith("建议转医生或上级（已留痕）")
+        assert "已转交" not in row.draft_text
+        assert session.get(AlertLog, alert_id).status == "open"
+    finally:
+        session.close()
+
+
+def test_outreach_eligible_follows_48h():
     from workbench.routes import _outreach_eligible
-    assert "48" in (_outreach_eligible.__doc__ or "") or True
+    inside, _ = _outreach_eligible(datetime.utcnow() - timedelta(hours=1))
+    outside, reason = _outreach_eligible(datetime.utcnow() - timedelta(hours=49))
+    missing, _ = _outreach_eligible(None)
+    assert inside is True
+    assert outside is False
+    assert "48" in reason
+    assert missing is False

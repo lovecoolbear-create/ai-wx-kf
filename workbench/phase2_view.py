@@ -52,7 +52,7 @@ _P2_CSS = """
 .pane{flex:1;min-width:0;padding:22px 28px 48px}
 .p2 .top{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:14px}
 .p2 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r-card);
- box-shadow:0 1px 2px rgba(23,36,46,.05)}
+ box-shadow:0 1px 2px rgba(23,36,46,.05);margin:0}
 .p2 .pad{padding:16px 18px}
 .p2 .brief{display:flex;gap:12px;align-items:flex-start;padding:16px 18px;margin-bottom:14px;
  background:var(--ink);color:#f4f7f8}
@@ -68,8 +68,8 @@ _P2_CSS = """
 .signals{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:14px;align-items:stretch}
 .signals .card,.cols .card{height:100%;box-sizing:border-box}
 .cols{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:14px;align-items:stretch}
-.stack{display:flex;flex-direction:column;gap:14px;height:100%;min-width:0}
-.stack .card.grow{flex:1}
+.stack{display:flex;flex-direction:column;gap:14px;height:100%;min-height:100%;min-width:0}
+.stack>.card:last-child{flex:1 1 auto}
 .head{display:flex;align-items:center;gap:8px;padding:14px 16px 6px;flex-wrap:wrap}
 .head .sub{margin-left:auto}
 .row,.mini{display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;padding:12px 16px;border-top:1px solid var(--line);min-width:0}
@@ -256,46 +256,50 @@ def _counts_attrs(counts: dict) -> str:
         f'data-{key.replace("_", "-")}="{int(counts.get(key) or 0)}"' for key in keys)
 
 
-def _signal_card(title: str, block: dict, q: str) -> str:
-    count = block.get("count")
+def _signal_card(title: str, key: str, block: dict, q: str) -> str:
+    count = int(block.get("count") or 0)
     items = block.get("items") or []
-    if block.get("unruled"):
-        body = f'<p class="meta" style="padding:0 16px 14px">{_esc(block.get("note"))}</p>'
-        if items and "days" in items[0]:
-            body += "".join(
-                f'<div class="mini"><div class="main"><div class="t">{_esc(it["name"])}</div>'
-                f'<div class="d">连续未打卡 {int(it["days"])} 天</div></div></div>'
-                for it in items)
-        summary = f"{_esc(title)} · 口径待裁定"
-        return (f'<details class="card fold"><summary>{summary}</summary>{body}</details>')
     if not count:
-        return (f'<details class="card fold"><summary>{_esc(title)} · 0</summary>'
+        return (f'<details class="card fold" data-signal="{_esc(key)}">'
+                f'<summary>{_esc(title)} · 0</summary>'
                 f'<p class="empty">这一组现在没有人</p></details>')
     rows = []
     for item in items:
-        deltas = "、".join(item.get("deltas") or []) or "暂无较上周的对照"
+        deltas = "、".join(item.get("deltas") or [])
+        missed = item.get("missed_days")
+        bits = []
+        if key == "dropped" and isinstance(missed, int):
+            bits.append(f"连续未打卡 {missed} 天")
+        if item.get("mark"):
+            bits.append(item["mark"])
+        if deltas:
+            bits.append(deltas)
         adh = item.get("adherence")
-        adh_bit = f" · 近 7 天依从 {adh}%" if adh is not None else ""
+        if adh is not None:
+            bits.append(f"近 7 天依从 {adh}%")
         rows.append(
             f'<a class="mini" href="{_href("/workbench/client", q, u=item["uid"])}">'
             f'<div class="main"><div class="t">{_esc(item["name"])}</div>'
-            f'<div class="d">{_esc(deltas)}{adh_bit}</div></div></a>')
-    return (f'<section class="card"><div class="head"><h3>{_esc(title)}</h3>'
-            f'<span class="sub">{int(count)} 人</span></div>{"".join(rows)}</section>')
+            f'<div class="d">{_esc(" · ".join(bits))}</div></div></a>')
+    return (f'<section class="card" data-signal="{_esc(key)}">'
+            f'<div class="head"><h3>{_esc(title)}</h3>'
+            f'<span class="sub">{count} 人</span></div>{"".join(rows)}</section>')
 
 
 def _todo_row(item: dict, q: str) -> str:
     tone, due = _deadline_pill(item.get("remaining_seconds"))
     window = _window_pill(item.get("window_hours"))
     window_html = f'<span class="pill win">{_esc(window)}</span>' if window else ""
-    cls = "row todo overdue" if item.get("overdue") else "row todo"
+    cls = "row todo overdue" if item.get("overdue") or item.get("pin") else "row todo"
     action = _todo_actions(item, q)
     return (
         f'<div class="{cls}" data-task="{item["id"]}" data-kind="{_esc(item["kind"])}"'
         f' data-no-defer="{"1" if item.get("red") else "0"}">'
         f'<div class="main"><div class="t">{_esc(item["title"])}</div>'
         f'<div class="d">{_esc(item["name"])} · {_esc(item["kind_label"])}'
-        f' · {_esc(item["detail"])}</div></div>'
+        f' · {_esc(item["detail"])}'
+        f'{(" · 延期原因：" + _esc(item.get("defer_reason") or "")) if item.get("defer_reason") else ""}'
+        f'</div></div>'
         f'<span class="pill {tone}">{_esc(due)}</span>{window_html}'
         f'<div class="acts">{action}</div></div>')
 
@@ -322,7 +326,7 @@ def _todo_actions(item: dict, q: str) -> str:
             f'<select name="outcome" required><option value="">处置结果</option>{options}</select>'
             f'<button class="btn pri" type="submit">标记已处理</button></form>')
     defer = ""
-    if not item.get("red"):
+    if item.get("can_defer"):
         hours = "".join(
             f'<option value="{value}">{label}</option>'
             for value, label in ((2, "2 小时"), (24, "1 天"), (72, "3 天")))
@@ -353,7 +357,36 @@ def _group(title: str, items: list[dict], q: str) -> str:
             f'<span class="sub">{len(items)}</span></div>{rows}</section>')
 
 
+def _materials_block(materials: dict, q: str) -> str:
+    weekly = materials.get("weekly") or []
+    monthly = materials.get("monthly") or []
+    if not weekly and not monthly:
+        return ""
+    def _form(rows, action, label):
+        if not rows:
+            return ""
+        checks = "".join(
+            f'<label class="meta" style="display:flex;gap:8px;align-items:center;margin:6px 0">'
+            f'<input type="checkbox" name="rid" value="{int(row["id"])}" checked>'
+            f'{_esc(row["name"])} · {_esc(row.get("period") or "")}</label>'
+            for row in rows)
+        return (
+            f'<form method="post" action="{_href(action, q)}" style="margin-top:8px">'
+            f'{checks}<button class="btn" type="submit">发送所选{label}</button></form>')
+    return (
+        f'<section class="card" id="materials-ready">'
+        f'<div class="head"><h3>材料待发</h3></div>'
+        f'<p class="meta" style="padding:0 16px 12px">周报 {len(weekly)} · 月报 {len(monthly)}。'
+        f'报告不会自动发，由你决定是否发、何时发。'
+        f'<a href="{_href("/workbench/weekly", q)}">周报</a> · '
+        f'<a href="{_href("/workbench/reports", q)}">月报</a></p>'
+        f'{_form(weekly, "/workbench/dashboard/batch-weekly", "周报")}'
+        f'{_form(monthly, "/workbench/dashboard/batch-monthly", "月报")}'
+        f'</section>')
+
+
 def render_dashboard(model: dict, *, css: str, q: str, legacy: str,
+                     materials: dict | None = None,
                      msg: str = "", err: str = "", advisor: str = "",
                      refresh: int = 120) -> str:
     counts = model["counts"]
@@ -363,9 +396,10 @@ def render_dashboard(model: dict, *, css: str, q: str, legacy: str,
     if err:
         note += f'<p class="meta" style="color:var(--red);font-weight:600">{_esc(err)}</p>'
     signals = model["signals"]
-    signal_html = "".join(_signal_card(title, signals[key], q) for title, key in (
-        ("最近更新", "recent"), ("正在改善", "improving"),
-        ("停滞", "stalled"), ("断更", "dropped")))
+    signal_html = "".join(
+        _signal_card(title, key, signals[key], q) for title, key in (
+            ("最近更新", "recent"), ("正在改善", "improving"),
+            ("停滞", "stalled"), ("断更", "dropped")))
     closing = "、".join(item["name"] for item in model["closing"][:4]) or "现在没有"
     rate = int(counts["todo_rate"])
     kpis = f"""
@@ -420,11 +454,12 @@ def render_dashboard(model: dict, *, css: str, q: str, legacy: str,
         {_group("运营", ops_items, q)}
       </section>
       <div class="stack">
-        <section class="card grow">
+        <section class="card">
           <div class="head"><h3>待审核积压</h3>
             <span class="sub">{int(counts["backlog_pending"])} 条</span></div>
           {backlog or '<p class="empty">没有待审草稿</p>'}
         </section>
+        {_materials_block(materials or {}, q)}
       </div>
     </div>
     """
@@ -464,6 +499,10 @@ def render_alerts(page: dict, *, css: str, q: str, msg: str = "", err: str = "",
             flag = '<div class="flag red">红旗 · 近期数据越界</div>'
         elif row["red"]:
             flag = '<div class="flag red">红色告警</div>'
+        if row.get("stale"):
+            flag += '<div class="flag" style="color:var(--muted)">灰旗 · 数据过期</div>'
+        if row.get("transfer_suggested"):
+            flag += '<div class="meta">已建议转交</div>'
         rows.append(
             f'<a class="row alert-row{on}" data-alert-row="{row["id"]}" '
             f'href="{_href("/workbench/alerts", q, status=status, f=chip if status == "open" else "", sel=row["id"])}">'
@@ -472,24 +511,16 @@ def render_alerts(page: dict, *, css: str, q: str, msg: str = "", err: str = "",
             f'<span class="pill gray">{_esc(row["status_label"])}</span></a>')
     list_html = "".join(rows) or '<p class="empty">这一类现在没有告警</p>'
     detail = _alert_detail(page.get("selected"), q, status)
-    stale_note = ""
-    if status == "open" and chip == "stale":
-        stale_note = '<p class="meta" style="padding:0 16px 12px">数据过期要看连续多少天没有新数据。天数阈值还没有裁定，这一类现在不列入。</p>'
     body = f"""
     {note}
     <div id="p2-counts" {_counts_attrs(counts)}></div>
     <section class="card" style="margin-bottom:14px">
       <div class="head"><div class="cap">{"".join(chips)}</div></div>
-      <div class="ruler">
-        <div class="ruler-bar"><i style="left:50%"></i><i style="left:80%"></i></div>
-        <div class="ruler-lab"><span>0</span><span>50</span><span>80</span><span>100</span></div>
-        <p class="sub">数值风险分还没有口径。50 和 80 只是标尺刻度，当前不把告警换算成分数。排序沿用既有分级：危急值、红线在前，其余在后。</p>
-      </div>
       <div class="cap" style="margin:0 16px 14px">{"".join(tabs)}</div>
     </section>
     <div class="cols">
-      <section class="card">{stale_note}{list_html}</section>
-      <section class="card pad grow">{detail}</section>
+      <section class="card">{list_html}</section>
+      <section class="card pad">{detail}</section>
     </div>
     """
     sub = f"待处理 {int(counts['alerts_pending'])} 条"
@@ -523,15 +554,17 @@ def _alert_detail(row: dict | None, q: str, status: str) -> str:
         options = "".join(
             f'<option value="{_esc(name)}">{_esc(name)}</option>'
             for name in ("已联系已调整", "已联系待观察", "建议就医", "误报"))
+        transfer = '<p class="meta">已建议转交</p>'
+        if not row.get("transfer_suggested"):
+            transfer = (
+                f'<form method="post" action="{_href(f"/workbench/alerts/{row["id"]}/transfer", q, back=status)}" style="margin-top:10px">'
+                f'<button class="btn" type="submit">建议转医生或上级</button></form>')
         actions = f"""
         <div class="acts" style="margin-top:12px">
           <a class="btn" href="{_href("/workbench/outreach", q)}">联系客户</a>
         </div>
         {draft_html}
-        <form method="post" action="{_href(f"/workbench/alerts/{row['id']}/transfer", q, back=status)}" style="margin-top:10px">
-          <input type="text" name="note" placeholder="转医生或上级的说明，可空" maxlength="120">
-          <button class="btn" type="submit">转医生或上级</button>
-        </form>
+        {transfer}
         <form method="post" action="{_href(f"/workbench/alerts/{row['id']}/status", q, status="acked", back=status)}" style="margin-top:10px">
           <select name="outcome" required><option value="">处置结果</option>{options}</select>
           <button class="btn pri" type="submit">标记已处理</button>

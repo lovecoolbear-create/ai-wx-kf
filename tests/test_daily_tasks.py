@@ -184,11 +184,11 @@ def test_dashboard_shows_today_tasks(env):
     assert r.status_code == 200
     assert "今日任务" in r.text
     assert "晨报" in r.text
-    assert "数据动态" in r.text or "最近更新" in r.text
+    assert "数据动态" in r.text
     assert "低血糖" in r.text
-    assert "确认催促" in r.text or "标记已处理" in r.text
+    assert "确认催促" in r.text
+    assert "标记已处理" in r.text
     assert "略过" in r.text
-    assert 'data-no-defer="1"' in r.text
 
 
 def test_pick_next_prefers_critical_over_same_client_checkin():

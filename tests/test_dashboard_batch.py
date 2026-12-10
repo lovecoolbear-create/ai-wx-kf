@@ -85,11 +85,8 @@ def test_dashboard_daily_screen(env):
     resp = env.get(f"/workbench/dashboard?t={TOKEN}")
     assert resp.status_code == 200
     assert "今日任务" in resp.text
-    assert "晨报" in resp.text
     assert "今天鱼油吃了吗" in resp.text
-    assert 'data-no-defer="1"' in resp.text
-    assert "待审核积压" in resp.text
-    assert "/workbench/weekly" in resp.text
+    assert "材料待发" in resp.text and "周报 1" in resp.text
 
 
 def test_batch_nudge_sends_routine_only(env):
@@ -170,6 +167,5 @@ def test_dashboard_shows_monthly_ready(env):
     s.commit()
     s.close()
     resp = env.get(f"/workbench/dashboard?t={TOKEN}")
-    # 已确认月报不进待审积压。入口仍在。
-    assert "待审核积压" in resp.text
+    assert "材料待发" in resp.text and "月报 1" in resp.text
     assert "/workbench/reports" in resp.text

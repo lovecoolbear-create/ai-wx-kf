@@ -29,7 +29,21 @@ from shared.utils.workbench_labels import (
 DISPOSITIONS = ("已联系已调整", "已联系待观察", "建议就医", "误报")
 DEFER_HOURS = (2, 24, 72)
 DEFER_LABEL = {2: "2 小时", 24: "1 天", 72: "3 天"}
+# 裁定第二节第 1 条。天数和阈值集中在这里，报告写明取值。
+DROPOFF_DAYS = 3
+RECALL_DAYS = 7
+STALE_RECORD_DAYS = 3
+GLUCOSE_MOVE = 0.3
+WEIGHT_MOVE = 0.5
+_BJ = timezone(timedelta(hours=8))
 _CLINICAL_KINDS = frozenset({"critical", "need_human"})
+_CHECKIN_KINDS = frozenset({"plan_adherence", "vital_gap", "reengage"})
+_BEHAVIOR_FLAGS = frozenset({"PLAN_MISS", "MISSING_CHECKIN"})
+_DRAFT_MODELS = {
+    "weekly_report": WeeklyReportDraft,
+    "monthly_report": MonthlyReportDraft,
+    "advice_draft": AdviceDraft,
+}
 
 
 def is_red_alert_flag(flag: str | None) -> bool:
@@ -114,22 +128,123 @@ def _wait_text(hours: int | None) -> str:
     return f"最久等待 {hours // 24} 天"
 
 
-def _deadline_for(session, task) -> datetime | None:
+def _end_of_beijing_day(now: datetime) -> datetime:
+    day = beijing_today(now)
+    local = datetime(day.year, day.month, day.day, 23, 59, tzinfo=_BJ)
+    return local.astimezone(timezone.utc)
+
+
+def _base_deadline(session, task, now: datetime) -> datetime | None:
+    """未延期时的截止。草稿 24 小时；告警为触发后 24 小时；打卡和复联为当日 23:59。"""
+    ref = task.ref_type or ""
+    model = _DRAFT_MODELS.get(ref)
+    if model is not None and task.ref_id:
+        row = session.get(model, task.ref_id)
+        if row is not None:
+            return review_deadline(getattr(row, "created_at", None))
+    if ref == "alert" and task.ref_id:
+        alert = session.get(AlertLog, task.ref_id)
+        trigger = as_utc(getattr(alert, "created_at", None) if alert else None)
+        if trigger is None:
+            trigger = as_utc(getattr(task, "created_at", None))
+        return None if trigger is None else trigger + timedelta(hours=24)
+    if (task.kind or "") in _CHECKIN_KINDS:
+        return _end_of_beijing_day(now)
+    if (task.kind or "") in _CLINICAL_KINDS:
+        created = as_utc(getattr(task, "created_at", None))
+        return None if created is None else created + timedelta(hours=24)
+    return None
+
+
+def _deadline_for(session, task, now: datetime) -> datetime | None:
     deferred = as_utc(getattr(task, "defer_until", None))
     if deferred is not None:
         return deferred
-    ref = task.ref_type or ""
-    model = {
-        "weekly_report": WeeklyReportDraft,
-        "monthly_report": MonthlyReportDraft,
-        "advice_draft": AdviceDraft,
-    }.get(ref)
-    if model is None or not task.ref_id:
+    return _base_deadline(session, task, now)
+
+
+def target_weight_kg(client: Any) -> float | None:
+    """档案里若已有目标体重（千克）就读出来。没有单独的列时，体重不参与改善判定。"""
+    data = getattr(client, "shadow_data", None)
+    raw = None
+    if isinstance(data, dict):
+        raw = data.get("target_weight")
+        goals = data.get("goals")
+        if raw is None and isinstance(goals, dict):
+            raw = goals.get("weight")
+    if raw is None:
         return None
-    row = session.get(model, task.ref_id)
-    if row is None:
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
         return None
-    return review_deadline(getattr(row, "created_at", None))
+
+
+def _metric_of(fact: dict, code: str) -> dict | None:
+    for metric in fact.get("metrics") or []:
+        if metric.get("code") == code:
+            return metric
+    return None
+
+
+def _weight_move(delta: float, target: float, latest: float) -> str:
+    """toward / against / none。无目标时调用方不要用这个结果判改善。"""
+    previous = latest - delta
+    if target < previous:
+        if delta <= -WEIGHT_MOVE:
+            return "toward"
+        if delta >= WEIGHT_MOVE:
+            return "against"
+    elif target > previous:
+        if delta >= WEIGHT_MOVE:
+            return "toward"
+        if delta <= -WEIGHT_MOVE:
+            return "against"
+    elif abs(delta) >= WEIGHT_MOVE:
+        return "against"
+    return "none"
+
+
+def classify_dynamics(client: Any, fact: dict) -> str | None:
+    """断更、停滞、正在改善互斥。返回 dropoff / stalled / improving，或 None。
+
+    最近更新不在这里分。指标变差不进这三组。
+    """
+    missed = fact.get("consecutive_missed_days")
+    if isinstance(missed, int) and missed >= DROPOFF_DAYS:
+        return "dropoff"
+    glucose = _metric_of(fact, "blood_glucose")
+    weight = _metric_of(fact, "weight")
+    g_delta = None if glucose is None else glucose.get("delta_vs_last_week")
+    w_delta = None if weight is None else weight.get("delta_vs_last_week")
+    target = target_weight_kg(client)
+    latest_w = None if weight is None else weight.get("latest_value")
+    worsened = g_delta is not None and g_delta >= GLUCOSE_MOVE
+    if (not worsened and target is not None and w_delta is not None
+            and latest_w is not None):
+        worsened = _weight_move(float(w_delta), target, float(latest_w)) == "against"
+    if worsened:
+        return None
+    recent = isinstance(missed, int) and missed < 7
+    below = True
+    participating = False
+    if g_delta is not None:
+        participating = True
+        if abs(float(g_delta)) >= GLUCOSE_MOVE:
+            below = False
+    if w_delta is not None:
+        participating = True
+        if abs(float(w_delta)) >= WEIGHT_MOVE:
+            below = False
+    if recent and (not participating or below):
+        return "stalled"
+    improving = g_delta is not None and float(g_delta) <= -GLUCOSE_MOVE
+    if (not improving and target is not None and w_delta is not None
+            and latest_w is not None):
+        improving = _weight_move(float(w_delta), target, float(latest_w)) == "toward"
+    if improving:
+        return "improving"
+    return None
 
 
 def _task_is_red(session, task) -> bool:
@@ -236,7 +351,7 @@ def build_phase2_model(session, advisor, *, now: datetime | None = None) -> dict
     todo_items = []
     overdue_n = 0
     for task, client in visible_open:
-        deadline = _deadline_for(session, task)
+        deadline = _deadline_for(session, task, moment)
         remaining = None
         overdue = False
         if deadline is not None:
@@ -251,7 +366,8 @@ def build_phase2_model(session, advisor, *, now: datetime | None = None) -> dict
         last = msglog.last_inbound_at(task.external_userid)
         blocked = plan_outreach_reason(last, moment)
         red = _task_is_red(session, task)
-        group = "alert" if (task.kind in _CLINICAL_KINDS or red) else "ops"
+        alert_sourced = (task.ref_type or "") == "alert" and bool(task.ref_id)
+        group = "alert" if alert_sourced or red or task.kind in _CLINICAL_KINDS else "ops"
         action = "nudge" if task.can_nudge else "dispose"
         if task.kind == "draft_review":
             action = "review"
@@ -272,14 +388,19 @@ def build_phase2_model(session, advisor, *, now: datetime | None = None) -> dict
             "can_nudge": bool(task.can_nudge),
             "nudge_blocked": blocked or "",
             "red": red,
+            "pin": red,
+            "can_defer": (not red) and deadline is not None,
+            "defer_reason": (getattr(task, "defer_reason", None) or ""),
+            "created_at": isoformat(getattr(task, "created_at", None)) or "",
             "action": action,
             "ref_type": task.ref_type or "",
             "ref_id": task.ref_id,
             "review_href": _review_href(task.ref_type or ""),
         })
     todo_items.sort(key=lambda item: (
+        0 if item["pin"] else 1,
         0 if item["remaining_seconds"] is not None else 1,
-        item["remaining_seconds"] if item["remaining_seconds"] is not None else item["priority"],
+        item["remaining_seconds"] if item["remaining_seconds"] is not None else item["created_at"],
         item["id"],
     ))
     open_n = len(todo_items)
@@ -288,18 +409,15 @@ def build_phase2_model(session, advisor, *, now: datetime | None = None) -> dict
     facts = [(c, client_facts(session, c, now=moment)) for c in kept]
     recent = [pair for pair in facts if pair[1].get("last_record_at")]
     recent.sort(key=lambda pair: pair[1]["last_record_at"], reverse=True)
-    freshness = []
+    grouped = {"dropoff": [], "stalled": [], "improving": []}
     for client, fact in facts:
-        missed = fact.get("consecutive_missed_days")
-        if isinstance(missed, int) and missed > 0:
-            freshness.append({
-                "name": _name(client, client.external_userid),
-                "uid": client.external_userid,
-                "days": missed,
-            })
-    freshness.sort(key=lambda item: item["days"], reverse=True)
+        kind = classify_dynamics(client, fact)
+        if kind:
+            grouped[kind].append((client, fact))
+    grouped["dropoff"].sort(
+        key=lambda pair: pair[1].get("consecutive_missed_days") or 0, reverse=True)
 
-    def _signal_row(client, fact) -> dict[str, Any]:
+    def _signal_row(client, fact, *, mark: str = "") -> dict[str, Any]:
         bits = []
         for metric in fact.get("metrics") or []:
             delta = metric.get("delta_vs_last_week")
@@ -308,13 +426,15 @@ def build_phase2_model(session, advisor, *, now: datetime | None = None) -> dict
             bits.append(f"{metric.get('label') or metric_label(metric.get('code'))} {delta:+g}")
         rate_raw = (fact.get("adherence_7d") or {}).get("overall_rate")
         adherence = None if rate_raw is None else int(round(rate_raw * 100))
+        missed = fact.get("consecutive_missed_days")
         return {
             "name": _name(client, client.external_userid),
             "uid": client.external_userid,
             "last_record_at": fact.get("last_record_at"),
             "adherence": adherence,
             "deltas": bits[:3],
-            "missed_days": fact.get("consecutive_missed_days"),
+            "missed_days": missed,
+            "mark": mark,
         }
 
     counts = {
@@ -354,27 +474,25 @@ def build_phase2_model(session, advisor, *, now: datetime | None = None) -> dict
         "signals": {
             "recent": {
                 "count": counts["recent_with_data"],
-                "unruled": False,
-                "note": "",
                 "items": [_signal_row(c, f) for c, f in recent[:12]],
             },
             "improving": {
-                "count": None,
-                "unruled": True,
-                "note": "关键指标怎样算向好，任务单没有写。这一组先不把升降判成好转。",
-                "items": [],
+                "count": len(grouped["improving"]),
+                "items": [_signal_row(c, f) for c, f in grouped["improving"][:12]],
             },
             "stalled": {
-                "count": None,
-                "unruled": True,
-                "note": "怎样算停滞，任务单没有写。这一组先不列入客户。",
-                "items": [],
+                "count": len(grouped["stalled"]),
+                "items": [_signal_row(c, f) for c, f in grouped["stalled"][:12]],
             },
             "dropped": {
-                "count": None,
-                "unruled": True,
-                "note": "连续未打卡达到多少天才算断更，任务单没有写。下面是阶段一的连续未打卡天数，不把某一天当成已经断更。",
-                "items": freshness[:12],
+                "count": len(grouped["dropoff"]),
+                "items": [
+                    _signal_row(
+                        c, f,
+                        mark="重点召回" if (f.get("consecutive_missed_days") or 0) >= RECALL_DAYS else "",
+                    )
+                    for c, f in grouped["dropoff"][:12]
+                ],
             },
         },
         "draft_samples": {
@@ -402,13 +520,20 @@ def _review_href(ref_type: str) -> str:
     }.get(ref_type, "/workbench/advice")
 
 
-def _severity(flag: str | None) -> int:
+def alert_tier(flag: str | None) -> int:
+    """0 危急值/红线，1 异常类，2 行为类。同级内再按触发时间从早到晚。"""
     text = flag or ""
-    if text.startswith("CRITICAL_"):
+    if (text.startswith("CRITICAL_") or text.startswith("REDLINE_")
+            or text == "DRUG_CONFLICT_TRANSFER"):
         return 0
-    if text.startswith("REDLINE_") or text == "DRUG_CONFLICT_TRANSFER":
-        return 1
-    return 2
+    if text in _BEHAVIOR_FLAGS:
+        return 2
+    return 1
+
+
+def client_record_is_stale(fact: dict | None) -> bool:
+    missed = None if not fact else fact.get("consecutive_missed_days")
+    return isinstance(missed, int) and missed >= STALE_RECORD_DAYS
 
 
 def _metric_lines(records: list[HealthRecord], *, now: datetime) -> list[str]:
@@ -461,18 +586,34 @@ def build_alert_page(session, advisor, *, now: datetime | None = None,
     if status != "all":
         alerts = [a for a in alerts if canonical_alert_status(a.status) == status]
     open_rows = [a for a in alerts if canonical_alert_status(a.status) == "open"]
+    facts_by_uid = {
+        client.external_userid: client_facts(session, client, now=moment)
+        for client in kept
+    }
     ranked = sorted(open_rows if status == "open" else alerts, key=lambda row: (
-        _severity(row.flag),
-        -(as_utc(row.created_at).timestamp() if as_utc(row.created_at) else 0),
-        -(row.id or 0),
+        alert_tier(row.flag),
+        as_utc(row.created_at).timestamp() if as_utc(row.created_at) else 0,
+        row.id or 0,
     ))
+
+    def _stale(alert) -> bool:
+        return client_record_is_stale(facts_by_uid.get(alert.external_userid))
+
+    open_for_chips = open_rows if status == "open" else [
+        a for a in alerts if canonical_alert_status(a.status) == "open"
+    ]
+    stale_n = len([a for a in open_for_chips if _stale(a) and not is_red_alert_flag(a.flag)])
+    watch_n = len([
+        a for a in open_for_chips
+        if not is_red_alert_flag(a.flag) and not _stale(a)
+    ])
     if status == "open":
         if chip == "red":
             ranked = [a for a in ranked if is_red_alert_flag(a.flag)]
         elif chip == "watch":
-            ranked = [a for a in ranked if not is_red_alert_flag(a.flag)]
+            ranked = [a for a in ranked if not is_red_alert_flag(a.flag) and not _stale(a)]
         elif chip == "stale":
-            ranked = []
+            ranked = [a for a in ranked if _stale(a) and not is_red_alert_flag(a.flag)]
     records_by_client: dict[int, list] = {}
     rows = []
     for alert in ranked:
@@ -505,6 +646,8 @@ def build_alert_page(session, advisor, *, now: datetime | None = None,
             "safety": safety,
             "draft": _draft_for_alert(session, alert),
             "open": canonical_alert_status(alert.status) == "open",
+            "stale": _stale(alert),
+            "transfer_suggested": _transfer_suggested(session, alert.external_userid),
         })
     if selected is None or not any(row["id"] == selected for row in rows):
         selected = rows[0]["id"] if rows else None
@@ -518,8 +661,8 @@ def build_alert_page(session, advisor, *, now: datetime | None = None,
         "chips": {
             "all": counts["alerts_pending"] if status == "open" else len(rows),
             "red": counts["alerts_red"] if status == "open" else 0,
-            "watch": max(0, counts["alerts_pending"] - counts["alerts_red"]) if status == "open" else 0,
-            "stale": 0,
+            "watch": watch_n if status == "open" else 0,
+            "stale": stale_n if status == "open" else 0,
         },
     }
 
@@ -633,6 +776,15 @@ def close_alert_from_send(session, alert_id: int) -> None:
     _close_tasks(session, alert_id, "done")
 
 
+def _transfer_suggested(session, uid: str) -> bool:
+    row = session.scalar(
+        select(AdviceDraft.id).where(
+            AdviceDraft.external_userid == uid,
+            AdviceDraft.kind == "transfer_note",
+        ).limit(1))
+    return row is not None
+
+
 def record_transfer(session, alert_id: int, note: str = "") -> str | None:
     alert = session.get(AlertLog, alert_id)
     if alert is None:
@@ -640,12 +792,16 @@ def record_transfer(session, alert_id: int, note: str = "") -> str | None:
     client = _client_for_alert(session, alert)
     if client is None:
         return "没有客户档案，不能写入跟进"
+    if _transfer_suggested(session, alert.external_userid):
+        return "已经留痕，不必重复建议"
     extra = (note or "").strip()
-    text = "建议转医生或上级。"
+    text = "建议转医生或上级（已留痕）。"
     if extra:
         text += extra
+    if "已转交" in text:
+        return "不能把尚未发生的转交写成已转交"
     _write_trace(session, client, kind="transfer_note",
-                 user_text="转医生或上级", text=text)
+                 user_text="建议转医生或上级", text=text)
     return None
 
 
@@ -659,7 +815,10 @@ def defer_task(session, task: AdvisorTask, *, hours: int, reason: str) -> str | 
     text = (reason or "").strip()
     if not text:
         return "必须填写延期原因"
-    until = datetime.now(timezone.utc) + timedelta(hours=hours)
+    base = _deadline_for(session, task, datetime.now(timezone.utc))
+    if base is None:
+        return "没有原截止，不能延期"
+    until = base + timedelta(hours=hours)
     task.status = "later"
     task.defer_until = until
     task.defer_hours = hours

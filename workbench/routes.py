@@ -908,7 +908,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         if err:
             return _redir("alerts", t, status=back, sel=str(alert_id), err=err)
         return _redir("alerts", t, status=back, sel=str(alert_id),
-                      msg="已写入跟进：建议转医生或上级")
+                      msg="建议转医生或上级（已留痕）")
 
     @router.get("/clients", response_class=HTMLResponse)
     def clients_page(request: Request, t: str = Query(""),
@@ -2133,13 +2133,38 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                     }
             follow_html = _render_today_followup(
                 t, today_queue, followup_uid=fu_uid, followup_outcome=fu_outcome)
+            from shared.utils.workbench_foundation import account_excluded_from_phase2
             from shared.utils.workbench_phase2 import build_phase2_model
+            clients_by_id = {c.id: c for c in clients.values()}
+            materials = {"weekly": [], "monthly": []}
+            for draft in WeeklyReportRepository(session).list_approved():
+                owner = clients_by_id.get(draft.client_id)
+                if owner is None or not client_in_advisor_scope(owner, adv):
+                    continue
+                if account_excluded_from_phase2(owner):
+                    continue
+                materials["weekly"].append({
+                    "id": draft.id,
+                    "name": _display_name(owner, getattr(owner, "external_userid", "")),
+                    "period": draft.period,
+                })
+            for draft in MonthlyReportRepository(session).list_approved():
+                owner = clients_by_id.get(draft.client_id)
+                if owner is None or not client_in_advisor_scope(owner, adv):
+                    continue
+                if account_excluded_from_phase2(owner):
+                    continue
+                materials["monthly"].append({
+                    "id": draft.id,
+                    "name": _display_name(owner, getattr(owner, "external_userid", "")),
+                    "period": draft.period,
+                })
             model = build_phase2_model(session, adv)
         finally:
             session.close()
         body = render_phase2_dashboard(
             model, css=_CSS, q=_adv_q(t, adv), legacy=follow_html,
-            msg=msg, err=err, advisor=adv, refresh=120)
+            materials=materials, msg=msg, err=err, advisor=adv, refresh=120)
         return _html(body, adv, set_cookie=bool(advisor and adv))
 
     @router.post("/dashboard/refresh")
