@@ -873,6 +873,10 @@ class RecordRepository:
         return rec
 
 
+# 理解层 session_summary 的时间窗。节气桥的「同一会话」用同一个长度。
+SESSION_SUMMARY_MINUTES = 240
+
+
 class MessageLogRepository:
     def __init__(self, session: Session):
         self.s = session
@@ -888,7 +892,8 @@ class MessageLogRepository:
             gate_action=gate_action, confidence=confidence, model=model))
         self.s.commit()
 
-    def recent_dialog(self, external_userid: str, minutes: int = 240,
+    def recent_dialog(self, external_userid: str,
+                      minutes: int = SESSION_SUMMARY_MINUTES,
                       limit: int = 16) -> list[MessageLog]:
         """近 4 小时、最多 16 条对话（升序），喂给理解层 session_summary。"""
         from datetime import datetime, timedelta

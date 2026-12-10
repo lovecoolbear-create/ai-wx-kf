@@ -1643,7 +1643,9 @@ class KfPipeline:
         open_kfid: str, external_userid: str, text: str,
     ) -> None:
         """症状词或模型抽出的症状：有顾问账号才落一条转交。没人接就不建空单。"""
-        from shared.utils.clarify_followup import symptom_for_advisor_hold
+        from shared.utils.clarify_followup import (
+            symptom_for_advisor_hold, symptom_hold_detail,
+        )
         from shared.utils.claims import handoff_backed
 
         action = getattr(getattr(gate_result, "action", None), "value", "")
@@ -1661,7 +1663,8 @@ class KfPipeline:
             return
         flag = "ESCALATE_HANDOFF"
         self._raise_alerts(
-            alerts, open_kfid, external_userid, [flag], ["symptom_hold"], text or "")
+            alerts, open_kfid, external_userid, [flag],
+            [symptom_hold_detail(text or "", output)], text or "")
         if gate_result.alerts is None:
             gate_result.alerts = [flag]
         elif flag not in gate_result.alerts:

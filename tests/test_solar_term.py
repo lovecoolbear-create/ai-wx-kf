@@ -544,6 +544,176 @@ def test_themes_are_split_by_season_and_summer_is_not_winter():
     )
 
 
+def _daxue(theme: str) -> list[str]:
+    return [line.text for line in load_table().lines_for("大雪", theme)]
+
+
+def _say(session, uid, content, when, *, kf="kf", direction="in"):
+    session.add(MessageLog(
+        open_kfid=kf, external_userid=uid, direction=direction,
+        content=content, created_at=when))
+    session.commit()
+
+
+def _turn(session, client, text, reply, now, *, symptoms=None):
+    return apply_kf_turn(
+        session, external_userid=client.external_userid, open_kfid="kf",
+        client_id=client.id, user_text=text, reply=reply,
+        gate_action="allow", alerts=[], extracted_symptoms=symptoms or [],
+        extracted_metrics=[], advisor_userid="DaXiong", alerts_persisted=False,
+        now=now)
+
+
+def test_plain_sleep_is_not_a_symptom_and_keeps_the_daxue_tip():
+    plan = _plan(
+        user_text="最近晚上睡眠不太好",
+        reply="可以先把上床时间固定下来。",
+        extracted_symptoms=["睡眠不太好"],
+        now=_at("2026-12-10"))
+    assert plan.alert_level == "green"
+    assert plan.trigger_reason == ""
+    assert plan.theme == "sleep"
+    assert plan.append is True
+    assert plan.suppress_reason == ""
+    assert any(text in plan.reply for text in _daxue("sleep"))
+    assert "已转达" not in plan.reply
+
+
+def test_advice_followup_uses_only_the_previous_customer_sentence():
+    plan = _plan(
+        user_text="你有什么建议",
+        previous_customer_text="最近晚上睡眠不太好",
+        reply="可以先把上床时间固定下来。",
+        now=_at("2026-12-10"))
+    assert plan.theme == "sleep"
+    assert plan.append is True
+    assert any(text in plan.reply for text in _daxue("sleep"))
+    alone = _plan(
+        user_text="你有什么建议",
+        previous_customer_text="",
+        now=_at("2026-12-10"))
+    assert alone.suppress_reason == "no_bridge"
+    assert alone.append is False
+
+
+def test_current_theme_wins_and_cold_weather_stays_unbridged():
+    current = _plan(
+        user_text="今天阳光很好",
+        previous_customer_text="最近晚上睡眠不太好",
+        now=_at("2026-12-10"))
+    assert current.theme == "light"
+    assert current.append is True
+    weather = _plan(
+        user_text="今天天气很冷呀",
+        previous_customer_text="你有什么建议",
+        now=_at("2026-12-10"))
+    assert weather.theme == ""
+    assert weather.suppress_reason == "no_bridge"
+    assert weather.append is False
+    assert weather.alert_level == "green"
+    nausea = _plan(user_text="有点恶心", now=_at("2026-12-10"))
+    assert nausea.alert_level == "yellow"
+    assert nausea.append is False
+    tight = _plan(user_text="有点胸闷", now=_at("2026-12-10"))
+    assert tight.alert_level == "red"
+    assert tight.append is False
+
+
+def test_sleep_plus_drug_care_or_other_symptom_stays_yellow():
+    for text in (
+        "最近晚上睡眠不太好，想吃安眠药",
+        "最近晚上睡眠不太好，要不要去医院看看",
+        "最近晚上睡眠不太好，还头晕",
+        "最近睡不好，很难受，怎么办",
+    ):
+        plan = _plan(
+            user_text=text,
+            extracted_symptoms=["睡眠不太好"],
+            now=_at("2026-12-10"))
+        assert plan.alert_level == "yellow", text
+        assert plan.append is False, text
+        assert plan.suppress_reason == "yellow_alert", text
+        assert not any(text_line in plan.reply for text_line in _daxue("sleep")), text
+
+
+def test_bridge_ignores_older_lines_assistant_replies_and_other_sessions(session):
+    """上一句只取同一客服号、4 小时窗内紧邻的一条客户原话。"""
+    now = _at("2026-12-10")
+    client = _client(session, uid="bridge", advisor="DaXiong")
+    reply = "先按一般情况说。"
+
+    _say(session, "bridge", "最近晚上睡眠不太好", now - timedelta(minutes=30))
+    _say(session, "bridge", "今天天气很冷呀", now - timedelta(minutes=20))
+    _say(session, "bridge", "你有什么建议", now - timedelta(minutes=1))
+    skipped = _turn(session, client, "你有什么建议", reply, now)
+    assert "大雪" not in skipped
+    skipped_event = session.scalar(
+        select(SolarTipEvent).where(SolarTipEvent.customer_text == "你有什么建议"))
+    assert skipped_event is not None
+    assert skipped_event.suppress_reason == "no_bridge"
+    assert skipped_event.theme == ""
+
+    ai = _client(session, uid="ai-bridge", advisor="DaXiong")
+    _say(session, "ai-bridge", "你好呀", now - timedelta(minutes=10))
+    _say(session, "ai-bridge", "今晚把睡眠放在固定时间。",
+         now - timedelta(minutes=9), direction="out")
+    _say(session, "ai-bridge", "你有什么建议", now - timedelta(minutes=1))
+    from_ai = _turn(session, ai, "你有什么建议", reply, now)
+    assert "大雪" not in from_ai
+    ai_event = session.scalar(
+        select(SolarTipEvent).where(SolarTipEvent.external_userid == "ai-bridge"))
+    assert ai_event.suppress_reason == "no_bridge"
+
+    fresh = _client(session, uid="in-window", advisor="DaXiong")
+    _say(session, "in-window", "最近晚上睡眠不太好", now - timedelta(hours=3))
+    _say(session, "in-window", "你有什么建议", now - timedelta(minutes=1))
+    bridged = _turn(session, fresh, "你有什么建议", reply, now)
+    assert any(text in bridged for text in _daxue("sleep"))
+    bridged_event = session.scalar(
+        select(SolarTipEvent).where(SolarTipEvent.external_userid == "in-window"))
+    assert bridged_event.theme == "sleep"
+    assert bridged_event.appended is True
+    assert bridged_event.alert_level == "green"
+
+    edge = _client(session, uid="edge", advisor="DaXiong")
+    _say(session, "edge", "最近晚上睡眠不太好", now - timedelta(minutes=240))
+    _say(session, "edge", "你有什么建议", now)
+    on_edge = _turn(session, edge, "你有什么建议", reply, now)
+    assert any(text in on_edge for text in _daxue("sleep"))
+
+    old = _client(session, uid="old-session", advisor="DaXiong")
+    _say(session, "old-session", "最近晚上睡眠不太好",
+         now - timedelta(minutes=240, seconds=1))
+    _say(session, "old-session", "你有什么建议", now)
+    expired = _turn(session, old, "你有什么建议", reply, now)
+    assert "大雪" not in expired
+    old_event = session.scalar(
+        select(SolarTipEvent).where(
+            SolarTipEvent.external_userid == "old-session"))
+    assert old_event.suppress_reason == "no_bridge"
+
+    other = _client(session, uid="mine", advisor="DaXiong")
+    _say(session, "mine", "你好呀", now - timedelta(minutes=8))
+    _say(session, "someone-else", "最近晚上睡眠不太好", now - timedelta(minutes=4))
+    _say(session, "mine", "你有什么建议", now - timedelta(minutes=1))
+    _say(session, "mine", "最近晚上睡眠不太好", now - timedelta(minutes=6), kf="other-kf")
+    foreign = _turn(session, other, "你有什么建议", reply, now)
+    assert "大雪" not in foreign
+    foreign_event = session.scalar(
+        select(SolarTipEvent).where(SolarTipEvent.external_userid == "mine"))
+    assert foreign_event.suppress_reason == "no_bridge"
+
+    themed = _client(session, uid="light", advisor="DaXiong")
+    _say(session, "light", "最近晚上睡眠不太好", now - timedelta(minutes=5))
+    _say(session, "light", "今天阳光很好", now - timedelta(minutes=1))
+    lit = _turn(session, themed, "今天阳光很好", "白天见见光。", now)
+    assert any(text in lit for text in _daxue("light"))
+    assert not any(text in lit for text in _daxue("sleep"))
+    lit_event = session.scalar(
+        select(SolarTipEvent).where(SolarTipEvent.external_userid == "light"))
+    assert lit_event.theme == "light"
+
+
 def test_cooldown_blocks_a_second_append(session):
     client = _client(session, uid="c3")
     first = apply_kf_turn(

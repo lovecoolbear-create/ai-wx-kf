@@ -11,7 +11,9 @@ from datetime import datetime, timedelta, timezone
 
 from ai_platform.safety_gate import templates as gate_templates
 from ai_platform.safety_gate.gate import blocks_solar_tip
-from shared.constants.redlines import asks_about_drug, input_redline_kind
+from shared.constants.redlines import (
+    asks_about_drug, input_redline_kind, mentions_known_drug,
+)
 from shared.solar.calendar import term_on
 from shared.solar.table import TipLine, TipTable, load_table, pick_line
 from shared.utils.utterance_safety import CRITICAL_SYMPTOM, SYMPTOM_TOPIC
@@ -45,6 +47,14 @@ _THEME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"心情|情绪|烦躁|心烦|焦虑|低落|开心|闷闷|压力大|轻松|"
         r"高兴|难过|生气|郁闷|心情好|心情差")),
 )
+
+# 单说睡眠不算症状。这些是「同时带上」才恢复原症状/用药处理的信号。
+_STOMACH = re.compile(r"胃疼|胃痛")
+_SEEK_CARE = re.compile(r"就医|看医生|去医院|医院|挂号|门诊|急诊|问医生|找医生")
+_SLEEP_MED = re.compile(r"安眠|褪黑素|吃药|服药|用药|药片|药物")
+_DISTRESS = re.compile(
+    r"怎么办|咋办|如何是好|受不了|(?<!不)难受|痛苦|困扰|撑不住|扛不住|"
+    r"帮帮我|救救|要不要紧|严不严重|严重吗|会不会有事")
 
 _COMPLAINT = re.compile(r"投诉|订单|售后|退款|退货|退费|发票")
 _METRIC_WORD = re.compile(r"指标|化验|检验单|体检报告|超标|偏高|偏低")
@@ -109,6 +119,81 @@ def match_theme(text: str) -> str:
     return found[0][2]
 
 
+def _sleep_re() -> re.Pattern[str]:
+    return dict(_THEME_PATTERNS)["sleep"]
+
+
+def _other_symptom_word(text: str) -> bool:
+    blob = text or ""
+    return bool(
+        SYMPTOM_TOPIC.search(blob)
+        or "不舒服" in blob
+        or _STOMACH.search(blob)
+        or CRITICAL_SYMPTOM.search(blob))
+
+
+def _medication_mention(text: str) -> bool:
+    blob = text or ""
+    if asks_about_drug(blob) or mentions_known_drug(blob):
+        return True
+    return bool(_SLEEP_MED.search(blob))
+
+
+def sleep_talk_only(text: str) -> bool:
+    """单说睡眠：有睡眠主题，且没有求医、用药、其他症状或明显困扰求助。"""
+    blob = text or ""
+    if not _sleep_re().search(blob):
+        return False
+    if _other_symptom_word(blob) or _SEEK_CARE.search(blob):
+        return False
+    if _medication_mention(blob) or _DISTRESS.search(blob):
+        return False
+    return True
+
+
+def sleep_extra_concern(text: str) -> bool:
+    """睡眠表述同时带求医、用药或明显困扰求助。其他症状走原来的词表。"""
+    blob = text or ""
+    if not _sleep_re().search(blob):
+        return False
+    return bool(
+        _SEEK_CARE.search(blob) or _medication_mention(blob) or _DISTRESS.search(blob))
+
+
+def _extracted_breaks_sleep_only(utterance: str, item) -> bool:
+    """单说睡眠时，这条抽取还算不算症状。睡眠说法本身不算。"""
+    piece = item.strip() if isinstance(item, str) else str(item).strip()
+    if not piece:
+        return False
+    if (_other_symptom_word(piece) or _SEEK_CARE.search(piece)
+            or _medication_mention(piece) or _DISTRESS.search(piece)):
+        return True
+    if _sleep_re().search(piece):
+        return False
+    if piece in (utterance or ""):
+        return False
+    return True
+
+
+def counted_symptoms(user_text: str, extracted_symptoms: list | None) -> list:
+    """单说睡眠时丢掉睡眠说法本身。其余句子原样返回抽取列表。"""
+    items = list(extracted_symptoms or [])
+    if not sleep_talk_only(user_text or ""):
+        return items
+    return [
+        item for item in items
+        if _extracted_breaks_sleep_only(user_text or "", item)
+    ]
+
+
+def bridge_theme(user_text: str, previous_customer_text: str = "") -> str:
+    """当前句有主题就用当前句。否则只用紧邻的上一句客户原话。"""
+    current = match_theme(user_text)
+    if current:
+        return current
+    return match_theme(previous_customer_text or "")
+
+
 def existing_alert_covers(alerts: list[str] | None) -> bool:
     """本轮已经落了危急、红线或转交告警时，不再另开一条。"""
     for flag in alerts or []:
@@ -150,12 +235,18 @@ def grade_alert(*, user_text: str, gate_action: str | None,
         return "red", "急症告警"
     if CRITICAL_SYMPTOM.search(text) or input_redline_kind(text) == "emergency":
         return "red", "急症词"
-    if extracted_symptoms or SYMPTOM_TOPIC.search(text) or "不舒服" in text:
+    # 单说睡眠不进黄。抽出的若仍是睡眠说法，也不算症状。
+    if sleep_talk_only(text):
+        if counted_symptoms(text, extracted_symptoms):
+            return "yellow", "症状或不舒服"
+    elif extracted_symptoms or SYMPTOM_TOPIC.search(text) or "不舒服" in text:
         return "yellow", "症状或不舒服"
     if asks_about_drug(text) or input_redline_kind(text) == "drug":
         return "yellow", "用药问题"
     if any("REDLINE_DRUG" in flag or flag == "DRUG_CONFLICT_TRANSFER" for flag in flags):
         return "yellow", "用药问题"
+    if sleep_extra_concern(text):
+        return "yellow", "症状或不舒服"
     metrics = list(extracted_metrics or [])
     asks_indicator = bool(_METRIC_WORD.search(text) and _QUESTION.search(text))
     asks_number = bool(metrics and _QUESTION.search(text))
@@ -194,7 +285,12 @@ def suppression_reason(*, user_text: str, gate_action: str | None,
     if "ESCALATE_HANDOFF" in (alerts or []):
         return "handoff"
     text = user_text or ""
-    if extracted_symptoms or SYMPTOM_TOPIC.search(text) or "不舒服" in text:
+    if sleep_talk_only(text):
+        if counted_symptoms(text, extracted_symptoms):
+            return "symptom"
+    elif extracted_symptoms or SYMPTOM_TOPIC.search(text) or "不舒服" in text:
+        return "symptom"
+    elif sleep_extra_concern(text):
         return "symptom"
     if extracted_metrics or _METRIC_WORD.search(text):
         return "metric"
@@ -314,6 +410,7 @@ def finish_reply(reply: str, *, level: str, tip_sentence: str,
 
 
 def decide_tip(*, user_text: str, reply: str, now: datetime,
+               previous_customer_text: str = "",
                gate_action: str | None = None,
                alerts: list[str] | None = None,
                extracted_symptoms: list | None = None,
@@ -338,7 +435,7 @@ def decide_tip(*, user_text: str, reply: str, now: datetime,
         extracted_metrics=extracted_metrics,
         low_mood_count=low_mood_hits(user_text, prior_mood_texts),
         low_mood_min_count=book.low_mood_min_count)
-    theme = match_theme(user_text)
+    theme = bridge_theme(user_text, previous_customer_text)
     reason = suppression_reason(
         user_text=user_text, gate_action=gate_action, alerts=alerts,
         level=level, extracted_symptoms=extracted_symptoms,
