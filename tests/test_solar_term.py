@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -294,12 +295,97 @@ def test_indicator_question_is_yellow_plain_checkin_is_not():
     asked = _plan(user_text="这个指标偏高吗", prior_inbound_count=3)
     assert asked.alert_level == "yellow"
     assert asked.append is False
+    reading = _plan(user_text="这个指标是多少", prior_inbound_count=3)
+    assert reading.alert_level == "yellow"
+    assert reading.needs_yellow_task is True
+    assert reading.append is False
     logged = _plan(
         user_text="空腹血糖 5.6",
         extracted_metrics=[{"type": "blood_glucose"}],
         prior_inbound_count=3)
     assert logged.alert_level == "green"
     assert logged.suppress_reason == "metric"
+    assert logged.needs_yellow_task is False
+
+
+def test_low_mood_is_yellow_only_after_the_configured_repeat():
+    book = load_table()
+    assert book.low_mood_window_days == 7
+    assert book.low_mood_min_count == 2
+    once = _plan(user_text="这几天心情不好", prior_inbound_count=4)
+    assert once.alert_level == "green"
+    assert once.needs_yellow_task is False
+    twice = _plan(
+        user_text="还是心情不好",
+        prior_mood_texts=["上周心情不好"],
+        prior_inbound_count=4)
+    assert twice.alert_level == "yellow"
+    assert twice.trigger_reason == "持续情绪低落"
+    assert twice.append is False
+    assert twice.needs_yellow_task is True
+    stricter = replace(book, low_mood_min_count=3)
+    held = _plan(
+        user_text="还是心情不好",
+        prior_mood_texts=["上周心情不好"],
+        table=stricter,
+        prior_inbound_count=4)
+    assert held.alert_level == "green"
+    happy = _plan(
+        user_text="今天很开心",
+        prior_mood_texts=["昨天也很开心"],
+        prior_inbound_count=4)
+    assert happy.alert_level == "green"
+
+
+def test_low_mood_window_is_per_customer(session):
+    client = _client(session, uid="mood1", advisor="adv-m")
+    now = _at("2026-02-05")
+    session.add(MessageLog(
+        open_kfid="kf", external_userid="mood1", direction="in",
+        content="心情不好", created_at=now - timedelta(days=8)))
+    session.add(MessageLog(
+        open_kfid="kf", external_userid="mood1", direction="in",
+        content="还是难过", created_at=now - timedelta(days=2)))
+    session.add(MessageLog(
+        open_kfid="kf", external_userid="other", direction="in",
+        content="情绪低落", created_at=now - timedelta(days=1)))
+    session.commit()
+    reply = apply_kf_turn(
+        session, external_userid="mood1", open_kfid="kf", client_id=client.id,
+        user_text="今天又提不起劲", reply="先把今天说完。",
+        gate_action="allow", alerts=[], extracted_symptoms=[],
+        extracted_metrics=[], advisor_userid="adv-m", alerts_persisted=False,
+        prior_inbound_count=4, now=now)
+    assert EXPECTATION in reply
+    task = session.scalar(
+        select(AdvisorTask).where(AdvisorTask.external_userid == "mood1"))
+    assert task is not None
+    assert task.kind == "solar_yellow"
+    assert "持续情绪低落" in (task.detail or "")
+    event = session.scalar(
+        select(SolarTipEvent).where(SolarTipEvent.external_userid == "mood1"))
+    assert event is not None
+    assert event.alert_level == "yellow"
+    assert event.appended is False
+
+    alone = _client(session, uid="mood2", advisor="adv-m")
+    session.add(MessageLog(
+        open_kfid="kf", external_userid="mood2", direction="in",
+        content="心情不好", created_at=now))
+    session.commit()
+    single = apply_kf_turn(
+        session, external_userid="mood2", open_kfid="kf", client_id=alone.id,
+        user_text="心情不好", reply="听到了。",
+        gate_action="allow", alerts=[], extracted_symptoms=[],
+        extracted_metrics=[], advisor_userid="adv-m", alerts_persisted=False,
+        prior_inbound_count=4, now=now)
+    assert "这条我已经记下了" not in single
+    assert session.scalar(
+        select(AdvisorTask).where(AdvisorTask.external_userid == "mood2")) is None
+    logged = session.scalar(
+        select(SolarTipEvent).where(SolarTipEvent.external_userid == "mood2"))
+    assert logged is not None
+    assert logged.alert_level == "green"
 
 
 def test_copilot_card_does_not_send_and_ladder_is_stored(session):

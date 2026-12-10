@@ -1,6 +1,8 @@
 {
   "note": "按季分化修订（任务单 v1）。部署确认前由 Wen 终审话术。运行时只许选取表内句子，不得由模型生成或改写。",
   "cooldown_days": 3,
+  "low_mood_window_days": 7,
+  "low_mood_min_count": 2,
   "themes": [
     "sleep",
     "light",

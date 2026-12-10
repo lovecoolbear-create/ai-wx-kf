@@ -48,7 +48,10 @@ _THEME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _COMPLAINT = re.compile(r"投诉|订单|售后|退款|退货|退费|发票")
 _METRIC_WORD = re.compile(r"指标|化验|检验单|体检报告|超标|偏高|偏低")
-_QUESTION = re.compile(r"[？?]|吗|怎么样|严重不|正常不|高不高|低不低")
+_QUESTION = re.compile(
+    r"[？?]|吗|怎么样|严重不|正常不|高不高|低不低|是多少|有多少|多少[？?]")
+# 与 life_context 的「情绪低落」标签同一组说法，并认「低落」本身（心情低落）。
+_LOW_MOOD = re.compile(r"心情不好|心情差|郁闷|难过|情绪低落|提不起劲|低落")
 _NOTIFIED = re.compile(
     r"已通知顾问|已通知您的顾问|已经通知顾问|已通知了顾问|"
     r"已帮您通知顾问|已转告顾问|已经转告顾问")
@@ -117,13 +120,29 @@ def existing_alert_covers(alerts: list[str] | None) -> bool:
     return False
 
 
+def is_low_mood(text: str) -> bool:
+    return bool(_LOW_MOOD.search(text or ""))
+
+
+def low_mood_hits(current: str, priors: list[str] | None) -> int:
+    """当前这句加上窗口内更早的原话。调用方负责按客户、按窗口筛 priors。"""
+    hits = sum(1 for text in priors or [] if is_low_mood(text))
+    if is_low_mood(current):
+        hits += 1
+    return hits
+
+
 def grade_alert(*, user_text: str, gate_action: str | None,
                 alerts: list[str] | None,
                 extracted_symptoms: list | None,
-                extracted_metrics: list | None) -> tuple[str, str]:
-    """红 / 黄 / 绿。持续情绪低落的次数和时间窗文档未定义，这里不单独立黄。
+                extracted_metrics: list | None,
+                low_mood_count: int = 0,
+                low_mood_min_count: int = 2) -> tuple[str, str]:
+    """红 / 黄 / 绿。
 
     闸门动作叫 alert 不够，红只认危急旗标和急症词。普通升级不能被改成就医模板。
+    持续情绪低落：同一客户在配置窗口内的低落表达达到次数下限才进黄，单次不进。
+    指标：在问读数或是否正常 / 偏高偏低才进黄；纯报数不进黄。
     """
     text = user_text or ""
     flags = [str(flag or "") for flag in (alerts or [])]
@@ -142,6 +161,8 @@ def grade_alert(*, user_text: str, gate_action: str | None,
     asks_number = bool(metrics and _QUESTION.search(text))
     if asks_indicator or asks_number:
         return "yellow", "指标询问"
+    if low_mood_count >= max(1, low_mood_min_count):
+        return "yellow", "持续情绪低落"
     return "green", ""
 
 
@@ -304,7 +325,8 @@ def decide_tip(*, user_text: str, reply: str, now: datetime,
                customer_initiated: bool = True,
                self_reports: list[str] | None = None,
                table: TipTable | None = None,
-               customer_key: str = "") -> TipPlan:
+               customer_key: str = "",
+               prior_mood_texts: list[str] | None = None) -> TipPlan:
     book = table or load_table()
     state = state or CustomerTipState(cooldown_days=book.cooldown_days)
     moment = _as_utc(now)
@@ -313,7 +335,9 @@ def decide_tip(*, user_text: str, reply: str, now: datetime,
     level, trigger = grade_alert(
         user_text=user_text, gate_action=gate_action, alerts=alerts,
         extracted_symptoms=extracted_symptoms,
-        extracted_metrics=extracted_metrics)
+        extracted_metrics=extracted_metrics,
+        low_mood_count=low_mood_hits(user_text, prior_mood_texts),
+        low_mood_min_count=book.low_mood_min_count)
     theme = match_theme(user_text)
     reason = suppression_reason(
         user_text=user_text, gate_action=gate_action, alerts=alerts,

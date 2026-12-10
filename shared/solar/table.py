@@ -36,6 +36,9 @@ class TipTable:
     by_term: dict[str, dict[str, tuple[TipLine, ...]]]
     culture: dict[str, tuple[TipLine, ...]]
     ids: dict[str, TipLine]
+    # 持续情绪低落：同一客户在窗口内出现的次数达到下限才进黄级。改 JSON 即可，不改代码。
+    low_mood_window_days: int = 7
+    low_mood_min_count: int = 2
 
     def lines_for(self, term: str, theme: str) -> tuple[TipLine, ...]:
         themed = self.by_term.get(term, {}).get(theme, ())
@@ -58,6 +61,10 @@ def load_table_from(path: Path) -> TipTable:
     cooldown = int(raw.get("cooldown_days") or 3)
     if cooldown < 1:
         raise ValueError("cooldown_days 必须 ≥ 1")
+    mood_window = int(raw.get("low_mood_window_days") or 7)
+    mood_min = int(raw.get("low_mood_min_count") or 2)
+    if mood_window < 1 or mood_min < 1:
+        raise ValueError("low_mood_window_days 与 low_mood_min_count 必须 ≥ 1")
     terms = raw.get("terms") or {}
     missing = [name for name in TERM_NAMES if name not in terms]
     if missing:
@@ -87,7 +94,8 @@ def load_table_from(path: Path) -> TipTable:
         _remember(ids, culture_lines)
         culture[name] = culture_lines
     return TipTable(
-        cooldown_days=cooldown, by_term=by_term, culture=culture, ids=ids)
+        cooldown_days=cooldown, by_term=by_term, culture=culture, ids=ids,
+        low_mood_window_days=mood_window, low_mood_min_count=mood_min)
 
 
 def _line(row: dict, theme: str, *, culture: bool) -> TipLine:

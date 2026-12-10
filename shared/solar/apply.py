@@ -91,6 +91,31 @@ def self_reports(session: Session, external_userid: str,
     return texts
 
 
+def prior_mood_texts(session: Session, external_userid: str, now: datetime,
+                     window_days: int, current_text: str) -> list[str]:
+    """窗口内更早的客户原话。当前这句若已经写入入站日志，只去掉最新的那一条。"""
+    days = window_days if window_days >= 1 else 1
+    start = _as_utc(now) - timedelta(days=days)
+    rows = session.scalars(
+        select(MessageLog).where(
+            MessageLog.external_userid == external_userid,
+            MessageLog.direction == "in")
+        .order_by(MessageLog.id.desc()).limit(300)).all()
+    current = (current_text or "").strip()
+    skipped_current = False
+    kept: list[str] = []
+    for row in rows:
+        created = _as_utc(row.created_at) if row.created_at is not None else None
+        if created is None or created < start:
+            continue
+        content = (row.content or "").strip()
+        if not skipped_current and content == current:
+            skipped_current = True
+            continue
+        kept.append(row.content or "")
+    return kept
+
+
 def latest_inbound(session: Session, external_userid: str) -> str:
     row = session.scalar(
         select(MessageLog.content).where(
@@ -175,6 +200,8 @@ def apply_kf_turn(session: Session, *, external_userid: str, open_kfid: str,
                else count_inbound(session, external_userid))
     quotes = reports if reports is not None else self_reports(
         session, external_userid, client_id)
+    moods = prior_mood_texts(
+        session, external_userid, moment, book.low_mood_window_days, user_text)
     flags = list(alerts or [])
     plan = decide_tip(
         user_text=user_text, reply=reply, now=moment,
@@ -185,7 +212,8 @@ def apply_kf_turn(session: Session, *, external_userid: str, open_kfid: str,
         advisor_bound=bool((advisor_userid or "").strip()),
         alerts_persisted=alerts_persisted,
         customer_initiated=True, self_reports=quotes,
-        table=book, customer_key=external_userid)
+        table=book, customer_key=external_userid,
+        prior_mood_texts=moods)
     persisted = bool(alerts_persisted)
     if plan.needs_red_alert:
         AlertRepository(session).raise_alerts(
@@ -217,7 +245,8 @@ def apply_kf_turn(session: Session, *, external_userid: str, open_kfid: str,
             advisor_bound=bool((advisor_userid or "").strip()),
             alerts_persisted=persisted,
             customer_initiated=True, self_reports=quotes,
-            table=book, customer_key=external_userid)
+            table=book, customer_key=external_userid,
+            prior_mood_texts=moods)
     _stamp_alerts(session, external_userid, flags, plan.reply, user_text)
     if task is not None:
         task.detail = _alert_bundle(plan.trigger_reason, user_text, plan.reply)
