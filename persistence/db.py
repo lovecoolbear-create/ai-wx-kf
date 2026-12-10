@@ -91,6 +91,7 @@ def _sqlite_automigrate(engine) -> None:
         ],
         "alert_log": [
             ("times", "INTEGER DEFAULT 1"),
+            ("reply_text", "TEXT DEFAULT ''"),
         ],
         "health_record": [
             ("original_metrics", "JSON DEFAULT '[]'"),

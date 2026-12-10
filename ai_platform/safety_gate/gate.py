@@ -39,6 +39,20 @@ class GateAction(str, Enum):
     TRANSFER_HUMAN = "transfer_human"  # 转人工（用药冲突闸）
 
 
+def blocks_solar_tip(action: str | None, alerts: list[str] | None) -> bool:
+    """安全门命中时节气贴士整体不附。档案未补全本身不抑制。"""
+    act = (action or "").strip()
+    if act in (GateAction.ALERT.value, GateAction.TRANSFER_HUMAN.value):
+        return True
+    for flag in alerts or []:
+        name = str(flag or "")
+        if name.startswith("CRITICAL_") or name.startswith("REDLINE_"):
+            return True
+        if name == "DRUG_CONFLICT_TRANSFER":
+            return True
+    return False
+
+
 @dataclass
 class NormalizedMetric:
     type: str

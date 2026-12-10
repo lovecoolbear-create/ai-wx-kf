@@ -247,6 +247,19 @@ REGISTRY: tuple[PostProcessor, ...] = (
         tests=("tests/test_exercise_history_qa.py",),
         added="2026-10-31",
     ),
+    PostProcessor(
+        name="strip_unverified_notice",
+        target="shared.solar.policy:strip_unverified_notice",
+        stage="pipeline（节气层定稿，发送前）",
+        purpose="黄/红且代码核实未通过时，删掉「已通知顾问」一类句子。",
+        trigger="本轮是黄或红，告警未落库或客户没有绑定顾问，且回复不是已锁定的代码模板。"
+                "删空则换成不声称已通知的短句。绿级回复和代码模板不动。",
+        call_sites=(
+            "shared/solar/policy.py:stripped = strip_unverified_notice(text)",
+        ),
+        tests=("tests/test_solar_term.py",),
+        added="2026-12-10",
+    ),
 )
 
 # 源码扫描时认作「后处理」的函数名前缀；新增同类函数须登记或列入 IGNORED

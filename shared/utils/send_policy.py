@@ -147,3 +147,9 @@ def decide_client_send(*, gate_action: str, intent: str | None,
             "send", _shorten(reply, bound=bound), True, draft_text=reply)
     # input / chat / escalate（未走告警的）→ 直出
     return SendDecision("send", reply, False)
+
+
+def decide_solar_attach(**kwargs):
+    """节气贴士附带或抑制。正文选择在静态表里完成，这里只转交判定。"""
+    from shared.solar.policy import decide_tip
+    return decide_tip(**kwargs)

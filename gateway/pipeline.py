@@ -1566,6 +1566,27 @@ class KfPipeline:
         msglog.log(open_kfid, external_userid, "in", blob)
         has_advisor = bool(
             (getattr(profile, "bound_advisor_userid", None) or "").strip())
+        advisor_userid = (
+            getattr(profile, "bound_advisor_userid", None) or "").strip()
+        alerts_persisted = False
+        if alerts:
+            self._raise_alerts(
+                AlertRepository(session), open_kfid, external_userid,
+                alerts, reasons, blob)
+            alerts_persisted = True
+        reply = self._apply_solar_reply(
+            session, profile,
+            user_text=blob,
+            reply=reply or "",
+            gate_action="alert" if alerts else "code_hard_gate",
+            alerts=alerts,
+            extracted_symptoms=[],
+            extracted_metrics=[],
+            advisor_userid=advisor_userid,
+            open_kfid=open_kfid,
+            external_userid=external_userid,
+            alerts_persisted=alerts_persisted,
+        )
         reply = self._finalize_outbound(
             msglog,
             open_kfid=open_kfid,
@@ -1579,10 +1600,6 @@ class KfPipeline:
             decision_mode="send",
             has_advisor=has_advisor,
         )
-        if alerts:
-            self._raise_alerts(
-                AlertRepository(session), open_kfid, external_userid,
-                alerts, reasons, blob)
         logger.info("原文硬闸 -> %s reasons=%s", external_userid[:8], reasons)
         return reply
 
@@ -4623,6 +4640,24 @@ class KfPipeline:
             if unbound_plan_change:
                 out_text = gate_templates.NO_ASSIGNED_ADVISOR
                 escalated_reply = False
+            _solar_symptoms: list = []
+            _solar_metrics: list = []
+            if result.output is not None and result.output.extracted_data is not None:
+                _solar_symptoms = list(result.output.extracted_data.symptoms or [])
+                _solar_metrics = list(result.output.extracted_data.metrics or [])
+            out_text = self._apply_solar_reply(
+                session, profile,
+                user_text=user_line or text,
+                reply=out_text or "",
+                gate_action=gate_result.action.value,
+                alerts=list(gate_result.alerts or []),
+                extracted_symptoms=_solar_symptoms,
+                extracted_metrics=_solar_metrics,
+                advisor_userid=advisor_userid,
+                open_kfid=open_kfid,
+                external_userid=external_userid,
+                alerts_persisted=bool(gate_result.alerts),
+            )
             needs_human_value = None
             if result.output is not None:
                 needs_human_value = bool(
@@ -7105,6 +7140,34 @@ class KfPipeline:
             if claim == "fresh":
                 self._release_effect("alert")
             raise
+
+    def _apply_solar_reply(
+        self, session, profile, *, user_text: str, reply: str,
+        gate_action: str | None, alerts: list | None,
+        extracted_symptoms: list | None, extracted_metrics: list | None,
+        advisor_userid: str | None, open_kfid: str, external_userid: str,
+        alerts_persisted: bool,
+    ) -> str:
+        """客服号回复定稿前接节气层。失败则原回复照发，不让这一层挡住正事。"""
+        try:
+            from shared.solar.apply import apply_kf_turn
+            return apply_kf_turn(
+                session,
+                external_userid=external_userid,
+                open_kfid=open_kfid,
+                client_id=getattr(profile, "id", None),
+                user_text=user_text,
+                reply=reply,
+                gate_action=gate_action,
+                alerts=list(alerts or []),
+                extracted_symptoms=extracted_symptoms,
+                extracted_metrics=extracted_metrics,
+                advisor_userid=advisor_userid,
+                alerts_persisted=alerts_persisted,
+            )
+        except Exception:
+            logger.exception("节气层未接入本轮回复")
+            return reply
 
     def _finalize_outbound(
         self,

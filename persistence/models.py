@@ -264,6 +264,7 @@ class AlertLog(Base):
     flag: Mapped[str] = mapped_column(String(40), index=True)   # CRITICAL_HYPOGLYCEMIA 等
     detail: Mapped[str] = mapped_column(Text, default="")       # 触发原因/数值
     raw_text: Mapped[str] = mapped_column(Text, default="")
+    reply_text: Mapped[str] = mapped_column(Text, default="")  # AI 已回复全文
     status: Mapped[str] = mapped_column(String(12), default="open", index=True)  # open/acked/closed
     times: Mapped[int] = mapped_column(Integer, default=1)  # 同人同类 open 告警去重计数
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
@@ -567,3 +568,43 @@ class ReportIndicator(Base):
     abnormal_flag: Mapped[str] = mapped_column(String(4), default="")  # H/L/N/""（照抄报告）
 
     report: Mapped[HealthReport] = relationship(back_populates="indicators")
+
+
+class SolarTipState(Base):
+    """每个客户一条：冷却天数、移除次数、是否已关闭节气贴士。"""
+
+    __tablename__ = "solar_tip_state"
+
+    external_userid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    client_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    cooldown_days: Mapped[int] = mapped_column(Integer, default=3)
+    removal_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_appended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_template_id: Mapped[str] = mapped_column(String(64), default="")
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    close_note: Mapped[str] = mapped_column(Text, default="")
+
+
+class SolarTipEvent(Base):
+    """节气贴士与告警分级的全量留痕。拼过、没拼、副驾驶带上或不用都在这里。"""
+
+    __tablename__ = "solar_tip_event"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    client_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    channel: Mapped[str] = mapped_column(String(16), default="kf", index=True)
+    action: Mapped[str] = mapped_column(String(32), default="", index=True)
+    solar_term: Mapped[str] = mapped_column(String(8), default="")
+    theme: Mapped[str] = mapped_column(String(16), default="")
+    template_id: Mapped[str] = mapped_column(String(64), default="")
+    appended: Mapped[bool] = mapped_column(Boolean, default=False)
+    suppress_reason: Mapped[str] = mapped_column(String(32), default="")
+    alert_level: Mapped[str] = mapped_column(String(8), default="green", index=True)
+    trigger_reason: Mapped[str] = mapped_column(String(40), default="")
+    customer_text: Mapped[str] = mapped_column(Text, default="")
+    reply_text: Mapped[str] = mapped_column(Text, default="")
+    cited_fact: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
