@@ -50,8 +50,7 @@ from shared.utils.selfquery import _METRIC_LABEL as _METRIC_CN
 from shared.utils.workbench_foundation import (
     alert_status_counts, client_facts, draft_overdue_payload,
     pending_advice_drafts, pending_alerts, pending_monthly_drafts,
-    pending_weekly_drafts, scoped_alerts, window_for_client,
-    windows_for_clients, workbench_counts,
+    pending_weekly_drafts, scoped_alerts, workbench_counts,
 )
 from shared.utils.workbench_labels import (
     advice_kind_label, advice_status_label, alert_flag_label,
@@ -393,7 +392,8 @@ def _layout(t: str, title: str, sub: str, active: str,
     live = _live_workbench_counts()
     if live is not None:
         alert_badge = int(live["alerts_pending"])
-        report_badge = int(live["monthly_pending"])
+        # 顶栏报告角标：周报待审 + 月报待审。原先只数月报。
+        report_badge = int(live["weekly_pending"]) + int(live["monthly_pending"])
 
     def _badge_for(key: str) -> str:
         if key == "alerts" and alert_badge > 0:
@@ -2121,8 +2121,6 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             now_task, now_why = pick_next(screen_tasks)
             counts = workbench_counts(session, adv)
             pending_reports = counts["monthly_pending"]
-            window_open_n = counts["window_open_clients"]
-            alerts_pending_n = counts["alerts_pending"]
             pending_reviews = RecordRepository(session).count_pending_ai_comments()
             weekly_rows, monthly_rows = [], []
             for d in WeeklyReportRepository(session).list_approved():
@@ -2173,9 +2171,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             now_task=now_task, now_why=now_why,
             queue=today_queue,
             followup_uid=fu_uid, followup_outcome=fu_outcome,
-            solar_digest=solar_digest,
-            window_open_n=window_open_n,
-            alerts_pending_n=alerts_pending_n)
+            solar_digest=solar_digest)
         return _html(body, adv, set_cookie=bool(advisor and adv))
 
     @router.post("/dashboard/refresh")
@@ -2756,13 +2752,15 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         try:
             clients = filter_clients(
                 ClientRepository(session).list_all(), adv)
-            windows = windows_for_clients(session, clients)
-            rows = [(c, windows.get(c.external_userid) or {}) for c in clients]
-            window_open_n = sum(1 for _c, info in rows if info.get("open") is True)
+            rows = []
+            for c in clients:
+                last = MessageLogRepository(session).last_inbound_at(
+                    c.external_userid)
+                rows.append((c, last))
         finally:
             session.close()
         return _html(
-            _render_outreach(t, rows, err=err, window_open_n=window_open_n),
+            _render_outreach(t, rows, err=err),
             adv, set_cookie=bool(advisor and adv))
 
     @router.post("/outreach/send")
@@ -2778,11 +2776,10 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             client = _require_uid_scope(session, u)
             if client is None:
                 return _redir("outreach", t, err="客户不存在")
-            info = window_for_client(session, client)
-            if info.get("open") is not True:
-                return _redir(
-                    "outreach", t,
-                    err=info.get("blocked_reason") or "当前不可主动发")
+            last = MessageLogRepository(session).last_inbound_at(u)
+            eligible, reason = _outreach_eligible(last)
+            if not eligible:
+                return _redir("outreach", t, err=reason)
             okfid = open_kfid or (client.open_kfid or "")
             MessageLogRepository(session).log(
                 okfid, u, "out", msg, gate_action="outreach_send")
@@ -5144,11 +5141,9 @@ def _render_today_tasks(t, rows, stats, kind_label,
                         routine, exceptions,
                         msg: str = "", err: str = "",
                         now_task=None, now_why: str = "",
-                        queue=None,                         followup_uid: str = "",
+                        queue=None, followup_uid: str = "",
                         followup_outcome=None,
-                        solar_digest=None,
-                        window_open_n: int = 0,
-                        alerts_pending_n: int = 0) -> str:
+                        solar_digest=None) -> str:
     esc = html.escape
     msg_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
                 f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(msg)}</div>'
@@ -5308,8 +5303,6 @@ def _render_today_tasks(t, rows, stats, kind_label,
         · {date_s}</div>
       <div class="meta">AI 读档案后给出要做什么；你只需<strong>确认催促 / 稍后 / 略过</strong>。
         默认不自动发给客户。曲线与档案在客户列表里核对。
-        待处理告警 <b data-metric="alerts-pending">{alerts_pending_n}</b> 条。
-        窗口内可联系 <b data-metric="window-open">{window_open_n}</b> 位。
         <form method="post" action="/workbench/dashboard/refresh?{_adv_q(t)}"
               style="display:inline;margin-left:8px">
           <button class="btn" type="submit">刷新任务</button>
@@ -5463,25 +5456,17 @@ def _outreach_eligible(last) -> tuple[bool, str]:
     return True, ""
 
 
-def _render_outreach(t, rows, err: str = "", window_open_n: int = 0) -> str:
+def _render_outreach(t, rows, err: str = "") -> str:
     esc = html.escape
     err_html = (f'<div class="errbox">{esc(err)}</div>' if err else "")
     cards = []
-    for c, info in rows:
+    for c, last in rows:
         masked = esc(_display_name(c))
-        info = info or {}
-        eligible = info.get("open") is True
-        reason = info.get("blocked_reason") or ""
-        last_raw = info.get("last_customer_message_at")
-        if not last_raw:
+        eligible, reason = _outreach_eligible(last)
+        if last is None:
             last_str = "无记录"
         else:
-            try:
-                parsed = datetime.fromisoformat(str(last_raw))
-                last_str = _fmt_bj(parsed)
-            except ValueError:
-                last_str = "无记录"
-        channel = info.get("channel")
+            last_str = _fmt_bj(last)
         if eligible:
             badge = '<span class="badge human">可主动发</span>'
             form = f"""
@@ -5492,8 +5477,7 @@ def _render_outreach(t, rows, err: str = "", window_open_n: int = 0) -> str:
               <button class="btn primary" type="submit">发送</button>
             </form>"""
         else:
-            badge_text = "窗口外" if channel == "wechat_kf" else "待裁定"
-            badge = f'<span class="badge red">{badge_text}</span>'
+            badge = '<span class="badge red">窗口外</span>'
             form = f'<div class="meta">{esc(reason)}</div>'
         cards.append(
             f'<div class="scard{" taken" if eligible else ""}"><div class="shead">'
@@ -5503,7 +5487,7 @@ def _render_outreach(t, rows, err: str = "", window_open_n: int = 0) -> str:
     content = f"""
     <a class="view" href="/workbench/dashboard?t={esc(t)}">← 返回工作台</a>
     {err_html}
-    <div class="meta" style="margin-bottom:12px">窗口内可联系 <b data-metric="window-open">{window_open_n}</b> 位。微信客服通道按客户最后一条消息起 <b>48 小时</b>；企微客户联系不套用该规则。可发即出现发送框，不可发则明确提示。</div>
+    <div class="meta" style="margin-bottom:12px">仅可在客户最后来消息 <b>48 小时内</b> 主动发起（企微硬性限制）；窗口外只能等客户先发。可发即出现发送框，不可发则明确提示。</div>
     <div class="scards">{cards_html}</div>
     """
     return _layout(t, "主动随访", "48h 窗口内直达客户", "outreach", content,

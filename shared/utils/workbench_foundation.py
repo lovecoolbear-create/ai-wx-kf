@@ -695,8 +695,9 @@ def fact_definitions() -> dict[str, str]:
     return {
         "last_contact_at": "上次联系：微信客服取 message_log 任意方向最近一条；企微客户联系取 archive_message 最近一条；通道未裁定时只回显观察到的时间，并在 source 里说明。",
         "last_customer_message_at": "上次客户消息：微信客服取 direction=in 且 open_kfid 非空的最近一条。存档表没有方向，客户联系通道取最近一条存档并在 source 里说明。",
-        "window": "窗口到期只在微信客服通道计算，为最近一条客户入站加 48 小时。企微客户联系和判定不了的通道 expires_at 为空，rule 为 pending_ruling。",
+        "window": "窗口到期只在微信客服通道计算，为最近一条客户入站加 48 小时。企微客户联系和判定不了的通道 expires_at 为空，rule 为 pending_ruling。存档时间不作 48 小时窗口起点，也不作发送门槛。",
         "adherence_7d": (
+            "口径：按记录命中，不按方案里配置的应打卡项。"
             f"近 {ADHERENCE_DAYS} 个北京日历日（含今天）。"
             "某一天有饮食记录记饮食，有 weight 记称重，有 exercise 记运动，"
             "有 blood_glucose 记测糖。分项 = 命中天数 / 7。"
