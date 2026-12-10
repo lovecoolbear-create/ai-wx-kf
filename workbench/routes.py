@@ -29,7 +29,7 @@ from urllib.parse import urlencode as _urlencode
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Form, Request, UploadFile
 from fastapi.routing import APIRoute
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy import select
 
 from h5.sign import me_url
@@ -47,6 +47,16 @@ from shared.utils.advisor_scope import (
     filter_clients, uid_in_advisor_scope,
 )
 from shared.utils.selfquery import _METRIC_LABEL as _METRIC_CN
+from shared.utils.workbench_foundation import (
+    alert_status_counts, client_facts, draft_overdue_payload,
+    pending_advice_drafts, pending_alerts, pending_monthly_drafts,
+    pending_weekly_drafts, scoped_alerts, workbench_counts,
+)
+from shared.utils.workbench_labels import (
+    advice_kind_label, advice_status_label, alert_flag_label,
+    alert_status_label, canonical_alert_status, label_catalog,
+    report_draft_status_label, task_kind_label,
+)
 
 logger = logging.getLogger("workbench")
 
@@ -69,23 +79,19 @@ def _fmt_bj(dt, fmt: str = "%m-%d %H:%M") -> str:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(_BJ).strftime(fmt)
 
-_STATUS_LABEL = {"open": "待处理", "acked": "已处理", "closed": "已关闭"}
-_FLAG_LABEL = {
-    "CRITICAL_HYPOGLYCEMIA": "低血糖危急",
-    "CRITICAL_HYPERGLYCEMIA": "高血糖危急",
-    "CRITICAL_HYPERTENSION": "血压危急",
-    "CRITICAL_TEMPERATURE": "高热危急",
-    "REDLINE_EMERGENCY": "急救求助",
-    "ESCALATE_HANDOFF": "转顾问",
-    "MODEL_HANDOFF": "模型请求顾问接手",
-    "CONTROLLED_TOPIC_HANDOFF": "口径待顾问确认",
-    "REDLINE_DRUG_ADVICE": "用药红线",
-    "REDLINE_DIAGNOSIS": "诊断红线",
-    "DRUG_CONFLICT_TRANSFER": "用药冲突转人工",
-    "PROFILE_INCOMPLETE": "档案不完备",
-    "MISSING_CHECKIN": "当日未打卡",
-    "PLAN_MISS": "方案未确认吃",
-}
+def _live_workbench_counts() -> dict | None:
+    """顶栏角标与各页标题共用。读失败时退回调用方传入的数字。"""
+    try:
+        session = get_session()
+    except Exception:
+        return None
+    try:
+        return workbench_counts(session, _wb_advisor.get())
+    except Exception:
+        logger.warning("工作台统一计数读取失败", exc_info=True)
+        return None
+    finally:
+        session.close()
 
 # 工作台主导航：常用前置，其余进「更多」
 # 「AI回复库」= 顾问把觉得不对的助手回复收进样本库，供以后改提示词/黄金集
@@ -383,6 +389,11 @@ def _layout(t: str, title: str, sub: str, active: str,
     esc = html.escape
     adv = (_wb_advisor.get() or "").strip()
     q = _adv_q(t, adv)
+    live = _live_workbench_counts()
+    if live is not None:
+        alert_badge = int(live["alerts_pending"])
+        # 顶栏报告角标：周报待审 + 月报待审。原先只数月报。
+        report_badge = int(live["weekly_pending"]) + int(live["monthly_pending"])
 
     def _badge_for(key: str) -> str:
         if key == "alerts" and alert_badge > 0:
@@ -830,12 +841,17 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         adv = _wb_advisor.get()
         session = get_session()
         try:
-            repo = AlertRepository(session)
-            counts = repo.count_by_status()
-            alerts = repo.list_alerts(None if status == "all" else status)
+            scoped = scoped_alerts(session, adv)
+            counts = alert_status_counts(scoped)
+            if status == "all":
+                alerts = scoped
+            else:
+                alerts = [
+                    a for a in scoped
+                    if canonical_alert_status(a.status) == status
+                ]
             clients = {c.external_userid: c
                        for c in ClientRepository(session).list_all()}
-            alerts = filter_by_external_userid(alerts, clients, adv)
             nicknames = {}
             for a in alerts:
                 c = clients.get(a.external_userid)
@@ -844,7 +860,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         finally:
             session.close()
         return _html(
-            _render_alerts(t, status, counts, alerts, nicknames=nicknames),
+            _render_alerts(t, status, counts, alerts, nicknames=nicknames,
+                           total=len(scoped)),
             adv, set_cookie=bool(advisor and adv))
 
     @router.post("/alerts/{alert_id}/status")
@@ -1591,10 +1608,9 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         adv = _wb_advisor.get()
         session = get_session()
         try:
-            scoped, by_id, _ = _load_scoped_clients(session)
-            drafts = filter_by_client_id(
-                MonthlyReportRepository(session).list_all(), by_id, adv)
-            pending_n = sum(1 for d in drafts if d.status == "draft")
+            scoped, _by_id, _ = _load_scoped_clients(session)
+            drafts = pending_monthly_drafts(session, adv)
+            pending_n = len(drafts)
             client_map = {c.id: c for c in scoped}
         finally:
             session.close()
@@ -1617,9 +1633,13 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         try:
             if _require_client_id_scope(session, cid) is None:
                 raise HTTPException(status_code=404, detail="客户不存在")
-            MonthlyReportRepository(session).generate(cid, period, reviewer="wb")
+            repo = MonthlyReportRepository(session)
+            repo.generate(cid, period, reviewer="wb")
+            outcome = repo.last_outcome
         finally:
             session.close()
+        if outcome == "duplicate":
+            return _redir("reports", t, err="同一客户同一周期已有待审草稿，未再生成")
         return _redir("reports", t)
 
     @router.get("/report", response_class=HTMLResponse)
@@ -1716,10 +1736,9 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         adv = _wb_advisor.get()
         session = get_session()
         try:
-            scoped, by_id, _ = _load_scoped_clients(session)
-            drafts = filter_by_client_id(
-                WeeklyReportRepository(session).list_all(), by_id, adv)
-            pending_n = sum(1 for d in drafts if d.status == "draft")
+            scoped, _by_id, _ = _load_scoped_clients(session)
+            drafts = pending_weekly_drafts(session, adv)
+            pending_n = len(drafts)
             client_map = {c.id: c for c in scoped}
         finally:
             session.close()
@@ -1742,11 +1761,17 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         try:
             if _require_client_id_scope(session, cid) is None:
                 raise HTTPException(status_code=404, detail="客户不存在")
-            draft = WeeklyReportRepository(session).generate(
-                cid, period, reviewer="wb")
-            err = "" if draft is not None else "该客户本周无打卡，未生成草稿"
+            repo = WeeklyReportRepository(session)
+            repo.generate(cid, period, reviewer="wb")
+            outcome = repo.last_outcome
         finally:
             session.close()
+        if outcome == "no_checkin":
+            err = "该客户本周无打卡，未生成草稿"
+        elif outcome == "duplicate":
+            err = "同一客户同一周期已有待审草稿，未再生成"
+        else:
+            err = ""
         return _redir("weekly", t, err=err) if err else _redir("weekly", t)
 
     @router.get("/weekly/view", response_class=HTMLResponse)
@@ -1842,9 +1867,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         adv = _wb_advisor.get()
         session = get_session()
         try:
-            scoped, by_id, by_uid = _load_scoped_clients(session)
-            drafts = filter_by_client_id(
-                AdviceDraftRepository(session).list_pending(), by_id, adv)
+            scoped, _by_id, by_uid = _load_scoped_clients(session)
+            drafts = pending_advice_drafts(session, adv)
             client_by_id = {c.id: c for c in scoped}
         finally:
             session.close()
@@ -2095,7 +2119,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 eligible, reason = _outreach_eligible(last)
                 rows.append((task, c, eligible, reason))
             now_task, now_why = pick_next(screen_tasks)
-            pending_reports = MonthlyReportRepository(session).count_pending()
+            counts = workbench_counts(session, adv)
+            pending_reports = counts["monthly_pending"]
             pending_reviews = RecordRepository(session).count_pending_ai_comments()
             weekly_rows, monthly_rows = [], []
             for d in WeeklyReportRepository(session).list_approved():
@@ -2113,8 +2138,7 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 last = msglog.last_inbound_at(uid) if uid else None
                 monthly_rows.append((d, c, *_outreach_eligible(last)))
             # 兼容旧测：仍算例行/例外（供次要信息）
-            open_alerts = filter_by_external_userid(
-                AlertRepository(session).list_alerts("open"), clients, adv)
+            open_alerts = pending_alerts(session, adv)
             plans = {p.client_id: p
                      for p in PlanRepository(session).list_active_clients()}
             routine, exceptions = [], []
@@ -2845,16 +2869,106 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             session.close()
         return _redir("quality", t)
 
+    # ---------- 数据地基接口（阶段一，不改页面） ----------
+
+    @router.get("/api/foundation/counts")
+    def foundation_counts(request: Request, t: str = Query(""),
+                          advisor: str = Query("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        adv = _wb_advisor.get()
+        session = get_session()
+        try:
+            payload = workbench_counts(session, adv)
+            payload.pop("window_open_userids", None)
+        finally:
+            session.close()
+        return JSONResponse(payload)
+
+    @router.get("/api/foundation/labels")
+    def foundation_labels(t: str = Query("")):
+        _check(t)
+        return JSONResponse(label_catalog())
+
+    @router.get("/api/foundation/client")
+    def foundation_client(request: Request, t: str = Query(""),
+                          advisor: str = Query(""), u: str = Query("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        session = get_session()
+        try:
+            client = _require_uid_scope(session, (u or "").strip())
+            if client is None:
+                raise HTTPException(status_code=404, detail="客户不存在")
+            payload = client_facts(session, client)
+        finally:
+            session.close()
+        return JSONResponse(payload)
+
+    @router.get("/api/foundation/alerts")
+    def foundation_alerts(request: Request, t: str = Query(""),
+                          advisor: str = Query("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        from shared.utils.workbench_foundation import alert_payload
+        adv = _wb_advisor.get()
+        session = get_session()
+        try:
+            rows = scoped_alerts(session, adv)
+            payload = {
+                "pending": len([
+                    row for row in rows
+                    if canonical_alert_status(row.status) == "open"
+                ]),
+                "items": [alert_payload(row) for row in rows],
+            }
+        finally:
+            session.close()
+        return JSONResponse(payload)
+
+    @router.get("/api/foundation/drafts")
+    def foundation_drafts(request: Request, t: str = Query(""),
+                          advisor: str = Query("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        adv = _wb_advisor.get()
+        session = get_session()
+        try:
+            weekly = [
+                draft_overdue_payload(row, kind="weekly")
+                for row in pending_weekly_drafts(session, adv)
+            ]
+            monthly = [
+                draft_overdue_payload(row, kind="monthly")
+                for row in pending_monthly_drafts(session, adv)
+            ]
+            advice = [
+                draft_overdue_payload(row, kind="advice")
+                for row in pending_advice_drafts(session, adv)
+            ]
+        finally:
+            session.close()
+        return JSONResponse({
+            "weekly_pending": len(weekly),
+            "monthly_pending": len(monthly),
+            "advice_pending": len(advice),
+            "weekly": weekly,
+            "monthly": monthly,
+            "advice": advice,
+        })
+
     return router
 
 
 # ---------- 渲染：告警队列 ----------
 
 def _render_alerts(t: str, status: str, counts: dict, alerts,
-                   nicknames: dict | None = None) -> str:
+                   nicknames: dict | None = None,
+                   total: int | None = None) -> str:
     esc = html.escape
     nicknames = nicknames or {}
-    total = sum(counts.values())
+    if total is None:
+        total = sum(counts.values())
     open_n = counts.get("open", 0)
     tabs = "".join(
         f'<a class="tab{" on" if status == s else ""}" href="?t={esc(t)}&status={s}">'
@@ -2863,7 +2977,7 @@ def _render_alerts(t: str, status: str, counts: dict, alerts,
                          ("closed", "已关闭"), ("all", "全部")])
     rows = []
     for a in alerts:
-        flag = _FLAG_LABEL.get(a.flag, a.flag)
+        flag = alert_flag_label(a.flag)
         critical = a.flag.startswith("CRITICAL") or a.flag == "REDLINE_EMERGENCY"
         nick = (nicknames.get(a.external_userid) or "").strip()
         uid = esc(nick if nick else _mask_uid(a.external_userid))
@@ -2884,7 +2998,7 @@ def _render_alerts(t: str, status: str, counts: dict, alerts,
             f"<td>{uid}</td>"
             f"<td>{esc(a.detail[:120])}</td>"
             f"<td>{esc(a.raw_text[:80])}</td>"
-            f"<td>{_STATUS_LABEL.get(a.status, a.status)}</td>"
+            f"<td>{esc(alert_status_label(a.status))}</td>"
             f"<td>{actions}</td></tr>")
     body = "".join(rows) or '<tr><td colspan="8" class="empty">暂无告警</td></tr>'
     content = f"""
@@ -3439,8 +3553,8 @@ def _render_client(t: str, c: ClientProfile, records: list,
 
     alert_rows = []
     for a in alerts:
-        flag = _FLAG_LABEL.get(a.flag, a.flag)
-        st = _STATUS_LABEL.get(a.status, a.status)
+        flag = alert_flag_label(a.flag)
+        st = alert_status_label(a.status)
         cls = ' class="crit"' if a.status == "open" else ""
         alert_rows.append(
             f'<tr{cls}><td>{_fmt_bj(a.created_at)}</td>'
@@ -4401,20 +4515,9 @@ def _this_month() -> str:
 
 
 def _remaining_str(draft) -> str:
-    """24h 倒计时剩余文字（基于 created_at；超时仅提示，不自动处理）
-
-    SQLite DateTime 读回为 naive（视为 UTC），故用 utcnow() 做 naive 比较。
-    """
-    from datetime import datetime, timezone, timedelta
-    if draft.created_at is None:
-        return "—"
-    deadline = draft.created_at.replace(tzinfo=timezone.utc) + timedelta(hours=24)
-    left = (deadline - datetime.now(timezone.utc)).total_seconds()
-    if left > 0:
-        h = int(left // 3600)
-        m = int((left % 3600) // 60)
-        return f"剩 {h}h{m:02d}m"
-    return f"已超时 {int((-left) // 3600)}h"
+    """24h 倒计时剩余文字。截止与逾期天数同一函数（created_at + 24 小时）。"""
+    from shared.utils.workbench_foundation import remaining_hours_text
+    return remaining_hours_text(getattr(draft, "created_at", None))
 
 
 def _client_label(client_map: dict, client_id: int) -> str:
@@ -4445,8 +4548,7 @@ def _render_reports(t, drafts, client_map, pending_n, err: str = "") -> str:
         for d in drafts:
             st_cls = {"draft": "amber", "approved": "green",
                       "rejected": "red", "sent": "green"}.get(d.status, "")
-            st_lbl = {"draft": "待审", "approved": "已确认",
-                      "rejected": "已驳回", "sent": "已发送"}.get(d.status, d.status)
+            st_lbl = report_draft_status_label(d.status)
             row_cls = ' class="pending"' if d.status == "draft" else ""
             rows += (f"<tr{row_cls}>"
                      f'<td>{esc(_client_label(client_map, d.client_id))}</td>'
@@ -4460,10 +4562,10 @@ def _render_reports(t, drafts, client_map, pending_n, err: str = "") -> str:
     else:
         table = '<p class="empty">暂无月报草稿，先在上方生成</p>'
     content = f"""
-    <div class="meta">待审核草稿 <b>{pending_n}</b> 份（24h 倒计时内需处理）</div>
+    <div class="meta">待审核草稿 <b data-metric="monthly-pending">{pending_n}</b> 份（24h 倒计时内需处理）</div>
     {err_html}
     {gen_form}
-    <div class="card"><h2>草稿队列（{len(drafts)}）</h2>{table}</div>
+    <div class="card"><h2 data-metric="monthly-queue" data-count="{len(drafts)}">草稿队列（{len(drafts)}）</h2>{table}</div>
     """
     return _layout(t, "月报草稿审核", "HITL 闸门：预览/编辑/确认/驳回", "reports",
                    content, alert_badge=0, report_badge=pending_n)
@@ -4509,8 +4611,7 @@ def _render_report(t, draft, client, err: str = "") -> str:
         stable = '<p class="empty">本月无结构化指标记录</p>'
     st_cls = {"draft": "amber", "approved": "green",
               "rejected": "red", "sent": "green"}.get(draft.status, "")
-    st_lbl = {"draft": "待审", "approved": "已确认",
-              "rejected": "已驳回", "sent": "已发送"}.get(draft.status, draft.status)
+    st_lbl = report_draft_status_label(draft.status)
     err_html = (f'<div class="errbox">{esc(err)}</div>' if err else "")
     if draft.status == "draft":
         actions = f"""
@@ -4578,8 +4679,7 @@ def _render_weekly(t, drafts, client_map, pending_n, err: str = "") -> str:
         for d in drafts:
             st_cls = {"draft": "amber", "approved": "green",
                       "rejected": "red", "sent": "green"}.get(d.status, "")
-            st_lbl = {"draft": "待审", "approved": "已确认",
-                      "rejected": "已驳回", "sent": "已发送"}.get(d.status, d.status)
+            st_lbl = report_draft_status_label(d.status)
             row_cls = ' class="pending"' if d.status == "draft" else ""
             rows += (f"<tr{row_cls}>"
                      f'<td>{esc(_client_label(client_map, d.client_id))}</td>'
@@ -4592,10 +4692,10 @@ def _render_weekly(t, drafts, client_map, pending_n, err: str = "") -> str:
     else:
         table = '<p class="empty">暂无周报草稿</p>'
     content = f"""
-    <div class="meta">待审周报 <b>{pending_n}</b> 份（有打卡客户才生成）</div>
+    <div class="meta">待审周报 <b data-metric="weekly-pending">{pending_n}</b> 份（有打卡客户才生成）</div>
     {err_html}
     {gen_form}
-    <div class="card"><h2>周报队列（{len(drafts)}）</h2>{table}</div>
+    <div class="card"><h2 data-metric="weekly-queue" data-count="{len(drafts)}">周报队列（{len(drafts)}）</h2>{table}</div>
     """
     return _layout(t, "周报短草稿", "有打卡才生成 · 扫一眼再发", "weekly",
                    content, alert_badge=0)
@@ -4607,8 +4707,7 @@ def _render_weekly_view(t, draft, client, err: str = "") -> str:
     data = draft.content or {}
     st_cls = {"draft": "amber", "approved": "green",
               "rejected": "red"}.get(draft.status, "")
-    st_lbl = {"draft": "待审", "approved": "已确认",
-              "rejected": "已驳回"}.get(draft.status, draft.status)
+    st_lbl = report_draft_status_label(draft.status)
     err_html = (f'<div class="errbox">{esc(err)}</div>' if err else "")
     if draft.status == "draft":
         actions = f"""
@@ -4648,11 +4747,6 @@ def _render_advice(t, drafts, clients, client_by_id=None,
                    err: str = "", ok: str = "") -> str:
     esc = html.escape
     client_by_id = client_by_id or {}
-    kind_lbl = {
-        "followup": "沟通策略", "qa": "问答备查", "howami": "最近怎么样",
-        "howami_self": "个人摘要",
-    }
-    st_lbl = {"pending": "待阅", "later": "稍后"}
     clients_list = list(clients.values())
     opts = "".join(
         f'<option value="{c.id}">{esc(_display_name(c))}</option>'
@@ -4685,8 +4779,8 @@ def _render_advice(t, drafts, clients, client_by_id=None,
         for d in drafts:
             c = clients.get(d.external_userid)
             label = _display_name(c, d.external_userid)
-            k = kind_lbl.get(d.kind, d.kind)
-            st = st_lbl.get(d.status, d.status)
+            k = advice_kind_label(d.kind)
+            st = advice_status_label(d.status)
             preview = (d.draft_text or "")[:180]
             rows += (
                 f"<tr>"
@@ -4721,7 +4815,7 @@ def _render_advice(t, drafts, clients, client_by_id=None,
       顾问在微信里照常回；需要时打开草稿改完自己发。</div>
     {err_html}{ok_html}
     {gen_form}
-    <div class="card"><h2>待查阅（{len(drafts)}）</h2>{table}</div>
+    <div class="card"><h2 data-metric="advice-pending" data-count="{len(drafts)}">待查阅（{len(drafts)}）</h2>{table}</div>
     """
     return _layout(t, "话术草稿", "策略 + 备查 · 默认不发送", "advice",
                    content, alert_badge=0)
@@ -4730,13 +4824,8 @@ def _render_advice(t, drafts, clients, client_by_id=None,
 def _render_advice_view(t, draft, client, ok: str = "", err: str = "") -> str:
     esc = html.escape
     label = _display_name(client) if client else str(draft.client_id)
-    kind_lbl = {
-        "followup": "沟通策略", "qa": "问答备查", "howami": "最近怎么样",
-        "howami_self": "个人摘要",
-    }.get(draft.kind, draft.kind)
-    st_lbl = {
-        "pending": "待阅", "later": "稍后", "used": "已用", "discarded": "已忽略",
-    }.get(draft.status, draft.status)
+    kind_lbl = advice_kind_label(draft.kind)
+    st_lbl = advice_status_label(draft.status)
     err_html = (f'<div class="errbox">{esc(err)}</div>' if err else "")
     ok_html = (f'<div class="okbox" style="background:#e8f5e9;border:1px solid #a5d6a7;'
                f'padding:10px 14px;border-radius:6px;margin-bottom:12px">{esc(ok)}</div>'
@@ -5066,7 +5155,7 @@ def _render_today_tasks(t, rows, stats, kind_label,
     # —— 主区：现在先做一条，其余折叠 ——
     def _task_card(task, c, eligible, reason, *, hero: bool) -> str:
         label = _display_name(c, task.external_userid)
-        k_lbl = kind_label.get(task.kind, task.kind)
+        k_lbl = task_kind_label(task.kind)
         st = "稍后" if task.status == "later" else "待决"
         win = ('<span class="st green">可催</span>' if (task.can_nudge and eligible)
                else ('<span class="st amber">窗口外</span>' if task.can_nudge
@@ -5129,7 +5218,7 @@ def _render_today_tasks(t, rows, stats, kind_label,
         rrows = ""
         for a, c, script, eligible, reason in routine:
             label = _display_name(c, a.external_userid)
-            flag_lbl = _FLAG_LABEL.get(a.flag, a.flag)
+            flag_lbl = alert_flag_label(a.flag)
             win = ('<span class="st green">可发</span>' if eligible
                    else f'<span class="st amber" title="{esc(reason)}">窗口外</span>')
             checked = " checked" if eligible else ""
@@ -5160,7 +5249,7 @@ def _render_today_tasks(t, rows, stats, kind_label,
         erows = ""
         for a, c, eligible, reason in exceptions:
             label = _display_name(c, a.external_userid)
-            flag_lbl = _FLAG_LABEL.get(a.flag, a.flag)
+            flag_lbl = alert_flag_label(a.flag)
             crit = _is_redline_or_critical(a.flag)
             badge = ('<span class="badge red">须本人处理</span>' if crit
                      else '<span class="badge">例外</span>')

@@ -88,6 +88,8 @@ def _sqlite_automigrate(engine) -> None:
             ("service_mode", "VARCHAR(32) DEFAULT 'self'"),
             ("bound_advisor_userid", "VARCHAR(64)"),
             ("advisor_bound_at", "DATETIME"),
+            # 只加可空列。不回填、不改写已有客户行。
+            ("account_kind", "VARCHAR(16)"),
         ],
         "alert_log": [
             ("times", "INTEGER DEFAULT 1"),
@@ -117,6 +119,18 @@ def _sqlite_automigrate(engine) -> None:
             ("price", "VARCHAR(24) DEFAULT ''"),
             ("category", "VARCHAR(32) DEFAULT ''"),
             ("health_function", "VARCHAR(120) DEFAULT ''"),
+        ],
+        "monthly_report_draft": [
+            ("superseded_at", "DATETIME"),
+            ("superseded_by_id", "INTEGER"),
+        ],
+        "weekly_report_draft": [
+            ("superseded_at", "DATETIME"),
+            ("superseded_by_id", "INTEGER"),
+        ],
+        "advice_draft": [
+            ("superseded_at", "DATETIME"),
+            ("superseded_by_id", "INTEGER"),
         ],
         "product_draft": [
             ("brand", "VARCHAR(64) DEFAULT ''"),

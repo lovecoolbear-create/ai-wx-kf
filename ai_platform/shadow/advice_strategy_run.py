@@ -108,7 +108,8 @@ def create_followup_draft(
 ) -> dict[str, Any]:
     """生成并落库一条 followup；默认不发送。
 
-    force=True：顾问手动生成，忽略「已有 open」与间隔限制。
+    force=True：顾问手动生成，忽略「已有其他问题的 open」与间隔限制。
+    同一触发问题已有有效待审时仍不新增。
     force=False：已有 pending/later 则跳过；非高优且距上次 < MIN_INTERVAL_DAYS 跳过。
     """
     arepo = AdviceDraftRepository(session)
@@ -116,6 +117,16 @@ def create_followup_draft(
         return {"ok": False, "skipped": True, "reason": "open_exists"}
 
     use_trigger = str(trigger or "manual")
+    from shared.utils.workbench_foundation import find_active_advice_duplicate
+    question = f"[策略] {use_trigger}"
+    duplicate = find_active_advice_duplicate(
+        session, client.id, "followup", question)
+    if duplicate is not None:
+        return {
+            "ok": False, "skipped": True, "reason": "duplicate_question",
+            "draft_id": duplicate.id,
+        }
+
     days_since = arepo.days_since_last_followup(client.external_userid)
 
     if (not force and use_trigger not in (
@@ -156,8 +167,9 @@ def create_followup_draft(
         external_userid=client.external_userid,
         open_kfid=client.open_kfid or "",
         kind="followup",
-        user_text=f"[策略] {use_trigger}",
+        user_text=question,
         draft_text=result["draft"],
+        dedupe=True,
     )
     return {
         "ok": True,
