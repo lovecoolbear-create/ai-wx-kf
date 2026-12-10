@@ -76,6 +76,7 @@ def test_mark_processed(client):
     s.close()
     resp = client.post(
         f"/workbench/alerts/{alert_id}/status?t={TOKEN}&status=acked",
+        data={"outcome": "误报"},
         follow_redirects=False)
     assert resp.status_code == 303
     s = db.get_session()

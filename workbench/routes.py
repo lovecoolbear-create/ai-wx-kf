@@ -50,8 +50,10 @@ from shared.utils.selfquery import _METRIC_LABEL as _METRIC_CN
 from shared.utils.workbench_foundation import (
     alert_status_counts, client_facts, draft_overdue_payload,
     pending_advice_drafts, pending_alerts, pending_monthly_drafts,
-    pending_weekly_drafts, scoped_alerts, workbench_counts,
+    pending_weekly_drafts, phase2_counts, scoped_alerts, workbench_counts,
 )
+from workbench.phase2_view import render_alerts as render_phase2_alerts
+from workbench.phase2_view import render_dashboard as render_phase2_dashboard
 from shared.utils.workbench_labels import (
     advice_kind_label, advice_status_label, alert_flag_label,
     alert_status_label, canonical_alert_status, label_catalog,
@@ -839,47 +841,74 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         if pick is not None:
             return pick
         adv = _wb_advisor.get()
+        chip = (request.query_params.get("f") or "all").strip() or "all"
+        if chip not in ("all", "red", "watch", "stale"):
+            chip = "all"
+        if status not in ("open", "acked", "closed", "all"):
+            status = "open"
+        sel_raw = (request.query_params.get("sel") or "").strip()
+        selected = int(sel_raw) if sel_raw.isdigit() else None
         session = get_session()
         try:
-            scoped = scoped_alerts(session, adv)
-            counts = alert_status_counts(scoped)
-            if status == "all":
-                alerts = scoped
-            else:
-                alerts = [
-                    a for a in scoped
-                    if canonical_alert_status(a.status) == status
-                ]
-            clients = {c.external_userid: c
-                       for c in ClientRepository(session).list_all()}
-            nicknames = {}
-            for a in alerts:
-                c = clients.get(a.external_userid)
-                if c and c.nickname:
-                    nicknames[a.external_userid] = c.nickname
+            from shared.utils.workbench_phase2 import build_alert_page
+            page = build_alert_page(
+                session, adv, status=status, chip=chip, selected=selected)
         finally:
             session.close()
-        return _html(
-            _render_alerts(t, status, counts, alerts, nicknames=nicknames,
-                           total=len(scoped)),
-            adv, set_cookie=bool(advisor and adv))
+        body = render_phase2_alerts(
+            page, css=_CSS, q=_adv_q(t, adv),
+            msg=(request.query_params.get("msg") or ""),
+            err=(request.query_params.get("err") or ""),
+            advisor=adv, refresh=60)
+        return _html(body, adv, set_cookie=bool(advisor and adv))
 
     @router.post("/alerts/{alert_id}/status")
     def set_status(request: Request, alert_id: int, t: str = Query(""),
                    advisor: str = Query(""),
-                   status: str = Query(...), back: str = Query("open")):
+                   status: str = Query(...), back: str = Query("open"),
+                   outcome: str = Form("")):
         _check(t)
         _resolve_advisor(request, advisor)
         if status not in ("acked", "closed"):
             raise HTTPException(status_code=400, detail="非法状态")
+        from shared.utils.workbench_phase2 import (
+            close_alert_with_outcome, sorted_open_ids, successor_id,
+        )
         session = get_session()
         try:
-            ok = AlertRepository(session).set_status(alert_id, status)
+            adv = _wb_advisor.get()
+            nxt = successor_id(sorted_open_ids(session, adv), alert_id)
+            err = close_alert_with_outcome(session, alert_id, (outcome or "").strip())
+            if err is None and status == "closed":
+                row = session.get(AlertLog, alert_id)
+                if row is not None and row.status == "acked":
+                    row.status = "closed"
+                    session.commit()
         finally:
             session.close()
-        if not ok:
-            raise HTTPException(status_code=404, detail="告警不存在")
-        return _redir("alerts", t, status=back)
+        if err:
+            return _redir("alerts", t, status=back, sel=str(alert_id), err=err)
+        extra = {"status": back, "msg": "已记下处置，这条从待办和告警队列去掉"}
+        if nxt:
+            extra["sel"] = str(nxt)
+        return _redir("alerts", t, **extra)
+
+    @router.post("/alerts/{alert_id}/transfer")
+    def alert_transfer(request: Request, alert_id: int, t: str = Query(""),
+                       advisor: str = Query(""), back: str = Query("open"),
+                       note: str = Form("")):
+        _check(t)
+        _resolve_advisor(request, advisor)
+        from shared.utils.workbench_phase2 import record_transfer
+        session = get_session()
+        try:
+            err = record_transfer(session, alert_id, note)
+        finally:
+            session.close()
+        if err:
+            return _redir("alerts", t, status=back, sel=str(alert_id), err=err)
+        return _redir("alerts", t, status=back, sel=str(alert_id),
+                      msg="建议转医生或上级（已留痕）")
 
     @router.get("/clients", response_class=HTMLResponse)
     def clients_page(request: Request, t: str = Query(""),
@@ -2076,19 +2105,10 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
         adv = _wb_advisor.get()
         session = get_session()
         try:
-            from ai_platform.shadow.daily_tasks import (
-                KIND_LABEL, pick_next, run_daily_advisor_tasks,
-            )
-            stats = run_daily_advisor_tasks(session)
-            task_date = stats["task_date"]
+            from ai_platform.shadow.daily_tasks import run_daily_advisor_tasks
+            run_daily_advisor_tasks(session)
             clients = {c.external_userid: c
                        for c in ClientRepository(session).list_all()}
-            clients_by_id = {c.id: c for c in clients.values()}
-            tasks = filter_by_external_userid(
-                AdvisorTaskRepository(session).list_open(task_date),
-                clients, adv)
-            # 方案打卡改由下方「今日跟进」按事实分组，避免和该催/待回复各画一遍
-            screen_tasks = [task for task in tasks if task.kind != "plan_adherence"]
             from ai_platform.shadow.today_queue import build_today_queue
             scoped = filter_clients(list(clients.values()), adv)
             today_queue = build_today_queue(session, scoped)
@@ -2111,67 +2131,40 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                         "ok": False, "text": "",
                         "reason": (fu_err or "").strip() or "客户不存在",
                     }
-            msglog = MessageLogRepository(session)
-            rows = []
-            for task in screen_tasks:
-                c = clients.get(task.external_userid)
-                last = msglog.last_inbound_at(task.external_userid)
-                eligible, reason = _outreach_eligible(last)
-                rows.append((task, c, eligible, reason))
-            now_task, now_why = pick_next(screen_tasks)
-            counts = workbench_counts(session, adv)
-            pending_reports = counts["monthly_pending"]
-            pending_reviews = RecordRepository(session).count_pending_ai_comments()
-            weekly_rows, monthly_rows = [], []
-            for d in WeeklyReportRepository(session).list_approved():
-                c = clients_by_id.get(d.client_id)
-                if c is not None and not client_in_advisor_scope(c, adv):
+            follow_html = _render_today_followup(
+                t, today_queue, followup_uid=fu_uid, followup_outcome=fu_outcome)
+            from shared.utils.workbench_foundation import account_excluded_from_phase2
+            from shared.utils.workbench_phase2 import build_phase2_model
+            clients_by_id = {c.id: c for c in clients.values()}
+            materials = {"weekly": [], "monthly": []}
+            for draft in WeeklyReportRepository(session).list_approved():
+                owner = clients_by_id.get(draft.client_id)
+                if owner is None or not client_in_advisor_scope(owner, adv):
                     continue
-                uid = c.external_userid if c else ""
-                last = msglog.last_inbound_at(uid) if uid else None
-                weekly_rows.append((d, c, *_outreach_eligible(last)))
-            for d in MonthlyReportRepository(session).list_approved():
-                c = clients_by_id.get(d.client_id)
-                if c is not None and not client_in_advisor_scope(c, adv):
+                if account_excluded_from_phase2(owner):
                     continue
-                uid = c.external_userid if c else ""
-                last = msglog.last_inbound_at(uid) if uid else None
-                monthly_rows.append((d, c, *_outreach_eligible(last)))
-            # 兼容旧测：仍算例行/例外（供次要信息）
-            open_alerts = pending_alerts(session, adv)
-            plans = {p.client_id: p
-                     for p in PlanRepository(session).list_active_clients()}
-            routine, exceptions = [], []
-            for a in open_alerts:
-                c = clients.get(a.external_userid)
-                last = msglog.last_inbound_at(a.external_userid)
-                eligible, reason = _outreach_eligible(last)
-                if _is_routine_flag(a.flag):
-                    script = _DEFAULT_CHECKIN_NUDGE
-                    if a.flag == "PLAN_MISS" and c is not None:
-                        plan = plans.get(c.id)
-                        if plan and (plan.reminder_script or "").strip():
-                            script = plan.reminder_script.strip()
-                    routine.append((a, c, script, eligible, reason))
-                else:
-                    exceptions.append((a, c, eligible, reason))
-            try:
-                from shared.solar.apply import green_digest
-                solar_digest = green_digest(session, task_date)
-            except Exception:
-                solar_digest = {"date": task_date, "green": 0, "appended": 0}
+                materials["weekly"].append({
+                    "id": draft.id,
+                    "name": _display_name(owner, getattr(owner, "external_userid", "")),
+                    "period": draft.period,
+                })
+            for draft in MonthlyReportRepository(session).list_approved():
+                owner = clients_by_id.get(draft.client_id)
+                if owner is None or not client_in_advisor_scope(owner, adv):
+                    continue
+                if account_excluded_from_phase2(owner):
+                    continue
+                materials["monthly"].append({
+                    "id": draft.id,
+                    "name": _display_name(owner, getattr(owner, "external_userid", "")),
+                    "period": draft.period,
+                })
+            model = build_phase2_model(session, adv)
         finally:
             session.close()
-        body = _render_today_tasks(
-            t, rows, stats, KIND_LABEL,
-            weekly_rows, monthly_rows,
-            pending_reports, pending_reviews,
-            routine, exceptions,
-            msg=msg, err=err,
-            now_task=now_task, now_why=now_why,
-            queue=today_queue,
-            followup_uid=fu_uid, followup_outcome=fu_outcome,
-            solar_digest=solar_digest)
+        body = render_phase2_dashboard(
+            model, css=_CSS, q=_adv_q(t, adv), legacy=follow_html,
+            materials=materials, msg=msg, err=err, advisor=adv, refresh=120)
         return _html(body, adv, set_cookie=bool(advisor and adv))
 
     @router.post("/dashboard/refresh")
@@ -2231,7 +2224,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
     @router.post("/dashboard/task-confirm")
     def dashboard_task_confirm(request: Request, t: str = Query(""),
                                advisor: str = Query(""),
-                               rid: str = Form(""), draft: str = Form("")):
+                               rid: str = Form(""), draft: str = Form(""),
+                               outcome: str = Form("")):
         _check(t)
         _resolve_advisor(request, advisor)
         try:
@@ -2282,11 +2276,17 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                             return _redir("dashboard", t, err=f"客服接口错误：{e}")
                     tip = "已由客服发出"
                 if task.ref_type == "alert" and task.ref_id:
-                    AlertRepository(session).set_status(task.ref_id, "acked")
+                    from shared.utils.workbench_phase2 import close_alert_from_send
+                    close_alert_from_send(session, task.ref_id)
             else:
                 tip = "已标记完成（今日不再提醒）"
                 if task.ref_type == "alert" and task.ref_id:
-                    AlertRepository(session).set_status(task.ref_id, "acked")
+                    from shared.utils.workbench_phase2 import close_alert_with_outcome
+                    err = close_alert_with_outcome(
+                        session, task.ref_id, (outcome or "").strip())
+                    if err:
+                        return _redir("dashboard", t, err=err)
+                    tip = f"已记下处置：{(outcome or '').strip()}"
                 elif task.ref_type == "advice_draft" and task.ref_id:
                     AdviceDraftRepository(session).mark_used(task.ref_id)
                     tip = "已标记完成（沟通策略草稿记为已用）"
@@ -2301,22 +2301,28 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
 
     @router.post("/dashboard/task-later")
     def dashboard_task_later(request: Request, t: str = Query(""),
-                             advisor: str = Query(""), rid: str = Form("")):
+                             advisor: str = Query(""), rid: str = Form(""),
+                             defer_hours: str = Form(""),
+                             defer_reason: str = Form("")):
         _check(t)
         _resolve_advisor(request, advisor)
         try:
             tid = int(rid)
+            hours = int(defer_hours)
         except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="参数无效")
+            return _redir("dashboard", t, err="必须选择延期时长")
+        from shared.utils.workbench_phase2 import defer_task
         session = get_session()
         try:
             task = AdvisorTaskRepository(session).get(tid)
             if task and not _task_in_scope(session, task):
                 return _redir("dashboard", t, err="该任务属于其他营养师")
-            AdvisorTaskRepository(session).set_status(tid, "later")
+            err = defer_task(session, task, hours=hours, reason=defer_reason)
         finally:
             session.close()
-        return _redir("dashboard", t)
+        if err:
+            return _redir("dashboard", t, err=err)
+        return _redir("dashboard", t, msg="已延期并留下记录")
 
     @router.post("/dashboard/task-skip")
     def dashboard_task_skip(request: Request, t: str = Query(""),
@@ -2329,15 +2335,15 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             raise HTTPException(status_code=400, detail="参数无效")
         session = get_session()
         try:
-            trepo = AdvisorTaskRepository(session)
-            task = trepo.get(tid)
+            task = AdvisorTaskRepository(session).get(tid)
             if task and not _task_in_scope(session, task):
                 return _redir("dashboard", t, err="该任务属于其他营养师")
-            if task and task.ref_type == "alert" and task.ref_id:
-                AlertRepository(session).set_status(task.ref_id, "acked")
-            trepo.set_status(tid, "skipped")
+            from shared.utils.workbench_phase2 import skip_task
+            err = skip_task(session, task)
         finally:
             session.close()
+        if err:
+            return _redir("dashboard", t, err=err)
         return _redir("dashboard", t, msg="已略过")
 
     @router.post("/dashboard/batch-nudge")
@@ -2387,7 +2393,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                         skip_reasons.append(
                             f"{_mask_uid(alert.external_userid)}：{result['reason']}")
                         continue
-                    alerts.set_status(aid_i, "acked")
+                    from shared.utils.workbench_phase2 import close_alert_from_send
+                    close_alert_from_send(session, aid_i)
                     sent += 1
                     continue
                 script = _DEFAULT_CHECKIN_NUDGE
@@ -2404,7 +2411,8 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                         logger.warning("批量催办失败 %s: %s",
                                        alert.external_userid[:8], e)
                         continue
-                alerts.set_status(aid_i, "acked")
+                from shared.utils.workbench_phase2 import close_alert_from_send
+                close_alert_from_send(session, aid_i)
                 sent += 1
         finally:
             session.close()
@@ -2873,14 +2881,18 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
 
     @router.get("/api/foundation/counts")
     def foundation_counts(request: Request, t: str = Query(""),
-                          advisor: str = Query("")):
+                          advisor: str = Query(""),
+                          exclude_marked: int = Query(0)):
         _check(t)
         _resolve_advisor(request, advisor)
         adv = _wb_advisor.get()
         session = get_session()
         try:
-            payload = workbench_counts(session, adv)
-            payload.pop("window_open_userids", None)
+            if int(exclude_marked or 0) == 1:
+                payload = phase2_counts(session, adv)
+            else:
+                payload = workbench_counts(session, adv)
+                payload.pop("window_open_userids", None)
         finally:
             session.close()
         return JSONResponse(payload)

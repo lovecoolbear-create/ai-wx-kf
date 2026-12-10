@@ -112,6 +112,11 @@ def _sqlite_automigrate(engine) -> None:
             ("starts_on", "DATE"),
             ("ends_on", "DATE"),
         ],
+        "advisor_task": [
+            ("defer_until", "DATETIME"),
+            ("defer_reason", "TEXT"),
+            ("defer_hours", "INTEGER"),
+        ],
         "product_catalog": [
             ("brand", "VARCHAR(64) DEFAULT ''"),
             ("sku_code", "VARCHAR(32) DEFAULT ''"),

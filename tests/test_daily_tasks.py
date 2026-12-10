@@ -183,13 +183,12 @@ def test_dashboard_shows_today_tasks(env):
     r = client.get(f"/workbench/dashboard?t={TOKEN}")
     assert r.status_code == 200
     assert "今日任务" in r.text
-    assert "现在先做这条" in r.text
+    assert "晨报" in r.text
+    assert "数据动态" in r.text
     assert "低血糖" in r.text
-    assert "还有 1 条" in r.text
-    assert "确认催促" in r.text or "确认已处理" in r.text
+    assert "确认催促" in r.text
+    assert "标记已处理" in r.text
     assert "略过" in r.text
-    assert "例外 / 红线" in r.text
-    assert "例行催办" in r.text
 
 
 def test_pick_next_prefers_critical_over_same_client_checkin():

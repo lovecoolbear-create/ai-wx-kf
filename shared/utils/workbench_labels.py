@@ -55,6 +55,9 @@ ADVICE_KIND_LABEL = {
     "report_compare": "报告对比",
     "plan_note": "方案备注",
     "plan_revisit": "方案回访",
+    "alert_disposition": "告警处置",
+    "task_defer": "延期留痕",
+    "transfer_note": "转交留痕",
 }
 
 ADVICE_STATUS_LABEL = {

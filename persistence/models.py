@@ -487,6 +487,10 @@ class AdvisorTask(Base):
     status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 延期留痕。空表示没有延期。红色告警不允许写入。
+    defer_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    defer_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    defer_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class PendingState(Base):
