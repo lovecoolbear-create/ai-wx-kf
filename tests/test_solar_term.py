@@ -366,6 +366,98 @@ def test_copilot_card_does_not_send_and_ladder_is_stored(session):
     assert replied["rate"] == pytest.approx(replied["replied"] / replied["tipped"])
 
 
+_SEASONS = {
+    "春": ("立春", "雨水", "惊蛰", "春分", "清明", "谷雨"),
+    "夏": ("立夏", "小满", "芒种", "夏至", "小暑", "大暑"),
+    "秋": ("立秋", "处暑", "白露", "秋分", "寒露", "霜降"),
+    "冬": ("立冬", "小雪", "大雪", "冬至", "小寒", "大寒"),
+}
+# 冬季昼夜逻辑。春、夏、秋的句子里不得出现。
+_WINTER_CLOCK = (
+    "天亮前", "天不亮", "等天亮", "等天色亮", "必待日光", "硬撑着起", "摸黑",
+)
+# 夏季饮食不得再一刀切劝热汤、戒冷饮。
+_SUMMER_DIET_CUT = (
+    "热汤可以放在前面", "热汤放在前面", "戒冷饮", "别喝冷", "不要喝冷",
+    "少喝冰", "不喝冰", "先放一放再喝", "刚从冰箱",
+)
+_CULTURE_MARK = {"春": "春养肝", "夏": "夏养心", "秋": "秋养肺", "冬": "冬养肾"}
+
+
+def _strip_term(term: str, text: str) -> str:
+    return text.replace(term, "")
+
+
+def test_themes_are_split_by_season_and_summer_is_not_winter():
+    """按季分化：去掉节气名后同主题不得剩同一句；夏季不用冬季昼夜逻辑。"""
+    book = load_table()
+    for theme in THEMES:
+        seen: list[str] = []
+        for terms in _SEASONS.values():
+            for term in terms:
+                lines = book.by_term[term][theme]
+                assert len(lines) >= 2
+                for line in lines:
+                    assert line.text.startswith(term)
+                    seen.append(_strip_term(term, line.text))
+        assert len(seen) == len(set(seen))
+
+    for season, terms in _SEASONS.items():
+        if season == "冬":
+            continue
+        for term in terms:
+            texts = [
+                line.text
+                for theme in THEMES
+                for line in book.by_term[term][theme]
+            ]
+            texts += [line.text for line in book.culture[term]]
+            blob = "".join(texts)
+            for phrase in _WINTER_CLOCK:
+                assert phrase not in blob
+
+    for term in _SEASONS["夏"]:
+        diet = "".join(line.text for line in book.by_term[term]["diet"])
+        for phrase in _SUMMER_DIET_CUT:
+            assert phrase not in diet
+        assert "不过量" in diet
+        assert "温" in diet
+        lived = "".join(
+            line.text
+            for theme in ("light", "activity", "diet", "mood")
+            for line in book.by_term[term][theme]
+        )
+        assert any(word in lived for word in ("阴凉", "荫", "避晒"))
+        assert "水" in lived
+
+    for term in _SEASONS["冬"]:
+        light = "".join(line.text for line in book.by_term[term]["light"])
+        moved = light + "".join(line.text for line in book.by_term[term]["activity"])
+        assert any(word in light for word in ("等天色亮了", "日光", "太阳", "天色亮了"))
+        assert any(word in moved for word in ("衣", "外套", "帽", "捂", "暖"))
+        sleep = "".join(line.text for line in book.by_term[term]["sleep"])
+        assert any(word in sleep + light for word in ("天亮", "日光", "天色"))
+
+    culture_bodies: list[str] = []
+    for season, terms in _SEASONS.items():
+        for term in terms:
+            joined = "".join(line.text for line in book.culture[term])
+            assert _CULTURE_MARK[season] in joined
+            for other, marker in _CULTURE_MARK.items():
+                if other != season:
+                    assert marker not in joined
+            for line in book.culture[term]:
+                culture_bodies.append(_strip_term(term, line.text))
+    assert len(culture_bodies) == len(set(culture_bodies))
+    assert any("天亮前不必硬撑着起" in line.text for line in book.by_term["冬至"]["sleep"])
+    assert all(
+        "天亮前不必硬撑着起" not in line.text
+        for term in _SEASONS["夏"]
+        for theme in THEMES
+        for line in book.by_term[term][theme]
+    )
+
+
 def test_cooldown_blocks_a_second_append(session):
     client = _client(session, uid="c3")
     first = apply_kf_turn(
