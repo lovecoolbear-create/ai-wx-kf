@@ -80,6 +80,11 @@ def build_weekly_summary(session, client: ClientProfile, period: str) -> Optiona
 
 def create_weekly_draft(session, client: ClientProfile, period: str,
                         reviewer: Optional[str] = None) -> Optional[WeeklyReportDraft]:
+    from shared.utils.workbench_foundation import find_active_report_draft
+    active = find_active_report_draft(
+        session, WeeklyReportDraft, client.id, period)
+    if active is not None:
+        return active
     data = build_weekly_summary(session, client, period)
     if data is None:
         return None

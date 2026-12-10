@@ -47,6 +47,9 @@ class ClientProfile(Base):
     accept_outreach: Mapped[bool] = mapped_column(Boolean, default=True)
     # 顾问账号：可在微信客服发产品照 → 待确认入库产品库（普通客户不走此链路）
     is_advisor: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 自用 / 演示 / 测试。空 = 未标记。后续阶段可据此排除出「我的客户」和计数。
+    # 识别规则见 shared/utils/workbench_foundation.classify_account_kind。不自动回填。
+    account_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # 主路径影子档案：{"vitals":[], "meals":[], "exercise":[], "safety":[]}（safety 仅已确认项）
     shadow_data: Mapped[dict] = mapped_column(JSON, default=dict)
     # ADR-004 滚动摘要：{"version", "window_days", "updated_at", "text", "stats"}
@@ -307,6 +310,9 @@ class MonthlyReportDraft(Base):
     reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 去重标记。非空表示已被同一客户同一周期的较新待审草稿替代。不删除本行。
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    superseded_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class WeeklyReportDraft(Base):
@@ -327,6 +333,9 @@ class WeeklyReportDraft(Base):
     reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 去重标记。非空表示已被同一客户同一周期的较新待审草稿替代。不删除本行。
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    superseded_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class AdviceDraft(Base):
@@ -350,6 +359,9 @@ class AdviceDraft(Base):
     status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 去重标记。非空表示已被同一客户同一触发问题的较新待审草稿替代。不删除本行。
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    superseded_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class KnowledgeItem(Base):

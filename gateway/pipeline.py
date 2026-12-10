@@ -2205,7 +2205,7 @@ class KfPipeline:
             AdviceDraftRepository(session).save(
                 client_id=profile.id, external_userid=external_userid,
                 open_kfid=open_kfid, kind="report_compare",
-                user_text=text, draft_text=body)
+                user_text=text, draft_text=body, dedupe=True)
         reply = body
         MessageLogRepository(session).log(
             open_kfid, external_userid, "out", reply, gate_action="report_compare")
@@ -2228,7 +2228,8 @@ class KfPipeline:
             client_id=profile.id, external_userid=external_userid,
             open_kfid=open_kfid, kind="symptom",
             user_text=text or "",
-            draft_text="（模型暂不可用，请顾问直接看客户原话）\n" + (text or ""))
+            draft_text="（模型暂不可用，请顾问直接看客户原话）\n" + (text or ""),
+            dedupe=True)
         from shared.utils.handoff_copy import receipt_for
         receipt = receipt_for(
             advisor_userid=userid, alert_created=True, include_window=False)
@@ -4577,7 +4578,8 @@ class KfPipeline:
                     open_kfid=open_kfid,
                     kind="qa" if intent_val == "qa" else "hold",
                     user_text=text,
-                    draft_text=decision.draft_text)
+                    draft_text=decision.draft_text,
+                    dedupe=True)
                 draft_saved = True
                 logger.info("话术草稿已存 -> %s kind=%s subtype=%s mode=%s",
                             external_userid[:8], intent_val or "hold",

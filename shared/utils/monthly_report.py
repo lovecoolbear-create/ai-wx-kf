@@ -210,7 +210,12 @@ def generate_monthly_report(session, client: ClientProfile,
 
 def build_draft(session, client: ClientProfile, period: str,
                 reviewer: Optional[str] = None) -> MonthlyReportDraft:
-    """生成并落库一条月报草稿（status=draft）"""
+    """生成并落库一条月报草稿（status=draft）。已有有效待审则返回原行。"""
+    from shared.utils.workbench_foundation import find_active_report_draft
+    active = find_active_report_draft(
+        session, MonthlyReportDraft, client.id, period)
+    if active is not None:
+        return active
     content = generate_monthly_report(session, client, period)
     draft = MonthlyReportDraft(
         client_id=client.id, period=period, status="draft",

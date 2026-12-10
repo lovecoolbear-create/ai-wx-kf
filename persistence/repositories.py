@@ -1079,9 +1079,11 @@ class AlertRepository:
         self.s.commit()
 
     def list_alerts(self, status: Optional[str] = None,
-                    limit: int = 100) -> list[AlertLog]:
-        """告警队列（工作台数据源），按时间倒序"""
-        q = select(AlertLog).order_by(AlertLog.id.desc()).limit(limit)
+                    limit: Optional[int] = 100) -> list[AlertLog]:
+        """告警队列（工作台数据源），按时间倒序。limit=None 表示不截断。"""
+        q = select(AlertLog).order_by(AlertLog.id.desc())
+        if limit is not None:
+            q = q.limit(limit)
         if status:
             q = q.where(AlertLog.status == status)
         return list(self.s.scalars(q))
@@ -1171,16 +1173,28 @@ class MonthlyReportRepository:
 
     def __init__(self, session: Session):
         self.s = session
+        self.last_outcome = ""
 
     def generate(self, client_id: int, period: str,
                  reviewer: Optional[str] = None) -> MonthlyReportDraft:
-        """聚合生成并落库一条月报草稿（status=draft）"""
-        from .models import ClientProfile
+        """聚合生成并落库一条月报草稿（status=draft）。
+
+        同一客户同一周期已有有效待审时不新增，last_outcome=duplicate。
+        """
+        from .models import ClientProfile, MonthlyReportDraft
         from shared.utils.monthly_report import build_draft
+        from shared.utils.workbench_foundation import find_active_report_draft
         client = self.s.get(ClientProfile, client_id)
         if client is None:
             raise ValueError("客户不存在")
-        return build_draft(self.s, client, period, reviewer=reviewer)
+        active = find_active_report_draft(
+            self.s, MonthlyReportDraft, client_id, period)
+        if active is not None:
+            self.last_outcome = "duplicate"
+            return active
+        draft = build_draft(self.s, client, period, reviewer=reviewer)
+        self.last_outcome = "created"
+        return draft
 
     def list_all(self, status: Optional[str] = None) -> list[MonthlyReportDraft]:
         q = select(MonthlyReportDraft).order_by(
@@ -1250,14 +1264,23 @@ class WeeklyReportRepository:
 
     def __init__(self, session: Session):
         self.s = session
+        self.last_outcome = ""
 
     def generate(self, client_id: int, period: str,
                  reviewer: Optional[str] = None) -> Optional[WeeklyReportDraft]:
         from shared.utils.weekly_report import create_weekly_draft
+        from shared.utils.workbench_foundation import find_active_report_draft
         client = self.s.get(ClientProfile, client_id)
         if client is None:
             raise ValueError("客户不存在")
-        return create_weekly_draft(self.s, client, period, reviewer=reviewer)
+        active = find_active_report_draft(
+            self.s, WeeklyReportDraft, client_id, period)
+        if active is not None:
+            self.last_outcome = "duplicate"
+            return active
+        draft = create_weekly_draft(self.s, client, period, reviewer=reviewer)
+        self.last_outcome = "no_checkin" if draft is None else "created"
+        return draft
 
     def list_all(self, status: Optional[str] = None) -> list[WeeklyReportDraft]:
         q = select(WeeklyReportDraft).order_by(WeeklyReportDraft.created_at.desc())
@@ -1327,7 +1350,20 @@ class AdviceDraftRepository:
         self.s = session
 
     def save(self, *, client_id: int, external_userid: str, open_kfid: str,
-             kind: str, user_text: str, draft_text: str) -> AdviceDraft:
+             kind: str, user_text: str, draft_text: str,
+             dedupe: bool = False) -> AdviceDraft:
+        """dedupe=True：同一客户同一触发问题已有有效待审时，不新增，返回原行。
+
+        默认 False。跟进备注、重新生成「我最近怎么样」仍走新增。
+        """
+        if dedupe:
+            from shared.utils.workbench_foundation import (
+                find_active_advice_duplicate,
+            )
+            existing = find_active_advice_duplicate(
+                self.s, client_id, kind or "qa", user_text or "")
+            if existing is not None:
+                return existing
         row = AdviceDraft(
             client_id=client_id, external_userid=external_userid,
             open_kfid=open_kfid or "", kind=kind or "qa",
@@ -1336,13 +1372,15 @@ class AdviceDraftRepository:
         self.s.commit()
         return row
 
-    def list_pending(self, limit: int = 100,
+    def list_pending(self, limit: Optional[int] = 100,
                      kind: Optional[str] = None,
                      include_later: bool = True) -> list[AdviceDraft]:
         statuses = list(self.OPEN_STATUSES) if include_later else ["pending"]
         q = (select(AdviceDraft)
              .where(AdviceDraft.status.in_(statuses))
-             .order_by(AdviceDraft.id.desc()).limit(limit))
+             .order_by(AdviceDraft.id.desc()))
+        if limit is not None:
+            q = q.limit(limit)
         if kind:
             q = q.where(AdviceDraft.kind == kind)
         return list(self.s.scalars(q))
