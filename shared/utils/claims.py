@@ -133,6 +133,45 @@ _METRIC_BODY = (
 _FORBIDDEN_FALLBACK = ("哪一餐", "哪个数")
 
 
+_EXERCISE_DATA_CLAIM = re.compile(
+    r"(?<![没未不])(?<!没有)"
+    r"(?:已经记录下|已记录下|记录下了|已经记下|已记下|记下了|"
+    r"已记录|已经记录)"
+    r"[^。！？!?\n]{0,24}运动数据"
+    r"|"
+    r"(?<![没未不])(?<!没有)"
+    r"运动数据[^。！？!?\n]{0,16}"
+    r"(?:已经记录|已记录|记下了|已经记下|已记下|记录下了|记录下来了)"
+)
+
+
+def exercise_data_recorded(items) -> bool:
+    """时长或距离原文在，才算读到了运动数据。只有活动名不算。"""
+    for item in items or []:
+        if isinstance(item, dict):
+            dist = item.get("distance_text")
+            dur = item.get("duration_text")
+        else:
+            dist = getattr(item, "distance_text", None)
+            dur = getattr(item, "duration_text", None)
+        if str(dist or "").strip() or str(dur or "").strip():
+            return True
+    return False
+
+
+def drop_unmeasured_exercise_data_claim(reply: str) -> str:
+    """没读到时长或距离时，删掉「已经记录运动数据」那一句。"""
+    text = reply or ""
+    if not _EXERCISE_DATA_CLAIM.search(text):
+        return text
+    parts = [part.strip() for part in _SENTENCE_END.split(text) if part.strip()]
+    kept = [part for part in parts if not _EXERCISE_DATA_CLAIM.search(part)]
+    body = "".join(kept).strip()
+    if not body:
+        return NEUTRAL_ACK
+    return body
+
+
 def claims_success(reply: str) -> bool:
     """回复在说这件事已经做成了。动作被跳过时不能留这种句子。"""
     return bool(_CLAIM.search(reply or ""))
@@ -472,6 +511,9 @@ def resolve_false_claims(reply: str, succeeded: set[str],
     （已经写入告警，或顾问暂缓且草稿已存）。不会改成「哪一餐 / 哪个数」，
     也不会另编一句转交。
     """
+    reply = reply or ""
+    if "logged_exercise_data" not in set(succeeded or ()):
+        reply = drop_unmeasured_exercise_data_claim(reply)
     missing = unmet_claims(None, reply, succeeded, metric_types)
     handoff_bad = (not handoff_ok) and handoff_claimed(reply)
     if not missing and not handoff_bad:

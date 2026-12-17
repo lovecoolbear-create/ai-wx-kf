@@ -157,6 +157,62 @@ def test_caption_and_archive_phrases():
     assert not wants_exercise_archive("记在健康本里")
 
 
+def test_unmeasured_exercise_must_not_claim_data_was_recorded():
+    """没读到时长或距离，不许说已经记录运动数据。有数据才留这句。"""
+    claim = "收到，已经记录下今天的运动数据了。"
+    stripped = resolve_false_claims(claim, {"logged_exercise"}, set())
+    assert "运动数据" not in stripped
+    assert "已经记录" not in stripped
+    kept = resolve_false_claims(
+        claim, {"logged_exercise", "logged_exercise_data"}, set())
+    assert "运动数据" in kept
+    denied = resolve_false_claims("没有记录下运动数据。", set(), set())
+    assert "没有记录下运动数据" in denied
+
+
+def test_empty_exercise_reply_does_not_claim_data(monkeypatch):
+    """「我今天的运动数据 / 记录下」只抽出活动名时，不说已经记录数据。"""
+    from shared.schemas.understanding import ExerciseItem
+    claim = "收到，已经记录下今天的运动数据了。"
+    output = UnderstandingOutput(
+        intent="input",
+        extracted_data=ExtractedData(exercise=[ExerciseItem(activity="运动")]),
+        draft_reply=claim,
+        clarification_needed=False,
+        risk_flags=["NONE"],
+    )
+    pipe, stub = _pipe(monkeypatch, output)
+    reply = pipe._reply(
+        ["我今天的运动数据", "记录下"], KF, USER, "ex-empty-data")
+    assert stub.calls == 1
+    assert "运动数据" not in reply
+    assert "已经记录" not in reply
+    rows = _exercise_rows()
+    assert rows
+    assert rows[0]["activity"] == "运动"
+    assert not rows[0].get("distance_text")
+    assert not rows[0].get("duration_text")
+
+
+def test_measured_exercise_reply_may_claim_data(monkeypatch):
+    from shared.schemas.understanding import ExerciseItem, ExtractedData
+    claim = "收到，已经记录下今天的运动数据了。"
+    output = UnderstandingOutput(
+        intent="input",
+        extracted_data=ExtractedData(exercise=[ExerciseItem(
+            activity="骑车", distance_text="12公里", duration_text="40分钟")]),
+        draft_reply=claim,
+        clarification_needed=False,
+        risk_flags=["NONE"],
+    )
+    pipe, _stub = _pipe(monkeypatch, output)
+    reply = pipe._reply(["今天骑行12公里，40分钟，记录下"], KF, USER, "ex-data")
+    assert "运动数据" in reply
+    rows = _exercise_rows()
+    assert rows[0]["distance_text"] == "12公里"
+    assert rows[0]["duration_text"] == "40分钟"
+
+
 def test_already_noted_without_logged_exercise_is_stripped():
     """「已经记下」必须和「已记下」一样，没有落库就删掉。"""
     out = resolve_false_claims(FALSE_DRAFT, set(), set())

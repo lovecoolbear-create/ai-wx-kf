@@ -307,16 +307,34 @@ def suppression_reason(*, user_text: str, gate_action: str | None,
     return ""
 
 
-def cite_quote(theme: str, reports: list[str] | None) -> str:
-    """只摘客户原文里命中主题的那一小段，不另写一句。"""
+def _current_blobs(current_text: str) -> set[str]:
+    """本轮原话。整句和按行拆开的都算，用来避开「你之前说过」。"""
+    current = (current_text or "").strip()
+    if not current:
+        return set()
+    blobs = {current}
+    for line in current.splitlines():
+        line = line.strip()
+        if line:
+            blobs.add(line)
+    return blobs
+
+
+def cite_quote(theme: str, reports: list[str] | None, *,
+               current_text: str = "") -> str:
+    """只摘历史原话里命中主题的那一小段，不另写一句。
+
+    本轮这句不拿来配「你之前说过」。没有更早的原话就不摘。
+    """
     if not theme:
         return ""
     pattern = dict(_THEME_PATTERNS).get(theme)
     if pattern is None:
         return ""
+    current = _current_blobs(current_text)
     for report in reports or []:
         blob = (report or "").strip()
-        if not blob:
+        if not blob or blob in current:
             continue
         match = pattern.search(blob)
         if not match:
@@ -452,7 +470,7 @@ def decide_tip(*, user_text: str, reply: str, now: datetime,
             book, term, theme,
             f"{customer_key}|{day.isoformat()}|{term}|{theme}")
         sentence, cited = one_sentence(
-            picked.text, cite_quote(theme, self_reports))
+            picked.text, cite_quote(theme, self_reports, current_text=user_text))
         template_id = picked.id
     base = standard_if_red(reply, level, user_text)
     final = finish_reply(

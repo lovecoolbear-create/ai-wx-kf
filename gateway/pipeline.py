@@ -4355,6 +4355,9 @@ class KfPipeline:
                         saved_claim_types.add("logged_meal")
                     if ex.exercise:
                         saved_claim_types.add("logged_exercise")
+                        from shared.utils.claims import exercise_data_recorded
+                        if exercise_data_recorded(ex.exercise):
+                            saved_claim_types.add("logged_exercise_data")
                     if ex.adherence is not None:
                         saved_claim_types.add("logged_adherence")
                     logger.info(
@@ -5442,6 +5445,22 @@ class KfPipeline:
         return self._pend_lab_compare(
             session, open_kfid, external_userid, user_line)
 
+    def _send_and_log(
+            self, open_kfid: str, external_userid: str, reply: str,
+            gate_action: str,
+    ) -> bool:
+        """发出之后补写出站 message_log。没发出去就不记。"""
+        if not self._send(open_kfid, external_userid, reply):
+            return False
+        session = get_session()
+        try:
+            MessageLogRepository(session).log(
+                open_kfid, external_userid, "out", reply,
+                gate_action=gate_action)
+        finally:
+            session.close()
+        return True
+
     def _refuse_unconfirmed_lab_desc(
             self, open_kfid: str, external_userid: str, desc: str,
     ) -> bool:
@@ -5464,9 +5483,11 @@ class KfPipeline:
         if buffered:
             self._remember_lab_compare_hold(
                 open_kfid, external_userid, buffered)
-            self._send(open_kfid, external_userid, sm.LAB_OCR_COMPARE_RESEND)
+            reply = sm.LAB_OCR_COMPARE_RESEND
         else:
-            self._send(open_kfid, external_userid, sm.LAB_OCR_RESEND)
+            reply = sm.LAB_OCR_RESEND
+        self._send_and_log(
+            open_kfid, external_userid, reply, "lab_ocr_resend")
         logger.info("化验图未识别完整，不记本人打卡 -> %s", external_userid[:8])
         return True
 
@@ -7206,11 +7227,20 @@ class KfPipeline:
         from shared.utils.reply_boundary import (
             append_health_guide, beijing_day, boundary_now,
             boundary_should_count, prepare_offtopic_answer,
+            scrub_weather_pushaway,
         )
 
-        if not boundary_should_count(user_text, reply, gate_action or ""):
-            return reply or ""
         moment = boundary_now()
+        if not boundary_should_count(user_text, reply, gate_action or ""):
+            # 问法漏判时，天气话题上的推走话术仍换节气承接。健康回复不改。
+            # 红线模板不是 allow，不从这里放行。
+            if (gate_action or "") == "allow":
+                scrubbed = scrub_weather_pushaway(
+                    user_text, reply or "", now=moment,
+                    customer_key=external_userid or "")
+                if scrubbed is not None:
+                    return scrubbed
+            return reply or ""
         answered = prepare_offtopic_answer(
             user_text, reply or "", now=moment,
             customer_key=external_userid or "")

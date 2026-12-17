@@ -157,11 +157,24 @@ REGISTRY: tuple[PostProcessor, ...] = (
         name="resolve_false_claims",
         target="shared.utils.claims:resolve_false_claims",
         stage="pipeline（发送前）",
-        purpose="回复声称「已记下/已经记下/已改/已删」但动作没成功，或声称转交但没有告警、也不是顾问暂缓草稿时，终审开着就重写一次，否则删那一句。点名骑行或运动档案时必须有 logged_exercise。",
+        purpose="回复声称「已记下/已经记下/已改/已删」但动作没成功，或声称转交但没有告警、也不是顾问暂缓草稿时，终审开着就重写一次，否则删那一句。点名骑行或运动档案时必须有 logged_exercise。说已经记录运动数据时，必须真有时长或距离。",
         trigger="unmet_claims() 非空，或转交句没有 handoff_ok；闸门 action=allow。用药打卡一律不允许声称已记录。",
         call_sites=("gateway/pipeline.py:final_reply = resolve_false_claims(",),
         tests=("tests/test_hard_gates_1011.py", "tests/test_exercise_archive_claim.py"),
         notes="内部用 without_false_claims 兜底删句；一句不剩回 NEUTRAL_ACK。",
+    ),
+    PostProcessor(
+        name="drop_unmeasured_exercise_data_claim",
+        target="shared.utils.claims:drop_unmeasured_exercise_data_claim",
+        stage="pipeline（resolve_false_claims 内，发送前）",
+        purpose="没读到时长或距离时，删掉「已经记录下今天的运动数据」那一句。只记下活动名不算读到数据。",
+        trigger="succeeded 里没有 logged_exercise_data。有时长或距离原文时不删。"
+                "否定句（没有记录下运动数据）不删。删空则回「收到～」。",
+        call_sites=(
+            "shared/utils/claims.py:reply = drop_unmeasured_exercise_data_claim(reply)",
+        ),
+        tests=("tests/test_exercise_archive_claim.py",),
+        added="2026-12-17",
     ),
     PostProcessor(
         name="strip_profile_incomplete_tip",

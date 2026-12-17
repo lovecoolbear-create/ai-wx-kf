@@ -119,6 +119,26 @@ def test_tip_body_comes_only_from_the_table():
     assert again.sentence == plan.sentence
 
 
+def test_current_turn_is_not_quoted_as_earlier_speech():
+    """「你之前说过」不摘本轮原话。更早的原话仍可摘。"""
+    only_now = _plan(
+        user_text="我今天的运动数据\n记录下",
+        self_reports=["我今天的运动数据", "记录下"],
+    )
+    assert only_now.append
+    assert only_now.theme == "activity"
+    assert only_now.cited == ""
+    assert "你之前说过" not in only_now.sentence
+    assert only_now.sentence.count("。") == 1
+    earlier = _plan(
+        user_text="我今天的运动数据\n记录下",
+        self_reports=["我今天的运动数据", "记录下", "昨天去跑步了"],
+    )
+    assert earlier.cited == "跑步"
+    assert earlier.sentence.startswith("你之前说过「跑步」，")
+    assert "运动" not in earlier.cited
+
+
 def test_no_bridge_even_on_the_term_day():
     plan = _plan(user_text="你好", now=_at("2026-02-04"))
     assert term_on(_at("2026-02-04").date()) == "立春"
