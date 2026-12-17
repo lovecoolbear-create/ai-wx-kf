@@ -353,15 +353,64 @@ class Understander:
             output=output, parse_error=False, model=model, raw=raw[:500])
 
     @staticmethod
+    def _without_weight_metrics(result: "UnderstandResult") -> "UnderstandResult":
+        output = result.output
+        if output is None:
+            return result
+        metrics = [
+            m for m in (output.extracted_data.metrics or [])
+            if m.type != "weight"
+        ]
+        if len(metrics) == len(output.extracted_data.metrics or []):
+            return result
+        ex = output.extracted_data.model_copy(update={"metrics": metrics})
+        result.output = output.model_copy(update={"extracted_data": ex})
+        return result
+
+    @staticmethod
+    def _ask_unclear_weight(
+            result: "UnderstandResult", value: float, unit: str,
+    ) -> "UnderstandResult":
+        """分不清是实测还是目标时追问。空的 input 走低置信澄清，终审不能改口替客户决定。"""
+        from shared.schemas.understanding import Intent
+
+        shown = f"{value:g}"
+        if unit == "斤":
+            shown += "斤"
+        elif unit == "kg":
+            shown += "公斤"
+        question = (
+            f"{shown}是现在测到的体重，还是想减到的目标？"
+            "跟我说一下，我再按您的意思处理。"
+        )
+        Understander._without_weight_metrics(result)
+        output = result.output
+        result.output = output.model_copy(update={
+            "intent": Intent.INPUT,
+            "qa_subtype": None,
+            "clarification_needed": True,
+            "clarification_question": question,
+            "draft_reply": question,
+        })
+        logger.info("体重读数未分清，改为追问 -> %s", shown)
+        return result
+
+    @staticmethod
     def _guard_metrics_against_utterance(
             message_batch: list[str], result: "UnderstandResult") -> "UnderstandResult":
         """当前句已写明指标名时，禁止被 session 污染成别的指标。
 
         典型事故：客户说「体重 70 公斤」，模型因摘要里刚有「空腹血糖 6.8」
         仍抽出 blood_glucose → 触发错误的「今日已记血糖」覆盖问询。
+
+        2026-12-09：客户问「减重到65公斤左右现实吗」，旧规则「体重」后 4 个
+        非数字里的 65 被当成实测并强制 input。目标数不记；分不清就追问。
         """
-        import re
         from shared.schemas.understanding import Intent, Metric
+        from shared.utils.utterance_metrics import (
+            ambiguous_weight_mention, goal_weight_mentions,
+            measured_weight_mention,
+        )
 
         if result.output is None or result.parse_error:
             return result
@@ -381,18 +430,12 @@ class Understander:
 
         # 当前句显式指标 → (type, value, unit)；只认本句原文，不读 session。
         # 词和数字必须挨近，且数字后面不能是「个月/年/天」这类时间单位。
+        # 体重只认已经说清的实测。「减重到65」是目标；「体重到65」分不清，不记。
         explicit: list[tuple[str, float, str]] = []
-        weight_m = _metric_number_match(
-            text,
-            r"体重[^0-9]{0,4}(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)?",
-            r"(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤)[^。\n]{0,4}体重",
-        )
-        if weight_m:
-            val = float(weight_m.group(1))
-            unit = (weight_m.group(2) or "kg").lower()
-            if unit in ("公斤", "千克"):
-                unit = "kg"
-            explicit.append(("weight", val, unit))
+        goal_weights = goal_weight_mentions(text)
+        measured_weight = measured_weight_mention(text)
+        if measured_weight:
+            explicit.append(("weight", measured_weight[0], measured_weight[1]))
 
         glu_m = _metric_number_match(
             text,
@@ -409,13 +452,35 @@ class Understander:
             explicit.append(("blood_pressure_dia", float(bp_m.group(2)), "mmHg"))
 
         if not explicit:
+            # 没有说清的实测。目标数从提取里拿掉，草稿留给模型；分不清就追问。
+            if goal_weights:
+                Understander._without_weight_metrics(result)
+                logger.info(
+                    "目标体重不记实测 -> %s",
+                    [f"{value:g}{unit}" for value, unit in goal_weights])
+                return result
+            unclear = ambiguous_weight_mention(text)
+            if unclear:
+                return Understander._ask_unclear_weight(result, unclear[0], unclear[1])
             return result
 
+        goal_values = [value for value, _unit in goal_weights]
+        measured_value = measured_weight[0] if measured_weight else None
+
+        def _goal_weight_value(metric) -> bool:
+            if metric.type != "weight" or not goal_values:
+                return False
+            if (measured_value is not None
+                    and abs(float(metric.value) - measured_value) < 0.051):
+                return False
+            return any(abs(float(metric.value) - value) < 0.051 for value in goal_values)
+
         allowed = {t for t, _, _ in explicit}
-        # 当前句未提及的指标类型：若模型抽了，视为会话串味，丢掉
+        # 当前句未提及的指标类型：若模型抽了，视为会话串味，丢掉。
+        # 同一句里的目标数也丢掉，避免「今天 72，想减到 65」把 65 留下。
         keep = [
             m for m in (result.output.extracted_data.metrics or [])
-            if m.type in allowed
+            if m.type in allowed and not _goal_weight_value(m)
         ]
         have = {m.type for m in keep}
         for typ, val, unit in explicit:
