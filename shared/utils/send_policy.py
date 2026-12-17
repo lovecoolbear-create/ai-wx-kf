@@ -86,6 +86,8 @@ def decide_client_send(*, gate_action: str, intent: str | None,
                        service_mode: str | None = None,
                        preserve_full: bool = False,
                        symptom_topic: bool = False,
+                       symptom_cause: bool = False,
+                       user_text: str = "",
                        needs_human: bool = False,
                        record_lookup: bool = False,
                        advisor_userid: str | None = None) -> SendDecision:
@@ -123,6 +125,14 @@ def decide_client_send(*, gate_action: str, intent: str | None,
     # 记录在不在是代码事实。模型标成问答也不能改成「已转达」。
     if record_lookup and gate_action == GateAction.ALLOW.value and reply.strip():
         return SendDecision("send", reply.strip(), False)
+
+    # 症状成因：先把生活方式层直出。有转交告警和顾问账号才接回执，不带时限。
+    # 没有核实过的回执，就不写已转达，改请客户自己联系营养师或顾问。
+    if symptom_cause and gate_action == GateAction.ALLOW.value:
+        from shared.utils.reply_boundary import symptom_cause_client_reply
+        handed = _handoff_receipt(alerts, advisor_userid, include_window=False)
+        text = symptom_cause_client_reply(user_text, receipt=handed)
+        return SendDecision("send", text, True, draft_text=reply)
 
     # 症状硬闸：回执不带回复时限。没建单就照常把模型的话发出去。
     if (symptom_topic and gate_action == GateAction.ALLOW.value

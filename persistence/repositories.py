@@ -11,8 +11,8 @@ from sqlalchemy.orm import Session
 from .models import (
     AdviceDraft, AdvisorTask, AlertLog, ArchiveEventLog, ArchiveMessage, ClientProfile,
     HealthRecord, KnowledgeItem, KnowledgePushLog, MessageLog, MsgEffect,
-    MonthlyReportDraft, PlanReminder, ProductCatalog, ProductDraft, ProfileDraft,
-    ProfilePending, QualityReview, TreatmentPlan, WeeklyReportDraft)
+    MonthlyReportDraft, OfftopicTurn, PlanReminder, ProductCatalog, ProductDraft,
+    ProfileDraft, ProfilePending, QualityReview, TreatmentPlan, WeeklyReportDraft)
 
 
 class ClientRepository:
@@ -2439,6 +2439,40 @@ class ShadowRepository:
 
 
 # ---------- 辅助查询（N7 断录 / N8 48h 窗口） ----------
+
+
+class OfftopicTurnRepository:
+    """无关问题按北京自然日留痕。同一天重复提问各记一条。"""
+
+    def __init__(self, session: Session):
+        self.s = session
+
+    def record(self, *, client_id: int, external_userid: str, open_kfid: str,
+               calendar_date: str, user_text: str) -> int:
+        self.s.add(OfftopicTurn(
+            client_id=client_id,
+            external_userid=external_userid,
+            open_kfid=open_kfid or "",
+            calendar_date=calendar_date,
+            user_text=(user_text or "")[:500],
+        ))
+        self.s.commit()
+        return self.count(client_id=client_id, calendar_date=calendar_date)
+
+    def count(self, *, client_id: int, calendar_date: str) -> int:
+        return self.s.scalar(
+            select(func.count()).select_from(OfftopicTurn).where(
+                OfftopicTurn.client_id == client_id,
+                OfftopicTurn.calendar_date == calendar_date,
+            )) or 0
+
+    def texts(self, *, client_id: int, calendar_date: str) -> list[str]:
+        rows = self.s.scalars(
+            select(OfftopicTurn).where(
+                OfftopicTurn.client_id == client_id,
+                OfftopicTurn.calendar_date == calendar_date,
+            ).order_by(OfftopicTurn.id.asc()))
+        return [row.user_text or "" for row in rows]
 
 
 def _beijing_today_start(now=None) -> datetime:

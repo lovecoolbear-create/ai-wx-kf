@@ -1670,6 +1670,36 @@ class KfPipeline:
         elif flag not in gate_result.alerts:
             gate_result.alerts.append(flag)
 
+    def _raise_symptom_cause_handoff(
+        self, alerts, gate_result, profile,
+        open_kfid: str, external_userid: str, text: str,
+    ) -> None:
+        """症状成因：有顾问才落一条转交。没人接不建单。本轮已有转交不再另开。"""
+        from shared.utils.claims import handoff_backed
+        from shared.utils.reply_boundary import is_symptom_cause_question
+
+        action = getattr(getattr(gate_result, "action", None), "value", "")
+        if action != "allow":
+            return
+        if not is_symptom_cause_question(text or ""):
+            return
+        userid = (getattr(profile, "bound_advisor_userid", None) or "").strip()
+        if not userid:
+            return
+        flags = list(getattr(gate_result, "alerts", None) or [])
+        if "ESCALATE_HANDOFF" in flags:
+            return
+        if handoff_backed(flags, advisor_bound=True):
+            return
+        flag = "ESCALATE_HANDOFF"
+        self._raise_alerts(
+            alerts, open_kfid, external_userid, [flag],
+            ["symptom_cause"], text or "")
+        if gate_result.alerts is None:
+            gate_result.alerts = [flag]
+        elif flag not in gate_result.alerts:
+            gate_result.alerts.append(flag)
+
     @staticmethod
     def _mark_explicit_human(output, text: str) -> None:
         """原文点名要人时，把 needs_human 设上。模型漏标也建单。
@@ -4388,6 +4418,9 @@ class KfPipeline:
                     self._raise_symptom_handoff(
                         alerts, gate_result, result.output, profile,
                         open_kfid, external_userid, user_line)
+                    self._raise_symptom_cause_handoff(
+                        alerts, gate_result, profile,
+                        open_kfid, external_userid, user_line)
                 self._raise_model_handoff(
                     alerts, gate_result, result.output, profile,
                     open_kfid, external_userid, text)
@@ -4475,6 +4508,8 @@ class KfPipeline:
                     result.output is not None
                     and getattr(result.output, "needs_human", False))
                 from shared.utils.clarify_followup import symptom_for_advisor_hold
+                from shared.utils.reply_boundary import is_symptom_cause_question
+                _cause = is_symptom_cause_question(user_line)
                 _tentative = decide_client_send(
                     gate_action=gate_result.action.value,
                     intent=_intent,
@@ -4485,6 +4520,8 @@ class KfPipeline:
                     preserve_full=_locked,
                     symptom_topic=symptom_for_advisor_hold(
                         user_line, result.output),
+                    symptom_cause=_cause,
+                    user_text=user_line,
                     needs_human=_needs_human,
                     record_lookup=_lookup is not None,
                     advisor_userid=advisor_userid,
@@ -4538,6 +4575,7 @@ class KfPipeline:
                 result.output is not None
                 and getattr(result.output, "needs_human", False))
             from shared.utils.clarify_followup import symptom_for_advisor_hold
+            from shared.utils.reply_boundary import is_symptom_cause_question
             decision = decide_client_send(
                 gate_action=gate_result.action.value,
                 intent=intent_val,
@@ -4548,6 +4586,8 @@ class KfPipeline:
                 preserve_full=critique_locked,
                 symptom_topic=symptom_for_advisor_hold(
                     user_line, result.output),
+                symptom_cause=is_symptom_cause_question(user_line),
+                user_text=user_line,
                 needs_human=_needs_human_now,
                 record_lookup=_lookup is not None,
                 advisor_userid=advisor_userid,
@@ -4650,6 +4690,14 @@ class KfPipeline:
             if result.output is not None and result.output.extracted_data is not None:
                 _solar_symptoms = list(result.output.extracted_data.symptoms or [])
                 _solar_metrics = list(result.output.extracted_data.metrics or [])
+            out_text = self._shape_offtopic_boundary(
+                session, profile,
+                user_text=user_line or text,
+                reply=out_text or "",
+                gate_action=gate_result.action.value,
+                open_kfid=open_kfid,
+                external_userid=external_userid,
+            )
             out_text = self._apply_solar_reply(
                 session, profile,
                 user_text=user_line or text,
@@ -7145,6 +7193,42 @@ class KfPipeline:
             if claim == "fresh":
                 self._release_effect("alert")
             raise
+
+    def _shape_offtopic_boundary(
+        self, session, profile, *, user_text: str, reply: str,
+        gate_action: str, open_kfid: str, external_userid: str,
+    ) -> str:
+        """无关问题先答完，再按北京自然日计数。第 4 条起才在末尾加健康引导。"""
+        from sqlalchemy import func, select
+
+        from persistence.models import HealthRecord
+        from persistence.repositories import OfftopicTurnRepository
+        from shared.utils.reply_boundary import (
+            append_health_guide, beijing_day, boundary_now,
+            boundary_should_count, prepare_offtopic_answer,
+        )
+
+        if not boundary_should_count(user_text, reply, gate_action or ""):
+            return reply or ""
+        moment = boundary_now()
+        answered = prepare_offtopic_answer(
+            user_text, reply or "", now=moment,
+            customer_key=external_userid or "")
+        client_id = getattr(profile, "id", None)
+        if client_id is None:
+            return answered
+        count = OfftopicTurnRepository(session).record(
+            client_id=client_id,
+            external_userid=external_userid or "",
+            open_kfid=open_kfid or "",
+            calendar_date=beijing_day(moment).isoformat(),
+            user_text=user_text or "",
+        )
+        has_record = bool(session.scalar(
+            select(func.count()).select_from(HealthRecord).where(
+                HealthRecord.client_id == client_id)) or 0)
+        return append_health_guide(
+            answered, count=count, moment=moment, has_record=has_record)
 
     def _apply_solar_reply(
         self, session, profile, *, user_text: str, reply: str,

@@ -624,3 +624,17 @@ class SolarTipEvent(Base):
     reply_text: Mapped[str] = mapped_column(Text, default="")
     cited_fact: Mapped[str] = mapped_column(String(32), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class OfftopicTurn(Base):
+    """与健康无关的客服提问留痕。按客户和北京自然日计数，跨日另起。"""
+
+    __tablename__ = "offtopic_turn"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    client_id: Mapped[int] = mapped_column(Integer, index=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    calendar_date: Mapped[str] = mapped_column(String(10), index=True)
+    user_text: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
