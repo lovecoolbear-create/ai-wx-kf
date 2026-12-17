@@ -845,6 +845,32 @@ def draft_overdue_payload(row: Any, *, kind: str,
     }
 
 
+EXCLUDED_ACCOUNT_KINDS = frozenset({"self", "demo", "test"})
+
+
+def account_excluded_from_phase2(client: Any) -> bool:
+    """阶段二计数排除的账号。
+
+    列上有 account_kind 用列上的值；列为空则用阶段一同一识别函数。
+    service_mode=self 不在此列（阶段一裁定第 5 条）。
+    """
+    if client is None:
+        return False
+    code = effective_account_kind(client).get("code")
+    return code in EXCLUDED_ACCOUNT_KINDS
+
+
+def phase2_counts(session: Session, advisor: str | None,
+                  *, now: datetime | None = None) -> dict[str, Any]:
+    """阶段二今日任务与告警队列的计数。唯一入口。
+
+    口径与 workbench_counts 相同，并排除已标记自用/演示/测试账号。
+    页面不得再各算一份。
+    """
+    from shared.utils.workbench_phase2 import phase2_count_payload
+    return phase2_count_payload(session, advisor, now=now)
+
+
 def alert_payload(row: AlertLog) -> dict[str, Any]:
     status = canonical_alert_status(row.status)
     return {

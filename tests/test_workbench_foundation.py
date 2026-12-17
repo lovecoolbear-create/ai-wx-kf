@@ -83,7 +83,7 @@ def test_alert_counts_match_across_dashboard_title_and_list(env):
     assert dashboard.status_code == 200
     title = _pending_title(alerts.text)
     assert title == 2
-    assert alerts.text.count("标已处理") == title
+    assert alerts.text.count('data-alert-row="') == title
     assert _badge(alerts.text) == title
     assert _badge(dashboard.text) == title
     assert _badge(clients.text) == title
@@ -123,7 +123,7 @@ def test_alert_counts_follow_advisor_scope(monkeypatch):
     alerts = client.get(f"/workbench/alerts?{query}")
     dashboard = client.get(f"/workbench/dashboard?{query}")
     assert _pending_title(alerts.text) == 1
-    assert alerts.text.count("标已处理") == 1
+    assert alerts.text.count('data-alert-row="') == 1
     assert _badge(alerts.text) == 1
     assert _badge(dashboard.text) == 1
     db.reset_for_tests()
