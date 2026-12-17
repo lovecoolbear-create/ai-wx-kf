@@ -205,6 +205,39 @@ def _weight_move(delta: float, target: float, latest: float) -> str:
     return "none"
 
 
+def _has_recent_data(fact: dict) -> bool:
+    """近 7 天有数据记录：依从率 > 0，或指标最新时间落在阶段一近 7 天窗口内。
+
+    不把「连续未打卡天数小于 7」当成有记录。窗口日期用 adherence_7d 的起止日。
+    """
+    adh = fact.get("adherence_7d") or {}
+    try:
+        rate = float(adh.get("overall_rate") or 0)
+    except (TypeError, ValueError):
+        rate = 0.0
+    if rate > 0:
+        return True
+    start = adh.get("start_date")
+    end = adh.get("end_date")
+    if not start or not end:
+        return False
+    for metric in fact.get("metrics") or []:
+        latest = metric.get("latest_at")
+        if not latest:
+            continue
+        try:
+            at = datetime.fromisoformat(str(latest))
+        except ValueError:
+            continue
+        at = as_utc(at)
+        if at is None:
+            continue
+        day = at.astimezone(_BJ).date().isoformat()
+        if start <= day <= end:
+            return True
+    return False
+
+
 def classify_dynamics(client: Any, fact: dict) -> str | None:
     """断更、停滞、正在改善互斥。返回 dropoff / stalled / improving，或 None。
 
@@ -225,7 +258,7 @@ def classify_dynamics(client: Any, fact: dict) -> str | None:
         worsened = _weight_move(float(w_delta), target, float(latest_w)) == "against"
     if worsened:
         return None
-    recent = isinstance(missed, int) and missed < 7
+    recent = _has_recent_data(fact)
     below = True
     participating = False
     if g_delta is not None:
@@ -531,9 +564,20 @@ def alert_tier(flag: str | None) -> int:
     return 1
 
 
-def client_record_is_stale(fact: dict | None) -> bool:
-    missed = None if not fact else fact.get("consecutive_missed_days")
-    return isinstance(missed, int) and missed >= STALE_RECORD_DAYS
+def client_record_is_stale(fact: dict | None, *, now: datetime | None = None) -> bool:
+    """最近一条数据记录距今不少于 STALE_RECORD_DAYS。没有 last_record_at 时不算过期。"""
+    raw = None if not fact else fact.get("last_record_at")
+    if not raw:
+        return False
+    try:
+        at = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return False
+    at = as_utc(at)
+    if at is None:
+        return False
+    moment = as_utc(now) or datetime.now(timezone.utc)
+    return moment - at >= timedelta(days=STALE_RECORD_DAYS)
 
 
 def _metric_lines(records: list[HealthRecord], *, now: datetime) -> list[str]:
@@ -597,7 +641,8 @@ def build_alert_page(session, advisor, *, now: datetime | None = None,
     ))
 
     def _stale(alert) -> bool:
-        return client_record_is_stale(facts_by_uid.get(alert.external_userid))
+        return client_record_is_stale(
+            facts_by_uid.get(alert.external_userid), now=moment)
 
     open_for_chips = open_rows if status == "open" else [
         a for a in alerts if canonical_alert_status(a.status) == "open"
@@ -647,7 +692,7 @@ def build_alert_page(session, advisor, *, now: datetime | None = None,
             "draft": _draft_for_alert(session, alert),
             "open": canonical_alert_status(alert.status) == "open",
             "stale": _stale(alert),
-            "transfer_suggested": _transfer_suggested(session, alert.external_userid),
+            "transfer_suggested": _transfer_suggested(session, alert.id),
         })
     if selected is None or not any(row["id"] == selected for row in rows):
         selected = rows[0]["id"] if rows else None
@@ -776,11 +821,15 @@ def close_alert_from_send(session, alert_id: int) -> None:
     _close_tasks(session, alert_id, "done")
 
 
-def _transfer_suggested(session, uid: str) -> bool:
+def _transfer_key(alert_id: int) -> str:
+    return f"建议转医生或上级（已留痕）|{int(alert_id)}"
+
+
+def _transfer_suggested(session, alert_id: int) -> bool:
     row = session.scalar(
         select(AdviceDraft.id).where(
-            AdviceDraft.external_userid == uid,
             AdviceDraft.kind == "transfer_note",
+            AdviceDraft.user_text == _transfer_key(alert_id),
         ).limit(1))
     return row is not None
 
@@ -792,7 +841,7 @@ def record_transfer(session, alert_id: int, note: str = "") -> str | None:
     client = _client_for_alert(session, alert)
     if client is None:
         return "没有客户档案，不能写入跟进"
-    if _transfer_suggested(session, alert.external_userid):
+    if _transfer_suggested(session, alert_id):
         return "已经留痕，不必重复建议"
     extra = (note or "").strip()
     text = "建议转医生或上级（已留痕）。"
@@ -801,7 +850,7 @@ def record_transfer(session, alert_id: int, note: str = "") -> str | None:
     if "已转交" in text:
         return "不能把尚未发生的转交写成已转交"
     _write_trace(session, client, kind="transfer_note",
-                 user_text="建议转医生或上级", text=text)
+                 user_text=_transfer_key(alert_id), text=text)
     return None
 
 

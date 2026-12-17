@@ -241,6 +241,7 @@ def test_defer_needs_duration_and_reason_and_leaves_a_trace(env):
 
 
 def test_defer_extends_from_the_existing_deadline_not_from_now(env):
+    from shared.utils.workbench_phase2 import _base_deadline
     session = db.get_session()
     client = ClientRepository(session).get_or_create("wmPhase2Defer0001", "kf1")
     client.nickname = "吴女士"
@@ -252,9 +253,16 @@ def test_defer_extends_from_the_existing_deadline_not_from_now(env):
         flag="MISSING_CHECKIN", detail="未记", status="open"))
     session.commit()
     session.close()
-    before = datetime.now(timezone.utc)
     env.get(f"/workbench/dashboard?t={TOKEN}")
     tid = _task_id("vital_gap", "wmPhase2Defer0001")
+    session = db.get_session()
+    try:
+        task = AdvisorTaskRepository(session).get(tid)
+        base = _base_deadline(session, task, datetime.now(timezone.utc))
+    finally:
+        session.close()
+    assert base is not None
+    expected = base + timedelta(hours=2)
     env.post(
         f"/workbench/dashboard/task-later?t={TOKEN}",
         data={"rid": str(tid), "defer_hours": "2", "defer_reason": "会后联系"},
@@ -265,8 +273,9 @@ def test_defer_extends_from_the_existing_deadline_not_from_now(env):
         end = task.defer_until
         if end.tzinfo is None:
             end = end.replace(tzinfo=timezone.utc)
-        # 打卡类原截止是当天 23:59（北京），顺延 2 小时，不是从点击时刻加 2 小时。
-        assert end - before > timedelta(hours=3)
+        else:
+            end = end.astimezone(timezone.utc)
+        assert abs((end - expected).total_seconds()) < 2
     finally:
         session.close()
 
@@ -276,20 +285,42 @@ def test_dynamics_groups_are_mutually_exclusive():
     from types import SimpleNamespace
     client = SimpleNamespace(shadow_data={})
 
-    def fact(missed, glucose=None):
+    def fact(missed, glucose=None, rate=0.0):
         metrics = []
         if glucose is not None:
             metrics.append({
                 "code": "blood_glucose", "delta_vs_last_week": glucose,
                 "latest_value": 6,
+                "latest_at": "2026-12-16T02:00:00+00:00",
             })
-        return {"consecutive_missed_days": missed, "metrics": metrics}
+        return {
+            "consecutive_missed_days": missed,
+            "metrics": metrics,
+            "adherence_7d": {
+                "overall_rate": rate,
+                "start_date": "2026-12-11",
+                "end_date": "2026-12-17",
+            },
+        }
 
-    assert classify_dynamics(client, fact(3, glucose=-1)) == "dropoff"
-    assert classify_dynamics(client, fact(9)) == "dropoff"
-    assert classify_dynamics(client, fact(1, glucose=0.1)) == "stalled"
-    assert classify_dynamics(client, fact(1, glucose=-0.4)) == "improving"
-    assert classify_dynamics(client, fact(1, glucose=0.4)) is None
+    assert classify_dynamics(client, fact(3, glucose=-1, rate=0.2)) == "dropoff"
+    assert classify_dynamics(client, fact(9, rate=0.2)) == "dropoff"
+    assert classify_dynamics(client, fact(1, glucose=0.1, rate=0.2)) == "stalled"
+    assert classify_dynamics(client, fact(1, glucose=-0.4, rate=0.2)) == "improving"
+    assert classify_dynamics(client, fact(1, glucose=0.4, rate=0.2)) is None
+    never = fact(None, rate=0)
+    never["metrics"] = []
+    assert classify_dynamics(client, never) is None
+    gap_only = fact(1, rate=0)
+    gap_only["metrics"] = []
+    assert classify_dynamics(client, gap_only) is None
+    metric_only = fact(1, rate=0)
+    metric_only["metrics"] = [{
+        "code": "blood_pressure_sys",
+        "delta_vs_last_week": None,
+        "latest_at": "2026-12-16T02:00:00+00:00",
+    }]
+    assert classify_dynamics(client, metric_only) == "stalled"
 
 
 def test_page_has_no_internal_ruling_words_or_score_ruler(env):
@@ -323,6 +354,76 @@ def test_transfer_trace_does_not_claim_it_already_happened(env):
         assert row.draft_text.startswith("建议转医生或上级（已留痕）")
         assert "已转交" not in row.draft_text
         assert session.get(AlertLog, alert_id).status == "open"
+    finally:
+        session.close()
+
+
+def test_stale_flag_uses_last_record_at(env):
+    from shared.utils.workbench_phase2 import client_record_is_stale
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+    almost = (now - timedelta(days=3) + timedelta(seconds=30)).isoformat()
+    exact = (now - timedelta(days=3)).isoformat()
+    assert client_record_is_stale({
+        "last_record_at": almost,
+        "consecutive_missed_days": 3,
+    }, now=now) is False
+    assert client_record_is_stale({
+        "last_record_at": exact,
+        "consecutive_missed_days": 0,
+    }, now=now) is True
+    assert client_record_is_stale({
+        "last_record_at": None,
+        "consecutive_missed_days": 10,
+    }, now=now) is False
+
+
+def test_transfer_mark_follows_one_alert(env):
+    import re
+    session = db.get_session()
+    client = ClientRepository(session).get_or_create("wmPhase2Two00001", "kf1")
+    client.nickname = "赵女士"
+    first = AlertLog(
+        external_userid=client.external_userid, open_kfid="kf1",
+        flag="CRITICAL_HYPOGLYCEMIA", detail="第一条", status="open")
+    second = AlertLog(
+        external_userid=client.external_userid, open_kfid="kf1",
+        flag="REDLINE_EMERGENCY", detail="第二条", status="open")
+    session.add(first)
+    session.add(second)
+    session.commit()
+    first_id, second_id = first.id, second.id
+    session.close()
+    marked = env.post(
+        f"/workbench/alerts/{first_id}/transfer?t={TOKEN}",
+        follow_redirects=False)
+    assert marked.status_code == 303
+    assert "err=" not in marked.headers["location"]
+    page = env.get(f"/workbench/alerts?t={TOKEN}")
+    rows = re.split(r'(?=<a class="row alert-row)', page.text)
+    by_id = {}
+    for row in rows:
+        match = re.search(r'data-alert-row="(\d+)"', row)
+        if match:
+            by_id[int(match.group(1))] = row.split("</a>", 1)[0]
+    assert "已建议转交" in by_id[first_id]
+    assert "已建议转交" not in by_id[second_id]
+    other = env.post(
+        f"/workbench/alerts/{second_id}/transfer?t={TOKEN}",
+        follow_redirects=False)
+    assert other.status_code == 303
+    assert "err=" not in other.headers["location"]
+    session = db.get_session()
+    try:
+        notes = list(session.scalars(select(AdviceDraft).where(
+            AdviceDraft.kind == "transfer_note")))
+        assert len(notes) == 2
+        assert {row.user_text for row in notes} == {
+            f"建议转医生或上级（已留痕）|{first_id}",
+            f"建议转医生或上级（已留痕）|{second_id}",
+        }
+        assert all("已转交" not in row.draft_text for row in notes)
+        assert session.get(AlertLog, first_id).status == "open"
+        assert session.get(AlertLog, second_id).status == "open"
     finally:
         session.close()
 
