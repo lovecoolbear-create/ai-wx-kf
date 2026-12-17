@@ -168,6 +168,17 @@ def test_weather_comment_is_not_a_forecast_question():
     assert is_weather_question("今天天气不错") is False
     assert is_offtopic_question("今天天气不错") is False
     assert is_weather_question("今天天气如何") is True
+    assert is_weather_question("今天天气几度呀，感觉挺冷呀") is True
+    assert is_offtopic_question("今天天气几度呀，感觉挺冷呀") is True
+    assert is_weather_question("今天多少度") is True
+    assert is_weather_question("今天冷不冷") is True
+    assert is_weather_question("今天下雨吗") is True
+    assert is_weather_question("今天下不下雨") is True
+    assert is_weather_question("今天天气好冷呀") is False
+    assert is_weather_question("我发烧到几度") is False
+    assert is_weather_question("头皮冷不冷") is False
+    assert is_weather_question("二甲双胍怎么吃，今天天气如何") is False
+    assert is_weather_question("我是不是得了糖尿病") is False
     assert is_symptom_cause_question(_CAUSE) is True
     assert is_offtopic_question(_CAUSE) is False
     assert is_offtopic_question(_VC) is False
@@ -215,6 +226,55 @@ def test_case_b_symptom_cause_self_makes_no_ticket(monkeypatch):
     assert "已同步" not in reply
     assert not any(row.flag == "ESCALATE_HANDOFF" for row in _alerts())
     assert _tasks() == []
+
+
+def test_case_c_ji_du_ya_uses_solar_term_not_pushaway(monkeypatch):
+    """「今天天气几度呀，感觉挺冷呀」以前漏判，推走话术直发。"""
+    _freeze(monkeypatch, _NOW)
+    pipe = _pipe(monkeypatch, _out("今天确实挺冷的，建议你打开手机天气App看最新预报～"))
+    text = "今天天气几度呀，感觉挺冷呀"
+    reply = _reply(pipe, text, "weather-jidu")
+    day = beijing_day(_NOW)
+    line = pick_line(
+        load_table(), term_on(day), "diet", weather_pick_key(USER, day))
+    assert line.text in reply
+    assert term_on(day) in reply
+    assert "看不到实时" in reply
+    assert _PUSH.search(reply) is None
+    assert "天气App" not in reply
+    assert "打开" not in reply
+    assert _FAKE_WEATHER.search(reply) is None
+    assert _FORTUNE.search(reply) is None
+    count, texts = _offtopic(day=day.isoformat())
+    assert count == 1
+    assert texts == [text]
+
+
+def test_weather_pushaway_fallback_when_ask_marker_missed(monkeypatch):
+    """「今天天气好冷呀」没有问号，回复里的推走话术仍换成节气承接。"""
+    _freeze(monkeypatch, _NOW)
+    pipe = _pipe(monkeypatch, _out("建议你打开天气App看最新预报～"))
+    reply = _reply(pipe, "今天天气好冷呀", "weather-cold")
+    day = beijing_day(_NOW)
+    line = pick_line(
+        load_table(), term_on(day), "diet", weather_pick_key(USER, day))
+    assert is_weather_question("今天天气好冷呀") is False
+    assert line.text in reply
+    assert "看不到实时" in reply
+    assert "天气App" not in reply
+    assert _FAKE_WEATHER.search(reply) is None
+    assert _offtopic(day=day.isoformat())[0] == 0
+
+
+def test_health_reply_is_not_replaced_by_weather_fallback(monkeypatch):
+    """健康回复里偶尔出现「打开 App」也不改成天气承接。"""
+    _freeze(monkeypatch, _NOW)
+    draft = "早餐蛋白质可以来自鸡蛋。具体分量可以打开App里的记录看。"
+    pipe = _pipe(monkeypatch, _out(draft, "qa", "lifestyle"))
+    reply = _reply(pipe, "早餐吃了鸡蛋，蛋白质够不够", "health-app")
+    assert "看不到实时" not in reply
+    assert "鸡蛋" in reply
+    assert _offtopic()[0] == 0
 
 
 def test_case_c_weather_reuses_solar_term_without_pushaway(monkeypatch):

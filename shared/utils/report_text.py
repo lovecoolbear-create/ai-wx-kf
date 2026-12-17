@@ -125,9 +125,31 @@ def _marked_lab_report(blob: str) -> bool:
     return "[体检报告]" in text or "[体检报告:" in text
 
 
+# 「非/不是/并非…体检报告/化验单」是否定。子串「体检报告」不能把这句判成报告。
+# 「非」必须贴着报告词，避免「非常好的体检报告」被当成否定。
+_NEGATED_LAB_PHRASE = re.compile(
+    r"(?:"
+    r"(?:并非|不是).{0,8}?"
+    r"|(?<![除])非"
+    r")"
+    r"(?:"
+    r"(?:体检|化验)\s*报告"
+    r"|检验(?:及(?:放射|影像))?\s*报告"
+    r"|化验单"
+    r")"
+)
+
+
+def _without_negated_lab(text: str) -> str:
+    return _NEGATED_LAB_PHRASE.sub("", text or "")
+
+
 def looks_like_health_report(text: str) -> bool:
-    """体成分、体检、化验。日常「体重 70」或普通餐描不命中。"""
-    blob = text or ""
+    """体成分、体检、化验。日常「体重 70」或普通餐描不命中。
+
+    否定说法（非体检报告、不是化验单）不算。
+    """
+    blob = _without_negated_lab(text or "")
     if not blob.strip():
         return False
     if blob.startswith("[报告]") or "[报告]" in blob or _marked_lab_report(blob):
@@ -236,8 +258,11 @@ def is_lab_compare_cancel(text: str) -> bool:
 
 
 def looks_like_lab_sheet(text: str) -> bool:
-    """化验/体检单用语，含「检验及放射/影像报告」。单独的「影像」不算。"""
-    blob = text or ""
+    """化验/体检单用语，含「检验及放射/影像报告」。单独的「影像」不算。
+
+    「非体检报告」「不是化验单」不算。
+    """
+    blob = _without_negated_lab(text or "")
     if "化验单" in blob:
         return True
     return bool(_LAB_REPORT_WORD.search(blob))
@@ -374,7 +399,7 @@ def text_has_lab_report_context(text: str) -> bool:
 
 
 def _explicit_lab_report(blob: str) -> bool:
-    return bool(_LAB_REPORT_WORD.search(blob or ""))
+    return bool(_LAB_REPORT_WORD.search(_without_negated_lab(blob or "")))
 
 
 def _counted_lab_reports(blob: str) -> bool:

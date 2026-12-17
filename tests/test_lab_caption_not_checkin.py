@@ -200,6 +200,66 @@ def _no_self_checkin(kf, eyes, before=0):
     assert all(row.gate_action != "dup_ask" for row in _gates())
 
 
+def test_negated_lab_words_are_not_a_report():
+    from shared.utils.report_text import (
+        looks_like_health_report, looks_like_lab_sheet,
+    )
+    shot = "非体检报告，为运动记录截图。"
+    assert not looks_like_lab_report_caption(shot)
+    assert not looks_like_health_report(shot)
+    assert not looks_like_lab_sheet(shot)
+    assert not description_looks_like_meal(shot)
+    assert looks_like_lab_report_caption("不是体检报告。空腹血糖5.09，餐后血糖5.70")
+
+
+def test_exercise_screenshot_is_not_refused_as_lab(monkeypatch):
+    """运动记录截图走运动流程，不回化验单拒收。"""
+    from shared.schemas.understanding import Intent
+    desc = "非体检报告，为运动记录截图。"
+    page = ReportExtraction(doc_kind="other", summary=desc)
+    output = UnderstandingOutput(
+        intent=Intent.CHAT,
+        extracted_data=ExtractedData(),
+        draft_reply="收到，已经记录下今天的运动数据了。",
+        risk_flags=["NONE"],
+    )
+    pipe, kf, eyes, _profile = _pipe(monkeypatch, desc, page=page, output=output)
+    _run(pipe, [_image(msgid="img-ride")])
+    assert sm.LAB_OCR_RESEND not in kf.sent
+    assert all("化验单" not in text for text in kf.sent)
+    assert eyes.describe_calls == 1
+    assert eyes.understand_calls >= 1
+    blob = "\n".join(kf.sent)
+    assert "运动" in blob
+    assert "已经记录下今天的运动数据" not in blob
+    session = db.get_session()
+    try:
+        rows = list(session.scalars(select(MessageLog).where(
+            MessageLog.external_userid == USER)))
+    finally:
+        session.close()
+    inbound = [row.content for row in rows if row.direction == "in"]
+    assert any(text.startswith("[图片]") and "运动记录" in text for text in inbound)
+    assert not any(text.startswith("[报告]") for text in inbound)
+
+
+def test_refused_lab_image_reply_is_in_message_log(monkeypatch):
+    pipe, kf, _eyes, _profile = _pipe(monkeypatch, PANEL, output=_glucose_output())
+    _run(pipe, [_image(msgid="img-panel-log")])
+    assert kf.sent == [sm.LAB_OCR_RESEND]
+    session = db.get_session()
+    try:
+        rows = list(session.scalars(select(MessageLog).where(
+            MessageLog.external_userid == USER,
+            MessageLog.direction == "out",
+        )))
+    finally:
+        session.close()
+    assert len(rows) == 1
+    assert rows[0].content == sm.LAB_OCR_RESEND
+    assert rows[0].gate_action == "lab_ocr_resend"
+
+
 def test_report_vl_caption_does_not_check_in(monkeypatch):
     pipe, kf, eyes, _profile = _pipe(monkeypatch, PANEL, output=_glucose_output())
     _run(pipe, [_image(msgid="img-panel")])

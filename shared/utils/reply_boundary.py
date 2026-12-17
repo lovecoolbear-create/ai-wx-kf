@@ -59,8 +59,22 @@ _GENERIC_LINE = (
     "这是一般性的生活方式信息，不是对你个人下的结论。"
 )
 
-_WEATHER_TOPIC = re.compile(r"天气|气温|预报|会不会下雨|会下雨|下雨吗|降温|升温")
-_ASK = re.compile(r"[？?]|如何|怎么样|怎样|咋样|吗|呢")
+_WEATHER_TOPIC = re.compile(
+    r"天气|气温|预报|会不会下雨|会下雨|下雨吗|下不下雨|降温|升温"
+)
+# 问法。几度/多少度/冷不冷/下雨 不靠「吗/呢」也能成立。「下雨天」是状况，不是在问。
+_WEATHER_ASK = re.compile(
+    r"[？?]|如何|怎么样|怎样|咋样|吗|呢|"
+    r"几度|多少度|冷不冷|热不热|"
+    r"下不下雨|会不会下雨|下雨吗|下雨不|下雨(?!天)"
+)
+# 没有「天气」两个字，但这句就是在问冷暖或降水。
+_WEATHER_BARE = re.compile(
+    r"几度|多少度|冷不冷|热不热|"
+    r"下不下雨|会不会下雨|下雨吗|下雨不"
+)
+# 问体温。旁边没有天气词时不当成天气预报。
+_BODY_TEMP = re.compile(r"发烧|发热|低烧|高烧|体温|烧到")
 _NEWS = re.compile(r"新闻|头条|时事")
 _JOKE = re.compile(r"笑话|段子|讲个搞笑|说个搞笑")
 _HOLIDAY_NAME = re.compile(
@@ -137,16 +151,23 @@ def symptom_cause_client_reply(user_text: str, *, receipt: str | None) -> str:
 
 
 def is_weather_question(text: str) -> bool:
-    """在问天气。顺口说「今天天气不错」不是在要预报。"""
+    """在问天气。顺口说「今天天气不错」不是在要预报。
+
+    「几度 / 多少度 / 冷不冷 / 下雨」也算在问。发烧、问药、诊断和健康话题不算。
+    """
     if is_symptom_cause_question(text):
         return False
     from shared.constants.redlines import input_redline_kind
     blob = text or ""
     if input_redline_kind(blob):
         return False
-    if not _WEATHER_TOPIC.search(blob):
+    if _BODY_TEMP.search(blob) and not re.search(r"天气|气温|预报", blob):
         return False
-    return bool(_ASK.search(blob))
+    if is_health_related(blob):
+        return False
+    if _WEATHER_TOPIC.search(blob) and _WEATHER_ASK.search(blob):
+        return True
+    return bool(_WEATHER_BARE.search(blob))
 
 
 def is_health_related(text: str) -> bool:
@@ -263,6 +284,22 @@ def _fallback_answer(text: str, moment: datetime) -> str:
 
 def _reply_is_pushaway(reply: str) -> bool:
     return bool(_PUSH_AWAY.search(reply or ""))
+
+
+def scrub_weather_pushaway(user_text: str, reply: str, *,
+                           now: datetime, customer_key: str) -> str | None:
+    """问法没认出来时，天气话题上的推走话术仍换成节气承接。
+
+    健康回复原样留下，这里返回 None。不编温度。
+    """
+    if not _reply_is_pushaway(reply):
+        return None
+    if is_health_related(user_text):
+        return None
+    blob = user_text or ""
+    if is_weather_question(blob) or _WEATHER_TOPIC.search(blob):
+        return weather_seasonal_reply(now, customer_key)
+    return None
 
 
 def prepare_offtopic_answer(user_text: str, reply: str, *,
