@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import os
 import uuid
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -132,6 +132,42 @@ def test_tampered_advisor_does_not_bind(app_client):
     )
     assert outside_post.status_code == 403
     assert _bound(uid) in (None, ("", MODE_SELF))
+
+
+def test_bound_customer_post_does_not_rebind(app_client):
+    """已绑定客户再提交别人的签名链接，不改绑。"""
+    uid = _uid()
+    first = _parts(bind_url(uid, "DaXiong"))
+    posted = app_client.post(
+        "/h5/bind",
+        data={"u": uid, "sig": first["sig"], "advisor": "DaXiong"},
+        follow_redirects=False,
+    )
+    assert posted.status_code == 303
+    assert _bound(uid) == ("DaXiong", MODE_ADVISOR_BOUND)
+
+    other = _parts(bind_url(uid, "jin"))
+    again = app_client.post(
+        "/h5/bind",
+        data={"u": uid, "sig": other["sig"], "advisor": "jin"},
+        follow_redirects=False,
+    )
+    assert again.status_code == 303
+    assert "不会改绑" in unquote(again.headers.get("location") or "")
+    assert _bound(uid) == ("DaXiong", MODE_ADVISOR_BOUND)
+
+
+def test_walk_in_confirm_link_can_bind(app_client):
+    """散户走原来的确认链接，可以绑到链接上的顾问。"""
+    uid = _uid()
+    issued = _parts(bind_url(uid, "jin"))
+    posted = app_client.post(
+        "/h5/bind",
+        data={"u": uid, "sig": issued["sig"], "advisor": "jin"},
+        follow_redirects=False,
+    )
+    assert posted.status_code == 303
+    assert _bound(uid) == ("jin", MODE_ADVISOR_BOUND)
 
 
 def test_advisor_outside_whitelist_does_not_bind(app_client):

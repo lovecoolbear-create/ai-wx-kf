@@ -656,12 +656,17 @@ def bind_submit(
     init_db()
     session = get_session()
     try:
-        ClientRepository(session).bind_advisor(u, "", advisor)
+        _client, outcome = ClientRepository(session).claim_walk_in(
+            u, "", advisor, create=True)
+        if outcome == "kept_other":
+            hint = "你已绑定顾问，这次不会改绑。"
+        else:
+            hint = sm.ADVISOR_BOUND_HINT
     finally:
         session.close()
     return RedirectResponse(
         url=(f"/h5/me?u={quote(u)}&sig={quote(sign_uid(u))}"
-             f"&ok={quote(sm.ADVISOR_BOUND_HINT)}"),
+             f"&ok={quote(hint)}"),
         status_code=303,
     )
 
