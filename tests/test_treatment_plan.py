@@ -141,7 +141,9 @@ class TestSchedulerPlanMiss:
             c.id, title="方案",
             items=[{"name": "鱼油", "dose": "1", "timing": "早", "note": ""}],
             reminder_script="吃了吗", starts_on=_bj_today())
-        now = datetime.now(tz(timedelta(hours=8))).replace(tzinfo=None)
+        # created_at 与库内其它记录一致，存 naive UTC。写成北京钟点会在
+        # 北京时间 16:00 之后落到「次日」窗口，当日依从查不到。
+        now = datetime.utcnow()
         session.add(HealthRecord(
             client_id=c.id, raw_text="吃了", metrics=[], diet=[], symptoms=[],
             adherence="yes", confidence=1.0, created_at=now))

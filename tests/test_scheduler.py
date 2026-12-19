@@ -30,7 +30,8 @@ def _client(s, ext="u1", kf="kf1"):
 
 
 def _checkin_today(s, client_id):
-    now = datetime.now(tz(timedelta(hours=8))).replace(tzinfo=None)
+    # created_at 存 naive UTC，与 HealthRecord 默认值和「当日」窗口一致。
+    now = datetime.utcnow()
     s.add(HealthRecord(client_id=client_id, raw_text="打卡",
                        metrics=[], diet=[], symptoms=[], confidence=1.0,
                        created_at=now))
