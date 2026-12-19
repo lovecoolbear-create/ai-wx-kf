@@ -213,6 +213,21 @@ PROFILE_LINK_AFTER_CONSENT = (
     "随时回看自己的记录，打开「我的健康本」：\n{me_url}"
 )
 
+
+def profile_link_after_consent(profile_url: str, me_url: str, *,
+                               bound: bool) -> str:
+    """首次开通时的建档引导。先说明归属，再给完善档案和健康本链接。"""
+    if bound:
+        lead = "档案已记在你进入时的顾问名下。"
+    else:
+        lead = "你目前还没有顾问归属。"
+    return (
+        f"{lead}"
+        "建议您先花 1 分钟完善健康档案（年龄、慢病、用药），"
+        f"建议会更贴合：\n{profile_url}\n\n"
+        f"随时回看自己的记录，打开「我的健康本」：\n{me_url}"
+    )
+
 # 用户主动要健康本
 ME_BOOK_ASK_PATTERNS = [
     r"(我的)?健康本",
