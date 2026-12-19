@@ -757,7 +757,8 @@ class KfPipeline:
             finally:
                 session.close()
             if not consented:
-                self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
+                self._send(open_kfid, external_userid,
+                           self._unconsented_prompt(open_kfid, external_userid))
                 return
             # 产品入库：顾问账号 / 刚说了入库口令 → 识图进待确认（先于体检报告）
             if self._want_product_ingest(open_kfid, external_userid):
@@ -1244,7 +1245,8 @@ class KfPipeline:
             finally:
                 session.close()
             if not consented:
-                self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
+                self._send(open_kfid, external_userid,
+                           self._unconsented_prompt(open_kfid, external_userid))
                 return
             text = None
             try:
@@ -2523,6 +2525,64 @@ class KfPipeline:
         except Exception:
             logger.warning("进线欢迎发送失败 uid=%s", external_userid[:8])
 
+    def _unconsented_prompt(self, open_kfid: str, external_userid: str) -> str:
+        session = get_session()
+        try:
+            profile = ClientRepository(session).get_or_create(
+                external_userid, open_kfid)
+            from persistence.compliance import mark_notice_shown, notice_shown
+            if not notice_shown(profile):
+                mark_notice_shown(session, profile)
+                return sm.CONSENT_NOTICE
+            return sm.CONSENT_REQUIRED
+        finally:
+            session.close()
+
+    def _handle_privacy_intent(self, session, profile, open_kfid: str,
+                               external_userid: str, text: str) -> bool:
+        """撤回 / 导出 / 删除。身份以当前客服会话的 external_userid 为准。"""
+        from persistence.compliance import (
+            delete_confirm_pending, execute_delete, export_client_data,
+            request_delete, set_delete_confirm_pending, withdraw_consent,
+        )
+        from shared.utils.privacy_intent import (
+            is_delete_confirm, is_delete_request, is_export_request,
+            is_withdraw_request,
+        )
+        if is_withdraw_request(text):
+            if profile.consented_at is None:
+                self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
+                return True
+            withdraw_consent(
+                session, external_userid, open_kfid,
+                channel=getattr(profile, "consent_channel", None) or "kf",
+                reason="customer_stop", actor=external_userid)
+            self._send(open_kfid, external_userid, sm.WITHDRAW_DONE)
+            return True
+        if is_export_request(text):
+            export_client_data(session, external_userid)
+            from h5.sign import export_url
+            self._send(open_kfid, external_userid,
+                       sm.EXPORT_READY.format(url=export_url(external_userid)))
+            return True
+        if is_delete_request(text):
+            set_delete_confirm_pending(session, profile, True)
+            self._send(open_kfid, external_userid, sm.DELETE_CONFIRM_PROMPT)
+            return True
+        if is_delete_confirm(text):
+            if not delete_confirm_pending(profile):
+                self._send(open_kfid, external_userid, sm.DELETE_CONFIRM_PROMPT)
+                set_delete_confirm_pending(session, profile, True)
+                return True
+            req = request_delete(
+                session, external_userid, open_kfid,
+                identity_method="kf_session")
+            result = execute_delete(session, req.id)
+            receipt = result.get("receipt") or sm.DELETE_DONE
+            self._send(open_kfid, external_userid, receipt)
+            return True
+        return False
+
     # ---------- 前置分发：S16 身份披露 + S8 授权门（纯代码，不过 LLM） ----------
 
     def _pre_dispatch(self, open_kfid: str, external_userid: str, text: str,
@@ -2542,6 +2602,11 @@ class KfPipeline:
             clients = ClientRepository(session)
             msglog = MessageLogRepository(session)
             profile = clients.get_or_create(external_userid, open_kfid)
+            privacy_done = self._handle_privacy_intent(
+                session, profile, open_kfid, external_userid, text)
+            if privacy_done:
+                return True
+
             # 已授权：危急值和批量删除先于身份，也不进模型。
             if profile.consented_at is not None:
                 gated = self._apply_code_hard_gate(
@@ -2598,8 +2663,14 @@ class KfPipeline:
 
             # S8 授权门
             if re.fullmatch(sm.CONSENT_AGREE_PATTERN, text):
+                from persistence.compliance import consent_channel_of, write_audit
                 profile = clients.set_consent(
-                    external_userid, open_kfid, sm.CONSENT_VERSION)
+                    external_userid, open_kfid, sm.CONSENT_VERSION,
+                    channel=consent_channel_of(profile))
+                write_audit(
+                    session, actor=external_userid, action="consent_grant",
+                    target=external_userid,
+                    detail=profile.consent_channel or "")
                 msglog.log(open_kfid, external_userid, "in", text,
                            gate_action="consent")  # 授权凭证留痕
                 msglog.log(open_kfid, external_userid, "out",
@@ -2616,10 +2687,17 @@ class KfPipeline:
                                bound=bound))
                 return True
             if hit(sm.NOTICE_ASK_PATTERNS):
+                from persistence.compliance import mark_notice_shown
+                mark_notice_shown(session, profile)
                 self._send(open_kfid, external_userid, sm.CONSENT_NOTICE)
                 return True
-            # 未授权的其他消息：不录数据、不答问题，仅提示授权（出站服务话术不入审计）
-            self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
+            # 未授权的其他消息：不录数据、不答问题。首次明示告知，其后提示授权。
+            from persistence.compliance import mark_notice_shown, notice_shown
+            if not notice_shown(profile):
+                mark_notice_shown(session, profile)
+                self._send(open_kfid, external_userid, sm.CONSENT_NOTICE)
+            else:
+                self._send(open_kfid, external_userid, sm.CONSENT_REQUIRED)
             logger.info("未授权拦截 -> %s: %s", external_userid[:8], text[:30])
             return True
         finally:

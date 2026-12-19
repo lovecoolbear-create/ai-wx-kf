@@ -15,11 +15,11 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from fastapi import APIRouter, Form, HTTPException, Query
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from ai_platform.shadow.howami import generate_howami
 from gateway.auth.wecom_oauth import whitelist_allows
-from h5.sign import me_url, profile_url, sign_uid, verify_bind, verify_uid
+from h5.sign import export_url, me_url, profile_url, sign_uid, verify_bind, verify_uid
 from persistence.db import get_session, init_db
 from persistence.report_repository import ReportRepository
 from persistence.repositories import (
@@ -569,6 +569,13 @@ def _self_archive_html(u, sig, client, shadow, book, howami_text, howami_at,
             f"<div class='row'><a class='btn' href='{html.escape(profile_url(u))}'>"
             f"完善档案</a></div></section>"
         )
+    parts.append(
+        "<section><h2>我的数据</h2>"
+        "<p class='hint'>可导出本人数据。删除请在微信客服发送「删除我的数据」，"
+        "核实身份后 7 天内完成。停止服务请发送「停止服务」。</p>"
+        f"<div class='row'><a class='btn' href='{html.escape(export_url(u))}'>"
+        "导出我的数据</a></div></section>"
+    )
     return parts
 
 
@@ -671,6 +678,23 @@ def bind_submit(
     )
 
 
+@router.get("/export")
+def export_my_data(u: str = Query(""), sig: str = Query("")):
+    """客户导出本人数据。签名链接即身份核实。"""
+    _check(u, sig)
+    init_db()
+    session = get_session()
+    try:
+        from persistence.compliance import export_client_data
+        payload = export_client_data(session, u)
+    finally:
+        session.close()
+    return JSONResponse(
+        payload,
+        headers={"Content-Disposition": "attachment; filename=my-health-data.json"},
+    )
+
+
 @router.post("/unbind")
 def unbind_submit(u: str = Form(...), sig: str = Form(...)):
     _check(u, sig)
@@ -678,6 +702,10 @@ def unbind_submit(u: str = Form(...), sig: str = Form(...)):
     session = get_session()
     try:
         ClientRepository(session).unbind_advisor(u, "")
+        from persistence.compliance import write_audit
+        write_audit(
+            session, actor=u, action="advisor_unbind",
+            target=u, detail="data_stays_on_platform")
     finally:
         session.close()
     return RedirectResponse(

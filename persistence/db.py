@@ -90,6 +90,10 @@ def _sqlite_automigrate(engine) -> None:
             ("advisor_bound_at", "DATETIME"),
             # 只加可空列。不回填、不改写已有客户行。
             ("account_kind", "VARCHAR(16)"),
+            ("consent_channel", "VARCHAR(32)"),
+            ("consent_withdrawn_at", "DATETIME"),
+            ("service_disabled_at", "DATETIME"),
+            ("anonymized_at", "DATETIME"),
         ],
         "alert_log": [
             ("times", "INTEGER DEFAULT 1"),

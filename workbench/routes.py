@@ -1058,6 +1058,36 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
                 }),
             adv, set_cookie=bool(advisor and adv))
 
+    @router.post("/client/service")
+    def save_client_service(request: Request, t: str = Query(""),
+                            u: str = Form(""), enabled: str = Form("1")):
+        """顾问端停用 / 恢复该客户的服务入口。停用即撤回授权，数据仍留在平台。"""
+        _check(t)
+        adv = _resolve_advisor(request, "")
+        session = get_session()
+        try:
+            client = _require_uid_scope(session, u)
+            if client is None:
+                raise HTTPException(status_code=404, detail="客户不存在")
+            from persistence.compliance import withdraw_consent, write_audit
+            on = enabled in ("1", "true", "on", "yes")
+            if on:
+                client.service_disabled_at = None
+                session.commit()
+                write_audit(
+                    session, actor=adv or "advisor", action="service_enable",
+                    target=u, detail="advisor_entry")
+                tip = "已恢复服务入口，客户需重新回复「同意」后才会继续记录"
+            else:
+                withdraw_consent(
+                    session, u, client.open_kfid or "",
+                    channel="advisor_workbench", reason="advisor_disable",
+                    actor=adv or "advisor")
+                tip = "已停用该客户的服务入口"
+        finally:
+            session.close()
+        return _redir("client", t, u=u, ok=tip)
+
     @router.post("/client/outreach")
     def save_client_outreach(request: Request, t: str = Query(""),
                              u: str = Form(""), accept: str = Form("1")):
@@ -4298,6 +4328,20 @@ def _render_client(t: str, c: ClientProfile, records: list,
                 {"" if accept_on else "checked"}> 关闭
             </label>
             <button class="btn" type="submit">保存开关</button>
+          </form>
+          <form method="post" action="/workbench/client/service?{_adv_q(t)}"
+                style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px">
+            <input type="hidden" name="u" value="{esc(c.external_userid)}">
+            <b style="font-size:12px;color:var(--muted)">服务入口</b>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="radio" name="enabled" value="1"
+                {"checked" if not getattr(c, "service_disabled_at", None) else ""}> 启用
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="radio" name="enabled" value="0"
+                {"checked" if getattr(c, "service_disabled_at", None) else ""}> 停用
+            </label>
+            <button class="btn" type="submit">保存服务入口</button>
           </form>
         </div>
       </details>
