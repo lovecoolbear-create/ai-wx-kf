@@ -61,12 +61,24 @@ class ClientRepository:
         return n
 
     def set_consent(self, external_userid: str, open_kfid: str,
-                    version: str) -> ClientProfile:
-        """记录客户授权（S8）：授权时间 + 文本版本，作为合规凭证"""
+                    version: str, channel: str = "kf") -> ClientProfile:
+        """记录客户授权（S8）：授权时间 + 文本版本 + 渠道，作为合规凭证"""
         from datetime import datetime, timezone
+        from persistence.models import ConsentRecord
         client = self.get_or_create(external_userid, open_kfid)
-        client.consented_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        client.consented_at = now
         client.consent_version = version
+        client.consent_channel = (channel or "kf")[:32]
+        client.consent_withdrawn_at = None
+        client.service_disabled_at = None
+        self.s.add(ConsentRecord(
+            external_userid=external_userid,
+            open_kfid=open_kfid or "",
+            action="grant",
+            version=version,
+            channel=client.consent_channel,
+        ))
         self.s.commit()
         return client
 
@@ -282,7 +294,7 @@ class ClientRepository:
         return client
 
     def unbind_advisor(self, external_userid: str, open_kfid: str = "") -> ClientProfile:
-        """解绑顾问；档案留在个人侧，模式回到 self。"""
+        """解绑顾问；档案留在个人侧，模式回到 self。数据不跟人走。"""
         from shared.constants.service_mode import MODE_SELF
         client = self.get_or_create(external_userid, open_kfid or "")
         client.service_mode = MODE_SELF
@@ -290,6 +302,22 @@ class ClientRepository:
         client.advisor_bound_at = None
         self.s.commit()
         return client
+
+    def release_advisor_clients(self, advisor_userid: str) -> int:
+        """顾问离职：其名下客户全部解绑，档案留在平台，不随顾问带走。"""
+        from shared.constants.service_mode import MODE_SELF
+        aid = (advisor_userid or "").strip()
+        if not aid:
+            return 0
+        rows = list(self.s.scalars(
+            select(ClientProfile).where(
+                ClientProfile.bound_advisor_userid == aid)))
+        for client in rows:
+            client.service_mode = MODE_SELF
+            client.bound_advisor_userid = None
+            client.advisor_bound_at = None
+        self.s.commit()
+        return len(rows)
 
     def set_accept_outreach(self, client_id: int, accept: bool) -> bool:
         """360：小知识推送开关（不影响方案打卡催办）"""

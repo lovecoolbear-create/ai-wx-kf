@@ -74,7 +74,9 @@ def rows(model):
 def test_unconsented_health_msg_blocked_and_nothing_stored(env):
     pipe, kf = env
     say(pipe, "我空腹血糖 7.8")
-    assert kf.sent[-1] == sm.CONSENT_REQUIRED
+    assert kf.sent[-1] == sm.CONSENT_NOTICE
+    assert "保留 2 年" in kf.sent[-1]
+    assert "绑定的顾问" in kf.sent[-1]
     assert rows(HealthRecord) == []
     assert rows(MessageLog) == []  # 未授权不留任何数据（含审计入站）
 
@@ -96,6 +98,7 @@ def test_consent_activates_and_audited(env):
         p = s.scalar(select(ClientProfile).where(ClientProfile.external_userid == USER))
         assert p.consented_at is not None
         assert p.consent_version == sm.CONSENT_VERSION
+        assert p.consent_channel in ("kf", "kf_walk_in", "kf_advisor_qr")
     finally:
         s.close()
     logs = rows(MessageLog)

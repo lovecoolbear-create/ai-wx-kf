@@ -42,6 +42,10 @@ class ClientProfile(Base):
     profile_completeness: Mapped[float] = mapped_column(Float, default=0.0)
     consented_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 授权时间（None=未授权，S8 授权门）
     consent_version: Mapped[str | None] = mapped_column(String(20), nullable=True)  # 授权文本版本留痕
+    consent_channel: Mapped[str | None] = mapped_column(String(32), nullable=True)  # 授权渠道：kf_advisor_qr / kf_walk_in / kf
+    consent_withdrawn_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 最近一次撤回授权
+    service_disabled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 顾问端停用入口
+    anonymized_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # 保留期满匿名化
     # 小知识推送开关（字段名沿用 accept_outreach）：开=允许推小知识（当前不自动直发）；
     # 关=不推小知识。方案打卡催办与此开关无关。
     accept_outreach: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -638,3 +642,74 @@ class OfftopicTurn(Base):
     calendar_date: Mapped[str] = mapped_column(String(10), index=True)
     user_text: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class ConsentRecord(Base):
+    """授权留痕：每次同意或撤回各记一行。时间、文本版本、渠道。"""
+
+    __tablename__ = "consent_record"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    action: Mapped[str] = mapped_column(String(16), default="grant", index=True)  # grant / withdraw
+    version: Mapped[str] = mapped_column(String(20), default="")
+    channel: Mapped[str] = mapped_column(String(32), default="kf")
+    reason: Mapped[str] = mapped_column(String(40), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class DataSubjectRequest(Base):
+    """客户删除 / 导出请求。删除须在 due_at 前完成并回执。"""
+
+    __tablename__ = "data_subject_request"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_userid: Mapped[str] = mapped_column(String(64), index=True)
+    open_kfid: Mapped[str] = mapped_column(String(64), default="")
+    kind: Mapped[str] = mapped_column(String(16), index=True)  # delete / export
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    identity_method: Mapped[str] = mapped_column(String(32), default="")
+    requested_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    receipt: Mapped[str] = mapped_column(Text, default="")
+    subject_key: Mapped[str] = mapped_column(String(64), default="")  # 完成后改存匿名键
+
+
+class AuditLog(Base):
+    """操作审计：授权、撤回、导出、删除、停用、保留期任务、顾问移交。"""
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    actor: Mapped[str] = mapped_column(String(64), default="", index=True)
+    action: Mapped[str] = mapped_column(String(40), index=True)
+    target: Mapped[str] = mapped_column(String(64), default="", index=True)
+    detail: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class RetentionJobLog(Base):
+    """保留期清理任务执行记录。"""
+
+    __tablename__ = "retention_job_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ran_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+    cutoff_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    anonymized_rows: Mapped[int] = mapped_column(Integer, default=0)
+    anonymized_clients: Mapped[int] = mapped_column(Integer, default=0)
+    detail: Mapped[str] = mapped_column(Text, default="")
+
+
+class BackupDrillLog(Base):
+    """加密备份与恢复演练记录。生产演练由部署环境执行后写入。"""
+
+    __tablename__ = "backup_drill_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ran_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+    kind: Mapped[str] = mapped_column(String(16), default="drill")  # backup / restore / drill
+    ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    detail: Mapped[str] = mapped_column(Text, default="")

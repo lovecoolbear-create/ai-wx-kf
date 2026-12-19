@@ -177,7 +177,7 @@ def build_user_payload(
     trigger_label = TRIGGER_LABELS.get(str(trigger), str(trigger))
     return (
         f"今日：{today}（北京时间）\n"
-        f"客户称呼可用：{client_name}\n"
+        f"客户称呼可用：您\n"
         f"触发原因：{trigger}（{trigger_label}）\n"
         f"距上次沟通策略草稿：{since} 天\n"
         f"窗口：近 {window_days} 天\n\n"

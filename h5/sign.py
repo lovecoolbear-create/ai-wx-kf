@@ -87,6 +87,12 @@ def me_url(uid: str) -> str:
     return f"{base}/h5/me?u={uid}&sig={sign_uid(uid)}"
 
 
+def export_url(uid: str) -> str:
+    """客户导出本人数据。签名口径与健康本相同。"""
+    base = os.environ.get("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+    return f"{base}/h5/export?u={uid}&sig={sign_uid(uid)}"
+
+
 # 挂顾问链接必须把顾问 userid 写进 HMAC。只签客户时，&advisor= 可被改成
 # 另一名白名单顾问，或不在 ADVISOR_USERIDS 里的 id。只签 uid 的旧链接一律拒绝。
 _BIND_SIG_LEN = 32

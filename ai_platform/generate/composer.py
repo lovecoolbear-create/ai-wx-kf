@@ -577,7 +577,8 @@ def compose(payload: dict, model: str | None = None,
     测试若直接换成返回字符串的假函数，调用方用 reply_text 取正文。
     """
     model = model or os.environ.get("COMPOSER_MODEL", "qwen-plus").strip() or "qwen-plus"
-    user_payload = json.dumps(truncate_payload(payload), ensure_ascii=False)
+    from shared.utils.llm_privacy import dumps_for_llm
+    user_payload = dumps_for_llm(truncate_payload(payload))
     request_payload = {
         "model": model,
         "messages": [

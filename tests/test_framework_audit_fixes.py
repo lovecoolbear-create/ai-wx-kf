@@ -154,7 +154,7 @@ async def test_voice_unconsented_no_asr(monkeypatch):
     # 未授权：音频不得上传 ASR，直接回授权话术
     pipe.voice_asr.transcribe.assert_not_called()
     pipe._pre_dispatch.assert_not_called()
-    assert sent and sent[0][2] == pl.sm.CONSENT_REQUIRED
+    assert sent and sent[0][2] == pl.sm.CONSENT_NOTICE
 
 
 @pytest.mark.asyncio

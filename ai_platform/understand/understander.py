@@ -113,11 +113,12 @@ class Understander:
             return UnderstandResult(
                 output=None, parse_error=True, failure_kind="no_key")
 
-        user_payload = json.dumps({
+        from shared.utils.llm_privacy import dumps_for_llm
+        user_payload = dumps_for_llm({
             "client_context": client_context,
             "session_summary": session_summary,
             "message_batch": message_batch,
-        }, ensure_ascii=False)
+        })
 
         saw_upstream = False
         for model in (PRIMARY_MODEL, FALLBACK_MODEL):
@@ -228,7 +229,8 @@ class Understander:
             image_desc, tags=tags, meds=meds, health=health,
             logged=logged, scene=scene, followup=followup,
             user_text=user_text)
-        user_payload = json.dumps(payload_obj, ensure_ascii=False)
+        from shared.utils.llm_privacy import dumps_for_llm
+        user_payload = dumps_for_llm(payload_obj)
         last_err: Exception | None = None
         for model in (PRIMARY_MODEL, FALLBACK_MODEL):
             try:
