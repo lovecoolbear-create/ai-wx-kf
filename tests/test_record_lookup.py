@@ -461,8 +461,20 @@ def test_relative_meal_is_not_answered_from_the_customer(monkeypatch):
 
     s = db.get_session()
     try:
-        ClientRepository(s).upsert_relative_archive(
-            USER, relation="丈夫", name="老李")
+        # upsert 按称呼对齐，第二次写入同一「丈夫」会覆盖老王，造不出两位。
+        # 多匹配路径要直接写入两位同称呼亲属，才能问「哪一位」。
+        client = ClientRepository(s).get_by_external_userid(USER)
+        data = dict(client.shadow_data or {})
+        data["relatives"] = [
+            {"slot": 1, "relation": "丈夫", "name": "老王",
+             "age": None, "gender": None},
+            {"slot": 2, "relation": "丈夫", "name": "老李",
+             "age": None, "gender": None},
+        ]
+        client.shadow_data = data
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(client, "shadow_data")
+        s.commit()
     finally:
         s.close()
     ambiguous = pipe._reply([ask], KF, USER, "rel-many")
