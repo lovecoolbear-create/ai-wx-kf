@@ -694,6 +694,11 @@ class KfPipeline:
         origin = msg.get("origin")
         external_userid = msg.get("external_userid", "")
         msgid = msg.get("msgid", "")
+        # 进线事件 origin 是系统（4），不能等下面的「只收客户消息」再处理。
+        # 专属码绑定要在过期跳过之前完成，否则迟到的进入事件会把扫码客户建成散户。
+        if msgtype == "event":
+            self._handle_kf_event(open_kfid, msg)
+            return
         if origin != ORIGIN_EXTERNAL:
             logger.info("跳过非客户消息: msgtype=%s origin=%s", msgtype, origin)
             return
@@ -716,9 +721,6 @@ class KfPipeline:
                 ensure_nickname(self.kf, _s, external_userid, open_kfid)
             finally:
                 _s.close()
-        if msgtype == "event":
-            logger.info("客户事件: %s", msg.get("event", {}).get("event_type"))
-            return
         if msgtype == "text":
             body = msg.get("text") or {}
             text = (body.get("content") or "").strip()
@@ -2459,6 +2461,68 @@ class KfPipeline:
             metric=spec.metric_label, label=spec.time_label, url=url)
         return reply, "trend"
 
+    def _handle_kf_event(self, open_kfid: str, msg: dict) -> None:
+        """进入会话：专属码建档并绑定，没有场景值则建散户。已绑定不改。"""
+        event = msg.get("event") or {}
+        kind = (event.get("event_type") or "").strip()
+        if kind != "enter_session":
+            logger.info("客户事件: %s", kind or "unknown")
+            return
+        uid = (msg.get("external_userid")
+               or event.get("external_userid") or "").strip()
+        kf_id = (open_kfid or msg.get("open_kfid")
+                 or event.get("open_kfid") or "").strip()
+        if not uid:
+            return
+        scene = (event.get("scene") or "").strip()
+        from shared.utils.customer_entry import admit_entry, entry_welcome
+        session = get_session()
+        try:
+            result = admit_entry(ClientRepository(session), uid, kf_id, scene)
+            client = result["client"]
+            shadow = dict(getattr(client, "shadow_data", None) or {})
+            entry = dict(shadow.get("entry") or {})
+            already = bool(entry.get("welcomed_at"))
+            if not already:
+                from datetime import datetime, timezone
+                from sqlalchemy.orm.attributes import flag_modified
+                entry["welcomed_at"] = datetime.now(timezone.utc).replace(
+                    tzinfo=None).isoformat(timespec="seconds")
+                entry["via"] = result["via"]
+                entry["scene"] = scene[:32]
+                shadow["entry"] = entry
+                client.shadow_data = shadow
+                flag_modified(client, "shadow_data")
+                session.commit()
+        finally:
+            session.close()
+        if already:
+            return
+        self._send_entry_welcome(kf_id, uid, result, event, msg)
+
+    def _send_entry_welcome(self, open_kfid: str, external_userid: str,
+                            result: dict, event: dict, msg: dict) -> None:
+        """欢迎语只用进线 code。没有 code 或已超过 20 秒就不发，建档结果保留。"""
+        from shared.utils.customer_entry import entry_welcome
+        code = (event.get("welcome_code") or "").strip()
+        if not code:
+            return
+        send_time = msg.get("send_time") or 0
+        try:
+            send_time = int(send_time)
+        except (TypeError, ValueError):
+            send_time = 0
+        if send_time and (time.time() - send_time) > 20:
+            return
+        text = entry_welcome(result.get("via") or "", result.get("outcome") or "")
+        sender = getattr(self.kf, "send_msg_on_event", None)
+        if sender is None:
+            return
+        try:
+            sender(code, text)
+        except Exception:
+            logger.warning("进线欢迎发送失败 uid=%s", external_userid[:8])
+
     # ---------- 前置分发：S16 身份披露 + S8 授权门（纯代码，不过 LLM） ----------
 
     def _pre_dispatch(self, open_kfid: str, external_userid: str, text: str,
@@ -2520,13 +2584,22 @@ class KfPipeline:
                                sm.ALREADY_CONSENTED, gate_action="already_consented")
                     self._send(open_kfid, external_userid, sm.ALREADY_CONSENTED)
                     return True
+                from shared.utils.customer_entry import ownership_reply
+                owned = ownership_reply(text, profile)
+                if owned:
+                    msglog.log(open_kfid, external_userid, "in", text)
+                    msglog.log(open_kfid, external_userid, "out",
+                               owned, gate_action="ownership")
+                    self._send(open_kfid, external_userid, owned)
+                    return True
                 # 其余已授权的话不在这里猜意图。
                 # 对照、查记录、曲线、方案、餐注等代码事实在理解层之后。
                 return False
 
             # S8 授权门
             if re.fullmatch(sm.CONSENT_AGREE_PATTERN, text):
-                clients.set_consent(external_userid, open_kfid, sm.CONSENT_VERSION)
+                profile = clients.set_consent(
+                    external_userid, open_kfid, sm.CONSENT_VERSION)
                 msglog.log(open_kfid, external_userid, "in", text,
                            gate_action="consent")  # 授权凭证留痕
                 msglog.log(open_kfid, external_userid, "out",
@@ -2534,11 +2607,13 @@ class KfPipeline:
                 self._send(open_kfid, external_userid, sm.CONSENT_CONFIRMED)
                 logger.info("客户已授权 -> %s (version=%s)",
                             external_userid[:8], sm.CONSENT_VERSION)
-                # 授权成功：完善档案 + 健康本（自用入口）
+                # 首次开通：说明归属，并引导完善档案。
+                bound = bool((profile.bound_advisor_userid or "").strip())
                 self._send(open_kfid, external_userid,
-                           sm.PROFILE_LINK_AFTER_CONSENT.format(
-                               profile_url=profile_url(external_userid),
-                               me_url=me_url(external_userid)))
+                           sm.profile_link_after_consent(
+                               profile_url(external_userid),
+                               me_url(external_userid),
+                               bound=bound))
                 return True
             if hit(sm.NOTICE_ASK_PATTERNS):
                 self._send(open_kfid, external_userid, sm.CONSENT_NOTICE)

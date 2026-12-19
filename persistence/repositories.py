@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from .models import (
@@ -215,19 +215,70 @@ class ClientRepository:
         self.s.commit()
         return dep
 
-    def bind_advisor(self, external_userid: str, open_kfid: str,
-                     advisor_userid: str) -> ClientProfile:
-        """ADR-005：个人挂顾问 → service_mode=advisor_bound。"""
+    def ensure_walk_in(self, external_userid: str, open_kfid: str) -> ClientProfile:
+        """散户直接进来：没有档案就建一份，不挂顾问。已有归属不改。"""
+        return self.get_or_create(external_userid, open_kfid or "")
+
+    def claim_walk_in(self, external_userid: str, open_kfid: str,
+                      advisor_userid: str, *,
+                      create: bool = True) -> tuple[ClientProfile | None, str]:
+        """散户认领或扫码绑定。只在当前没有顾问时写入，先到先得。
+
+        返回 (客户, 结果)。结果：
+        bound 这次写入；already_mine 本来就是这位顾问；
+        kept_other 已属于别人，不改绑；missing 不存在且 create 为假。
+        条件更新在一条语句里完成，后到的并发认领对不上空归属。
+        """
         from datetime import datetime, timezone
         from shared.constants.service_mode import MODE_ADVISOR_BOUND
-        client = self.get_or_create(external_userid, open_kfid)
-        aid = (advisor_userid or "").strip()
+        aid = (advisor_userid or "").strip()[:64]
+        uid = (external_userid or "").strip()
+        if not uid:
+            raise ValueError("external_userid required")
         if not aid:
             raise ValueError("advisor_userid required")
-        client.service_mode = MODE_ADVISOR_BOUND
-        client.bound_advisor_userid = aid[:64]
-        client.advisor_bound_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        if create:
+            self.get_or_create(uid, open_kfid or "")
+        else:
+            existing = self.get_by_external_userid(uid)
+            if existing is None:
+                return None, "missing"
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        blank = or_(
+            ClientProfile.bound_advisor_userid.is_(None),
+            func.trim(ClientProfile.bound_advisor_userid) == "",
+        )
+        result = self.s.execute(
+            update(ClientProfile)
+            .where(ClientProfile.external_userid == uid)
+            .where(blank)
+            .values(
+                service_mode=MODE_ADVISOR_BOUND,
+                bound_advisor_userid=aid,
+                advisor_bound_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
         self.s.commit()
+        self.s.expire_all()
+        client = self.get_by_external_userid(uid)
+        if result.rowcount:
+            return client, "bound"
+        bound = (getattr(client, "bound_advisor_userid", None) or "").strip()
+        if bound == aid:
+            if (client.service_mode or "") != MODE_ADVISOR_BOUND:
+                client.service_mode = MODE_ADVISOR_BOUND
+                self.s.commit()
+            return client, "already_mine"
+        return client, "kept_other"
+
+    def bind_advisor(self, external_userid: str, open_kfid: str,
+                     advisor_userid: str) -> ClientProfile:
+        """挂顾问。已属于其他顾问时不改绑，返回原客户。"""
+        client, outcome = self.claim_walk_in(
+            external_userid, open_kfid, advisor_userid, create=True)
+        if client is None or outcome == "missing":
+            raise ValueError("advisor bind failed")
         return client
 
     def unbind_advisor(self, external_userid: str, open_kfid: str = "") -> ClientProfile:

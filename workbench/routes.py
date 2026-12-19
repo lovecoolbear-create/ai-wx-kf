@@ -102,10 +102,13 @@ NAV_PRIMARY = [
     ("sessions", "会话"),
 ]
 NAV_MORE = [
+    ("my-qr", "专属码"),
     ("products", "产品库"), ("report-reviews", "报告建议"),
     ("reports", "月报"), ("weekly", "周报"), ("advice", "话术"),
     ("kb", "知识库"), ("quality", "AI回复库"), ("outreach", "随访"),
 ]
+# 同一进程里同一场景值只向企微要一次联系我链接。
+_CONTACT_WAY_URL: dict[str, str] = {}
 NAV = NAV_PRIMARY + NAV_MORE
 
 
@@ -479,7 +482,7 @@ def _render_advisor_pick(t: str, users: list[str], err: str = "") -> str:
   <div class="card">
     {err_box}
     <div class="meta" style="margin-bottom:12px">
-      只看自己绑定的客户；未绑定营养师的普通用户大家都能看到。
+      只看自己的客户和散户；其他顾问名下的客户看不到。没有注册。
     </div>
     {links or '<p class="empty">未配置 ADVISOR_USERIDS</p>'}
   </div>
@@ -523,7 +526,7 @@ def _render_oauth_gate(t: str, request: Request) -> str:
   </div>
   <div class="card">
     <div class="meta" style="margin-bottom:12px">
-      {esc(hint)}
+      {esc(hint)}平台只在企业微信给顾问用，不做注册。
     </div>
     <form method="post" action="/auth/wecom/login">
       <input type="hidden" name="next" value="{esc(nxt)}">
@@ -966,20 +969,37 @@ def create_workbench_router(token: str, kf=None) -> APIRouter:
             return _redir("clients", t, err="未指定客户")
         session = get_session()
         try:
-            client = session.scalar(
-                select(ClientProfile).where(ClientProfile.external_userid == uid))
-            if client is None:
-                return _redir("clients", t, err="客户不存在")
-            bound = (client.bound_advisor_userid or "").strip()
-            if bound and bound != adv:
-                return _redir("clients", t, err="该客户已属于其他营养师")
-            if bound == adv:
-                return _redir("clients", t, msg="已在你名下")
-            ClientRepository(session).bind_advisor(
-                uid, client.open_kfid or "", adv)
+            _client, outcome = ClientRepository(session).claim_walk_in(
+                uid, "", adv, create=False)
         finally:
             session.close()
+        if outcome == "missing":
+            return _redir("clients", t, err="客户不存在")
+        if outcome == "kept_other":
+            return _redir("clients", t, err="该客户已属于其他营养师")
+        if outcome == "already_mine":
+            return _redir("clients", t, msg="已在你名下")
         return _redir("clients", t, msg="已挂到你名下")
+
+    @router.get("/my-qr", response_class=HTMLResponse)
+    def my_qr(request: Request, t: str = Query(""), advisor: str = Query("")):
+        """当前顾问的专属场景值。只有一个客服账号时才向企微要联系我链接。"""
+        _check(t)
+        pick = _picker_or_none(t, request, advisor)
+        if pick is not None:
+            return pick
+        adv = (_wb_advisor.get() or "").strip()
+        if not adv:
+            return _html(
+                _layout(t, "顾问专属二维码", "请先选择营养师身份", "my-qr",
+                        "<div class='card'><p>请先选择营养师身份，再查看专属码。</p></div>"),
+                adv)
+        from shared.utils.customer_entry import advisor_scene
+        scene = advisor_scene(adv)
+        url = _contact_way_url(kf, scene) if scene else ""
+        return _html(
+            _render_my_qr(t, adv, scene or "", url),
+            adv, set_cookie=bool(advisor and adv))
 
     @router.get("/client", response_class=HTMLResponse)
     def client_page(request: Request, t: str = Query(""),
@@ -3461,6 +3481,66 @@ def _render_products(t, items, drafts=None, err: str = "", ok: str = "") -> str:
     return _layout(t, "产品库", "商城商品页模版 · 配方案时勾选", "products", content)
 
 
+def _contact_way_url(kf, scene: str) -> str:
+    """恰好一个客服账号时，取该顾问场景值的联系我链接。多于一个不代选。"""
+    if kf is None or not scene:
+        return ""
+    cached = _CONTACT_WAY_URL.get(scene)
+    if cached:
+        return cached
+    try:
+        accounts = kf.list_kf_accounts()
+    except Exception:
+        logger.warning("读取客服账号失败", exc_info=True)
+        return ""
+    ids = []
+    for row in accounts or []:
+        oid = (row.get("open_kfid") or "").strip()
+        if oid and oid not in ids:
+            ids.append(oid)
+    if len(ids) != 1:
+        return ""
+    try:
+        url = (kf.add_contact_way(ids[0], scene) or "").strip()
+    except Exception:
+        logger.warning("生成客服联系我链接失败", exc_info=True)
+        return ""
+    if url:
+        _CONTACT_WAY_URL[scene] = url
+    return url
+
+
+def _render_my_qr(t: str, advisor: str, scene: str, url: str) -> str:
+    esc = html.escape
+    if not scene:
+        body = (
+            "<div class='card'><p>这个顾问账号不能放进客服场景值。"
+            "场景值只支持 1–32 位字母、数字、下划线和短横线，"
+            "且必须在顾问白名单内。</p></div>"
+        )
+    else:
+        link = ""
+        if url:
+            link = (
+                f"<p>联系我链接（做成二维码发给客户）：</p>"
+                f"<p><code>{esc(url)}</code></p>"
+            )
+        else:
+            link = (
+                "<p class='meta'>当前没有唯一的客服账号，或还没取到联系我链接。"
+                "把下面的场景值填进企业微信客服「联系我」二维码的 scene。"
+                "客服账号多于一个时，这里不代选。</p>"
+            )
+        body = (
+            f"<div class='card'><h2>顾问专属二维码</h2>"
+            f"<p>客户扫这个码进入后，会自动建档并绑到 <b>{esc(advisor)}</b>。"
+            f"已绑定其他顾问的客户不会改绑。没有这个场景值进来的是散户。</p>"
+            f"<p>场景值：<code id='advisor-scene'>{esc(scene)}</code></p>"
+            f"{link}</div>"
+        )
+    return _layout(t, "顾问专属二维码", advisor, "my-qr", body)
+
+
 def _render_clients(t: str, rows: list, open_total: int,
                     mode: str = "all", msg: str = "", err: str = "") -> str:
     esc = html.escape
@@ -3489,7 +3569,9 @@ def _render_clients(t: str, rows: list, open_total: int,
                          f'已挂顾问</span>'
                          f'<div class="meta">{adv or "—"}</div>')
         else:
-            mode_cell = '<span class="meta">自用</span>'
+            mode_cell = (
+                '<span class="meta">散户</span>'
+                '<div class="meta">自用 · 无顾问归属</div>')
         claim = ""
         if me and not bound:
             claim = (
@@ -3518,7 +3600,14 @@ def _render_clients(t: str, rows: list, open_total: int,
         href = f"/workbench/clients?{_adv_q(t, **extra)}"
         return f'<a class="view" href="{href}"{active}>{label}</a>'
 
+    qr_link = ""
+    if me:
+        qr_link = (
+            f'<div class="row" style="margin-bottom:12px">'
+            f'<a class="view" href="/workbench/my-qr?{_adv_q(t)}">'
+            f'我的专属二维码</a></div>')
     filters = (
+        f'{qr_link}'
         f'<div class="row" style="gap:16px;margin-bottom:12px">'
         f'{_tab("all", "全部")}{_tab("self", "仅自用")}{_tab("bound", "仅已挂顾问")}'
         f'</div>'
@@ -3561,7 +3650,7 @@ def _render_client(t: str, c: ClientProfile, records: list,
     if _mode == MODE_ADVISOR_BOUND:
         mode_str = f"已挂顾问（{c.bound_advisor_userid or '—'}）"
     else:
-        mode_str = "自用（普通人记账）"
+        mode_str = "散户（自用记账，无顾问归属）"
 
     alert_rows = []
     for a in alerts:

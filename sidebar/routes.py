@@ -327,7 +327,11 @@ def create_sidebar_router(token: str, kf=None) -> APIRouter:
                             status_code=403, detail="该客户已挂其他顾问")
             if not target:
                 raise HTTPException(status_code=400, detail="缺少顾问 ID")
-            ClientRepository(session).bind_advisor(u, "", target)
+            _client, outcome = ClientRepository(session).claim_walk_in(
+                u, "", target, create=True)
+            if outcome == "kept_other":
+                raise HTTPException(
+                    status_code=403, detail="该客户已挂其他顾问")
         finally:
             session.close()
         return RedirectResponse(

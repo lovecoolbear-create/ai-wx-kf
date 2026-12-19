@@ -102,6 +102,17 @@ def build_portrait_facts(
             pass
     if service_mode:
         bits.append(f"模式 {service_mode}")
+    advisor_userid = ""
+    if client is not None:
+        advisor_userid = (
+            getattr(client, "bound_advisor_userid", None) or "").strip()
+    if advisor_userid:
+        bits.append(f"归属顾问 {advisor_userid}")
+        ownership = "advisor"
+    else:
+        bits.append("归属 散户")
+        ownership = "walk_in"
+    fields["advisor"] = _field(advisor_userid or None)
     if consented is not None:
         bits.append("授权 是" if consented else "授权 否")
 
@@ -114,6 +125,8 @@ def build_portrait_facts(
         "goal": (str(goal)[:60] if goal else None),
         "completeness": completeness,
         "service_mode": service_mode,
+        "bound_advisor_userid": advisor_userid or None,
+        "ownership": ownership,
         "consented": consented,
         "fields": fields,
         "summary_line": " · ".join(bits),
@@ -129,7 +142,9 @@ def build_portrait_facts(
         "note": "以上为系统档案事实。问年龄/性别/档案/信息时必须按 fields 回答；"
                 "status=有 时禁止说没有/未录入；status=暂无 时说暂无，禁止编造。"
                 "方案名是正在执行的补充方案，不是已经完成的目标。"
-                "今天吃没吃只表示当天有没有按方案吃，不等于目标完成。",
+                "今天吃没吃只表示当天有没有按方案吃，不等于目标完成。"
+                "归属是代码事实：有顾问就只能说这位，没有就说散户、没有顾问归属，"
+                "不要说成另一位顾问。",
     }
 
 

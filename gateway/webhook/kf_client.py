@@ -124,6 +124,27 @@ class KfClient:
         resp.raise_for_status()
         return resp.content
 
+    def list_kf_accounts(self) -> list[dict]:
+        """客服账号列表。失败由调用方处理，这里只抛 WeComKfApiError。"""
+        resp = self._post("/account/list", {})
+        return list(resp.get("account_list") or [])
+
+    def add_contact_way(self, open_kfid: str, scene: str) -> str:
+        """客服「联系我」链接。scene 须是顾问专属场景值。返回可做成二维码的 url。"""
+        resp = self._post("/add_contact_way", {
+            "open_kfid": open_kfid,
+            "scene": scene,
+        })
+        return str(resp.get("url") or "")
+
+    def send_msg_on_event(self, code: str, content: str) -> dict[str, Any]:
+        """用欢迎语 code 回进线事件。code 约 20 秒内有效，且只能用一次。"""
+        return self._post("/send_msg_on_event", {
+            "code": code,
+            "msgtype": "text",
+            "text": {"content": content},
+        })
+
     def batchget_customers(self, external_userid_list: list[str]) -> list[dict]:
         """获取客户微信昵称等基础信息（/kf/customer/batchget，每批最多 100）。
 
