@@ -105,3 +105,20 @@ def term_on(day: date) -> str:
             if term_date(year, index) <= day:
                 current = name
     return current
+
+
+def term_index(name: str) -> int:
+    """节气名 → TERM_NAMES 序号。未知名称抛 ValueError。"""
+    try:
+        return TERM_NAMES.index(name)
+    except ValueError as exc:
+        raise ValueError(f"未知节气: {name}") from exc
+
+
+def next_term_date_on_or_after(day: date, name: str) -> date:
+    """该节气在 day 当天或之后最近一次交节的北京日历日。"""
+    index = term_index(name)
+    this_year = term_date(day.year, index)
+    if this_year >= day:
+        return this_year
+    return term_date(day.year + 1, index)

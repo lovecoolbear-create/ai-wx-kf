@@ -261,6 +261,21 @@ REGISTRY: tuple[PostProcessor, ...] = (
         added="2026-10-31",
     ),
     PostProcessor(
+        name="guard_solar_term_reply",
+        target="shared.solar.facts:guard_solar_term_reply",
+        stage="generator（终审出口）+ pipeline（节气层之前，发送前）",
+        purpose="正文把当天节气说成与 term_on 不一致时，改成代码日历答法。"
+                "节气问答还须说到当天节气；问到的节气若不是当天，须写明交节日期。",
+        trigger="客户在问今天/当前节气，或正文把当天说成另一个节气。"
+                "节日习俗闲聊且没有说错当天节气时原文留下。不改贴士触发。",
+        call_sites=(
+            "ai_platform/generate/generator.py:text = guard_solar_term_reply(user_text, text or \"\")",
+            "gateway/pipeline.py:reply = guard_solar_term_reply(user_text, reply or \"\")",
+        ),
+        tests=("tests/test_solar_term_facts.py",),
+        added="2026-12-22",
+    ),
+    PostProcessor(
         name="strip_unverified_notice",
         target="shared.solar.policy:strip_unverified_notice",
         stage="pipeline（节气层定稿，发送前）",

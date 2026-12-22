@@ -62,6 +62,7 @@ COMPOSER_SYSTEM = """你是「小助」——私域健康助理的终审合成�
 - 空窗和条数只跟卡片里的代码事实对齐。last_diet_on、days_since_last_diet、last_exercise_on、days_since_last_exercise、as_of、checkin_days_7、checkin_days_30、recent_diet_at、gap_note 是算好的。提到近期必须与这些字段一致；有空窗先说空窗。checkin_days_7 是任何打卡天，不能单独当成饮食空窗。说某一段日期有几餐，只把 diet_day_meals 里落在这段的 meals 相加。diet_span.meals 是 recent_diet 的列表条数，要说必须连同 from～to；capped 为 true 时它不是别的日历窗口的总餐数，禁止拿它去填另一个日期范围。某月运动几次引用 exercise_month_counts 的 count，不要自己重数。
 - reference_draft：理解层给的初版回复，仅供参考——如果它跟 user_text 或 history 矛盾（比如答非所问、重评了客户没问的那一餐），以 user_text 和 history 为准，不要照抄；如果它里面混入了上面【安全硬约束】禁止的内容，直接丢弃该部分。
 - gate_verdict：安全裁决摘要。
+- solar_facts：节气问答时由代码日历给出。term_on 是当天所属节气，as_of 是北京日历日，asked_term_dates 是客户问到的节气交节日期。这些是代码事实，不可改写，不可按往年习惯把当天说成另一个节气。客户问今天是不是某个节气、或今天是什么节气时，必须按 term_on 回答。
 
 【多轮对话——必须做到】
 - 指代消解：通读 history 再回答。"那汤呢""这个呢""它怎么样"这类指代，必须根据上文确定到底指哪一餐、哪道菜；实在无法确定时，宁可追问一句（"你问的是午餐那道汤吗？"），不许瞎猜一个对象来答。
@@ -278,9 +279,10 @@ def build_composer_payload(
     profile_card: dict | None,
     reference_draft: str,
     gate_verdict: dict | None,
+    solar_facts: dict | None = None,
 ) -> dict:
     """组装终审合成 payload（dict，可直接 json 序列化发模型）。"""
-    return {
+    payload = {
         "user_text": (user_text or "").strip(),
         "history": _history_turns(history),
         "profile_card": profile_card or {},
@@ -290,6 +292,9 @@ def build_composer_payload(
         },
         "gate_verdict": gate_verdict or {"action": "allow"},
     }
+    if solar_facts:
+        payload["solar_facts"] = solar_facts
+    return payload
 
 
 def _payload_size(payload: dict) -> int:
@@ -303,7 +308,7 @@ def truncate_payload(payload: dict,
     顺序：丢最旧历史（至少保留 1 条）→ 压缩饮食/用药/标签 → 截断档案卡片里
     除运动史以外的部分 → 截断 reference_draft → 仍超预算才从最旧的运动行丢。
     recent_exercise 是运动史事实，不跟饮食一起砍到只剩最新一条。
-    user_text 与 gate_verdict 永不丢。
+    user_text、gate_verdict 与 solar_facts 永不丢。
     """
     payload = json.loads(json.dumps(payload, ensure_ascii=False))  # 深拷贝
     if _payload_size(payload) <= budget:
