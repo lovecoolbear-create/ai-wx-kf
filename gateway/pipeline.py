@@ -7421,6 +7421,8 @@ class KfPipeline:
         alerts_persisted: bool,
     ) -> str:
         """客服号回复定稿前接节气层。失败则原回复照发，不让这一层挡住正事。"""
+        from shared.solar.facts import guard_solar_term_reply
+        reply = guard_solar_term_reply(user_text, reply or "")
         try:
             from shared.solar.apply import apply_kf_turn
             return apply_kf_turn(

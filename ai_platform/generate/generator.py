@@ -271,6 +271,7 @@ class ReplyGenerator:
         合成结果里若带了 needs_human，写回理解输出，由发送前的代码决定是否落告警。
         """
         from ai_platform.generate import composer as composer_mod
+        from shared.solar.facts import solar_facts_for_composer
         try:
             payload = composer_mod.build_composer_payload(
                 user_text=user_text,
@@ -286,6 +287,7 @@ class ReplyGenerator:
                     "action": gate_result.action.value,
                     "reasons": list(getattr(gate_result, "reasons", None) or [])[:5],
                 },
+                solar_facts=solar_facts_for_composer(user_text),
             )
             result = composer_mod.compose(composer_mod.truncate_payload(payload))
         except Exception:
@@ -312,6 +314,8 @@ class ReplyGenerator:
         plan = (health or {}).get("plan") if isinstance(health, dict) else None
         plan_title = plan.get("title") if isinstance(plan, dict) else None
         text = composer_mod.strip_unasked_plan_name(user_text, text, plan_title)
+        from shared.solar.facts import guard_solar_term_reply
+        text = guard_solar_term_reply(user_text, text or "")
         return text or None
 
     @staticmethod
