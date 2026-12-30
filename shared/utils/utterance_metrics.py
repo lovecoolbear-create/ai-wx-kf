@@ -416,6 +416,116 @@ def qualitative_metric_without_number(text: str) -> bool:
         blob))
 
 
+# 体重和数字之间，只有这些连接才是已经测到的读数。
+# 「是 / 到了 / 大概」说的是当前值；空着或只隔标点（「体重 70」）也是。
+_WEIGHT_UNIT_TOKEN = r"(公斤|千克|kg|斤)"
+_MEASURED_WEIGHT_FWD_RE = re.compile(
+    rf"体重[\s:：,，、]*(?:是|为|有|到了|大概|大约|约|将近|差不多)?"
+    rf"[\s:：,，、]*(\d+(?:\.\d+)?)\s*{_WEIGHT_UNIT_TOKEN}?",
+    re.IGNORECASE,
+)
+_MEASURED_WEIGHT_REV_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*{_WEIGHT_UNIT_TOKEN}[\s的:：,，、]{{0,4}}体重",
+    re.IGNORECASE,
+)
+# 旧纠偏窗：最多隔 4 个非数字。窗太宽时「体重减重到65」会把目标当成实测。
+_LOOSE_WEIGHT_FWD_RE = re.compile(
+    rf"体重[^0-9]{{0,4}}(\d+(?:\.\d+)?)\s*{_WEIGHT_UNIT_TOKEN}?",
+    re.IGNORECASE,
+)
+_LOOSE_WEIGHT_REV_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*{_WEIGHT_UNIT_TOKEN}[^。\n]{{0,4}}体重",
+    re.IGNORECASE,
+)
+# 已经说清的目标：「减重到65」「减到65」「想减到65」。不是本次数值。
+_GOAL_WEIGHT_RE = re.compile(
+    rf"(?:想\s*)?减\s*(?:重\s*)?[到至]\s*(\d+(?:\.\d+)?)\s*{_WEIGHT_UNIT_TOKEN}?",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _WeightHit:
+    start: int
+    value: float
+    unit: str
+
+
+def _weight_delta_at(text: str, number_start: int) -> bool:
+    prefix = (text or "")[max(0, number_start - 4):number_start]
+    return bool(_DELTA_BEFORE.search(prefix))
+
+
+def _weight_hits(text: str, pattern: re.Pattern) -> list[_WeightHit]:
+    hits: list[_WeightHit] = []
+    for match in pattern.finditer(text or ""):
+        if _number_is_duration(text, match, 1):
+            continue
+        if _weight_delta_at(text, match.start(1)):
+            continue
+        raw_unit = match.group(2)
+        hits.append(_WeightHit(
+            match.start(1),
+            float(match.group(1)),
+            _weight_unit(raw_unit) if raw_unit else "",
+        ))
+    return hits
+
+
+def _goal_weight_hits(text: str) -> list[_WeightHit]:
+    return _weight_hits(text, _GOAL_WEIGHT_RE)
+
+
+def _measured_weight_hits(text: str) -> list[_WeightHit]:
+    goal_at = {hit.start for hit in _goal_weight_hits(text)}
+    found: list[_WeightHit] = []
+    for pattern in (_MEASURED_WEIGHT_FWD_RE, _MEASURED_WEIGHT_REV_RE):
+        for hit in _weight_hits(text, pattern):
+            if hit.start in goal_at:
+                continue
+            found.append(hit)
+    return found
+
+
+def goal_weight_mentions(text: str) -> list[tuple[float, str]]:
+    """减重到 / 减到 / 想减到 后面的数是目标，不是这次称出来的体重。"""
+    return [(hit.value, hit.unit or "kg") for hit in _goal_weight_hits(text)]
+
+
+def measured_weight_mention(text: str) -> tuple[float, str] | None:
+    """原文已经把这个数说成当前体重时，返回 (数值, 单位)。"""
+    hits = _measured_weight_hits(text)
+    if not hits:
+        return None
+    hit = hits[0]
+    return hit.value, hit.unit or "kg"
+
+
+def ambiguous_weight_mention(text: str) -> tuple[float, str] | None:
+    """数字挨着体重，但看不出是实测还是目标。单位空串表示原文没写单位。
+
+    已经有明确实测，或已经有「减到 / 减重到 / 想减到」，就不算说不清。
+    """
+    if _measured_weight_hits(text) or _goal_weight_hits(text):
+        return None
+    for pattern in (_LOOSE_WEIGHT_FWD_RE, _LOOSE_WEIGHT_REV_RE):
+        hits = _weight_hits(text, pattern)
+        if hits:
+            hit = hits[0]
+            return hit.value, hit.unit
+    return None
+
+
+def _non_reading_weight_starts(text: str) -> set[int]:
+    """目标数，以及挨着「体重」但分不清是不是实测的数。不能当读数。"""
+    goal_at = {hit.start for hit in _goal_weight_hits(text)}
+    measured_at = {hit.start for hit in _measured_weight_hits(text)}
+    loose_at: set[int] = set()
+    for pattern in (_LOOSE_WEIGHT_FWD_RE, _LOOSE_WEIGHT_REV_RE):
+        loose_at.update(hit.start for hit in _weight_hits(text, pattern))
+    return goal_at | (loose_at - measured_at)
+
+
 def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
     """抽出本句里的每一个读数。时间单位（3个月）不是读数。危急判断在过滤之前。"""
     text = text or ""
@@ -424,6 +534,7 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
     found: list[ExplicitMetric] = []
     spans: list[tuple[int, int]] = []
 
+    blocked_weights = _non_reading_weight_starts(text)
     weights: list[tuple[bool, re.Match]] = []
     for match in re.finditer(
             r"(\d+(?:\.\d+)?)\s*(公斤|千克|kg|斤|市斤)(?![A-Za-z0-9])",
@@ -432,6 +543,8 @@ def extract_explicit_metrics(text: str) -> list[ExplicitMetric]:
             continue
         prefix = text[max(0, match.start(1) - 4):match.start(1)]
         if _DELTA_BEFORE.search(prefix):
+            continue
+        if match.start(1) in blocked_weights:
             continue
         weights.append((bool(_NOW_BEFORE.search(prefix)), match))
     if weights:
